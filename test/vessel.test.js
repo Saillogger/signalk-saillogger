@@ -1,0 +1,236 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { VesselModel, freshnessFor } = require('../lib/vessel/model');
+const { buildSample } = require('../lib/vessel/sample');
+const { AnchorWatch } = require('../lib/vessel/anchor');
+const { controlledClock, BASE } = require('./helpers/fakes');
+
+function setup(options = {}) {
+  const { clock, time } = controlledClock();
+  const model = new VesselModel({ clock, ...options });
+  const put = (path, value, { source = 'test.3', timestamp, replay = false } = {}) => {
+    model.handleDelta({
+      updates: [{ $source: source, timestamp: timestamp || new Date(time.system).toISOString(), values: [{ path, value }] }],
+    }, { replay });
+  };
+  return { clock, time, model, put };
+}
+
+const HERE = { latitude: 48.253, longitude: -123.104 };
+
+test('a reading is fresh for 90 s (60 s for depth and electrical), then gone', () => {
+  const { model, put, time } = setup();
+  put('environment.water.temperature', 291.15);
+  put('environment.depth.belowTransducer', 12.5);
+  time.advance(61 * 1000);
+  assert.equal(model.number('environment.depth.belowTransducer'), null);
+  assert.equal(model.number('environment.water.temperature'), 291.15);
+  time.advance(30 * 1000);
+  assert.equal(model.number('environment.water.temperature'), null);
+});
+
+test('a slow sender stays fresh for three of its intervals, up to ten minutes', () => {
+  const { model, put, time } = setup();
+  for (let i = 0; i < 4; i++) {
+    put('tanks.freshWater.0.currentLevel', 0.6);
+    time.advance(120 * 1000);
+  }
+  assert.equal(model.number('tanks.freshWater.0.currentLevel'), 0.6, '2 min after the last of a 2 min pace');
+  time.advance(4 * 60 * 1000 + 1000);
+  assert.equal(model.number('tanks.freshWater.0.currentLevel'), null, 'past three intervals');
+  assert.equal(freshnessFor('x', 30 * 60 * 1000), 10 * 60 * 1000);
+});
+
+test('two sources of one reading do not take turns', () => {
+  const { model, put, time } = setup();
+  put('environment.depth.belowTransducer', 10, { source: 'a' });
+  put('environment.depth.belowTransducer', 20, { source: 'b' });
+  assert.equal(model.number('environment.depth.belowTransducer'), 10);
+  time.advance(1000);
+  put('environment.depth.belowTransducer', 11, { source: 'a' });
+  put('environment.depth.belowTransducer', 21, { source: 'b' });
+  assert.equal(model.number('environment.depth.belowTransducer'), 11);
+  // a goes quiet: b takes over once a has been silent a while
+  for (let i = 0; i < 6; i++) {
+    time.advance(1000);
+    put('environment.depth.belowTransducer', 22, { source: 'b' });
+  }
+  assert.equal(model.number('environment.depth.belowTransducer'), 22);
+});
+
+test('the GPS source option keeps every other position out', () => {
+  const { model, put } = setup({ gpsSource: 'test.3' });
+  put('navigation.position', { latitude: 1, longitude: 1 }, { source: 'test.9' });
+  assert.equal(model.position(), null);
+  put('navigation.position', HERE, { source: 'test.3' });
+  assert.deepEqual(model.position(), { lat: 48.253, lon: -123.104 });
+});
+
+test('a position of 0,0 or out of range is no position', () => {
+  const { model, put } = setup();
+  put('navigation.position', { latitude: 0, longitude: 0 });
+  put('navigation.position', { latitude: 91, longitude: 0 });
+  put('navigation.position', { latitude: null, longitude: 1 });
+  assert.equal(model.position(), null);
+  assert.equal(model.takeWindow().position, null);
+});
+
+test('a window keeps the highest speed and wind, the angle at the gust, and nothing invented', () => {
+  const { model, put, time } = setup();
+  const empty = model.takeWindow();
+  assert.equal(empty.position, null);
+  assert.equal(empty.maxSog, null);
+  assert.equal(empty.maxAws, null);
+  assert.deepEqual(empty.engineHours, {});
+
+  put('navigation.position', HERE);
+  for (const [sog, aws, awa] of [[2, 5, 0.5], [3.5, 9, 0.8], [3, 7, 1.1]]) {
+    time.advance(1000);
+    const ts = new Date(time.system).toISOString();
+    put('navigation.speedOverGround', sog, { timestamp: ts });
+    put('environment.wind.speedApparent', aws, { timestamp: ts });
+    put('environment.wind.angleApparent', awa, { timestamp: ts });
+  }
+  const w = model.takeWindow();
+  assert.deepEqual(w.position, { lat: 48.253, lon: -123.104 });
+  assert.equal(w.maxSog, 3.5);
+  assert.equal(w.maxAws, 9);
+  assert.equal(w.awaAtMaxAws, 0.8);
+  assert.equal(model.takeWindow().maxSog, null, 'a new window starts empty');
+});
+
+test('engine hours count only when the meter reported and, if it reports revolutions, the engine turned', () => {
+  const { model, put } = setup();
+  put('propulsion.port.runTime', 3600 * 1234.5);
+  assert.deepEqual(model.takeWindow().engineHours, { port: 1234.5 }, 'no revolutions known: the meter counts');
+
+  put('propulsion.port.revolutions', 0);
+  put('propulsion.port.runTime', 3600 * 1234.5);
+  assert.deepEqual(model.takeWindow().engineHours, {}, 'a panel left on, the engine stopped');
+
+  put('propulsion.port.revolutions', 13);
+  put('propulsion.port.runTime', 3600 * 1234.6);
+  put('propulsion.starboard.runTime', 3600 * 99);
+  assert.deepEqual(model.takeWindow().engineHours, { port: 1234.6, starboard: 99 });
+
+  assert.deepEqual(model.takeWindow().engineHours, {}, 'no meter reading this window: no hours');
+});
+
+test('values Signal K replays from its cache keep their age', () => {
+  const { model, put, time } = setup();
+  const old = new Date(time.system - 10 * 60 * 1000).toISOString();
+  put('environment.water.temperature', 290, { timestamp: old, replay: true });
+  assert.equal(model.number('environment.water.temperature'), null);
+  put('navigation.speedOverGround', 7, { timestamp: old, replay: true });
+  assert.equal(model.takeWindow().maxSog, null, 'an old value is not this window\'s');
+  put('environment.water.temperature', 291, { timestamp: old });
+  assert.equal(model.number('environment.water.temperature'), 291, 'a live delta is fresh whatever its timestamp');
+});
+
+test('a GNSS time corrects a system clock that is far off, while it is current', () => {
+  const { clock, time, put } = setup();
+  assert.equal(clock.wallNow(), BASE);
+  put('navigation.position', HERE); // the receiver the time comes from
+  put('navigation.datetime', new Date(BASE + 3 * 24 * 3600 * 1000).toISOString());
+  assert.equal(clock.wallNow(), BASE + 3 * 24 * 3600 * 1000);
+  time.advance(3 * 60 * 1000);
+  assert.equal(clock.correction(), 0, 'no GNSS time for two minutes: the system clock again');
+  put('navigation.datetime', new Date(time.system + 30 * 1000).toISOString());
+  assert.equal(clock.correction(), 0, 'within a minute: the system clock stands');
+  put('navigation.datetime', '2007-01-01T00:00:00Z');
+  assert.equal(clock.correction(), 0, 'a week-rollover GPS is no clock');
+});
+
+test('a replayed GNSS time is not taken for the time now', () => {
+  const { clock, time, put } = setup();
+  put('navigation.datetime', new Date(time.system - 3600 * 1000).toISOString(), {
+    timestamp: new Date(time.system - 3600 * 1000).toISOString(), replay: true,
+  });
+  assert.equal(clock.correction(), 0);
+});
+
+test('the sample: SI units, the window\'s aggregates, the configured values, nothing absent invented', () => {
+  const { model, put, time, clock } = setup();
+  put('navigation.position', HERE);
+  put('navigation.speedOverGround', 3.2);
+  put('navigation.courseOverGroundTrue', 2.113);
+  put('navigation.headingMagnetic', 2.07);
+  put('environment.depth.belowTransducer', 12.5);
+  put('tanks.freshWater.0.currentLevel', 0);
+  time.advance(1000);
+  const window = model.takeWindow();
+  const sample = buildSample({
+    t: clock.wallNow(),
+    window,
+    model,
+    keys: ['environment.depth.belowTransducer', 'tanks.freshWater.0.currentLevel', 'environment.outside.pressure'],
+  });
+  assert.deepEqual(sample, {
+    t: BASE + 1000,
+    position: { lat: 48.253, lon: -123.104 },
+    sog: 3.2,
+    cog: 2.113,
+    headingMagnetic: 2.07,
+    values: { 'environment.depth.belowTransducer': 12.5, 'tanks.freshWater.0.currentLevel': 0 },
+  });
+  assert.equal(buildSample({ t: BASE, window: model.takeWindow(), model, keys: [] }), null, 'no position: no sample');
+});
+
+test('the anchor block: position, radius, range and the furthest during this watch', () => {
+  const { model, put, time } = setup();
+  const watch = new AnchorWatch();
+  assert.equal(watch.block(model, model.takeWindow()), null);
+  put('navigation.anchor.position', { latitude: 48.2529, longitude: -123.1041 });
+  put('navigation.anchor.maxRadius', 35);
+  put('navigation.anchor.currentRadius', 30.2);
+  time.advance(500);
+  put('navigation.anchor.currentRadius', 21.4);
+  assert.deepEqual(watch.block(model, model.takeWindow()), {
+    position: { lat: 48.2529, lon: -123.1041 }, radius: 35, range: 21.4, maxRange: 30.2,
+  });
+  put('navigation.anchor.position', { latitude: 48.3, longitude: -123.2 });
+  put('navigation.anchor.currentRadius', 5);
+  assert.equal(watch.block(model, model.takeWindow()).maxRange, 5, 'a new watch starts over');
+  put('navigation.anchor.position', null);
+  assert.equal(watch.block(model, model.takeWindow()), null, 'raised');
+});
+
+test('the anchor block keeps its fields during an anchor alarm', () => {
+  const { model, put, clock } = setup();
+  put('navigation.position', HERE);
+  put('navigation.anchor.position', { latitude: 48.2529, longitude: -123.1041 });
+  put('navigation.anchor.maxRadius', 35);
+  put('navigation.anchor.currentRadius', 40);
+  put('notifications.navigation.anchor', { state: 'emergency', method: ['visual', 'sound'], message: 'Anchor alarm' });
+  const window = model.takeWindow();
+  const sample = buildSample({ t: clock.wallNow(), window, model, keys: [], anchor: new AnchorWatch().block(model, window) });
+  assert.deepEqual(Object.keys(sample.anchor).sort(), ['maxRange', 'position', 'radius', 'range']);
+});
+
+test('the gust\'s angle is paired even when it arrives a moment after the speed, in another message', () => {
+  const { model, put, time } = setup();
+  put('navigation.position', HERE);
+  put('environment.wind.angleApparent', 0.2, { timestamp: new Date(time.system - 5000).toISOString() });
+  time.advance(10 * 1000); // that angle is too old for this gust
+  put('environment.wind.speedApparent', 9, { timestamp: new Date(time.system).toISOString() });
+  time.advance(30);
+  put('environment.wind.angleApparent', 0.8, { timestamp: new Date(time.system).toISOString() });
+  time.advance(30);
+  put('environment.wind.angleApparent', 0.9, { timestamp: new Date(time.system).toISOString() });
+  const w = model.takeWindow();
+  assert.equal(w.maxAws, 9);
+  assert.equal(w.awaAtMaxAws, 0.8, 'the first angle after it');
+});
+
+test('only the position\'s receiver sets the time: a plotter\'s clock elsewhere on the bus does not', () => {
+  const { clock, time, put } = setup();
+  put('navigation.position', HERE, { source: 'test.3' });
+  put('navigation.datetime', new Date(time.system + 7 * 60 * 1000).toISOString(), { source: 'test.12' });
+  assert.equal(clock.correction(), 0, 'not the GNSS receiver');
+  put('navigation.datetime', new Date(time.system + 2 * 3600 * 1000).toISOString(), { source: 'test.3' });
+  assert.equal(clock.correction(), 2 * 3600 * 1000);
+  put('navigation.datetime', new Date(time.system + 7 * 60 * 1000).toISOString(), { source: 'test.12' });
+  assert.equal(clock.correction(), 2 * 3600 * 1000, 'the plotter does not take over');
+});
