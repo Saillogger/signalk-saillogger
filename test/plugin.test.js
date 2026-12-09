@@ -15,6 +15,7 @@ const { FakeApp, sleep } = require('./helpers/fakes');
 const { refuseSegmentWrites, denySegmentAccess } = require('./helpers/faults');
 const { Journal } = require('../lib/store/journal');
 const { tmpdir } = require('./helpers/tmp');
+const { nmea } = require('./helpers/nmea');
 
 const ID = 'TESTCOLLECTOR1234X';
 
@@ -184,15 +185,18 @@ test('stopping lets go of everything', async (t) => {
   t.after(() => mock.close());
   const app = boat(tmpdir(t));
   const runtime = new Runtime(app, { uuid: ID }, { env: { SAILLOGGER_API_URL: url } });
+  t.after(() => runtime.stop());
   runtime.start();
   await until(() => mock.requests.length >= 3, 'the first requests');
-  assert.deepEqual(app.eventNames(), [], 'the plugin listens to no server events, only its subscriptions');
+  assert.deepEqual(app.eventNames().sort(), ['N2KAnalyzerOut', 'nmea0183'], 'beyond its subscriptions, only the DSC messages');
   await runtime.stop();
   assert.equal(app.activeSubscriptions.length, 0);
   const count = mock.requests.length;
   app.push('navigation.position', { latitude: 48.4, longitude: 3.1 });
+  app.emit('nmea0183', nmea('CDDSC,12,2223334440,12,05,00,1301504030,1423,,,S,E'));
   await sleep(100);
-  assert.equal(mock.requests.length, count);
+  assert.equal(mock.requests.length, count, 'neither the position nor the DSC call');
+  assert.deepEqual([app.listenerCount('nmea0183'), app.listenerCount('N2KAnalyzerOut')], [1, 1], 'the DSC listeners stay, passing nothing on');
   assertAuthorized(mock);
 });
 
@@ -220,6 +224,7 @@ test('the status route tells all but the Collector ID', async (t) => {
   assert.equal(snapshot.running, true);
   assert.equal(snapshot.link, 'ok');
   assert.equal(snapshot.collectorId, `…${ID.slice(-4)}`);
+  assert.equal(snapshot.dsc.waiting, 0);
   assert.ok(!JSON.stringify(snapshot).includes(ID));
 });
 
@@ -321,4 +326,92 @@ test('the journal out of reach and back while the plugin runs: the unsent backlo
   assert.deepEqual(lats(runtime.parts.journal.peek(60)), [48.1, 48.2, 48.3, 48.4, 48.5, 48.6]);
   const reopened = new Journal(path.join(dir, 'journal'), { fsync: false }).open();
   assert.deepEqual(lats(reopened.peek(60)), [48.1, 48.2, 48.3, 48.4, 48.5, 48.6], 'the backlog intact on disk, in order');
+});
+
+const DISTRESS = nmea('CDDSC,12,2223334440,12,05,00,1301504030,1423,,,S,E');
+const DSE = nmea('CDDSE,1,1,A,2223334440,00,12345678');
+const EVENTS_OK = { 'POST /events': { status: 200, body: { rejected: [] } } };
+const events = (mock) => sent(mock, '/events').flatMap((r) => r.body.events);
+
+test('a DSC call heard on an NMEA 0183 connection goes at once, and its $--DSE as an event of its own', async (t) => {
+  const { mock, app } = await startRuntime(t, { routes: EVENTS_OK });
+  app.push('navigation.position', { latitude: 30.2, longitude: -40.4 });
+  app.emit('nmea0183', DISTRESS);
+  await until(() => events(mock).length === 1, 'the call');
+  app.emit('nmea0183', DSE);
+  await until(() => events(mock).length === 2, 'the refinement');
+  const [call, refined] = events(mock);
+  assert.match(call.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(refined.id, call.id);
+  assert.ok(Math.abs(call.t - Date.now()) < 5000);
+  assert.deepEqual(
+    { type: call.type, source: call.source, format: call.format, category: call.category, mmsi: call.mmsi, raw: call.raw },
+    { type: 'dsc', source: 'nmea0183', format: 'distressAlert', category: 'distress', mmsi: '222333444', raw: DISTRESS },
+  );
+  assert.deepEqual(call.position, { lat: 30.25, lon: -40.5 });
+  assert.deepEqual(call.ownPosition, { lat: 30.2, lon: -40.4 });
+  assert.equal(call.self, undefined);
+  assert.deepEqual([refined.positionResolution, refined.positionRefined, refined.raw], ['enhanced', true, DSE]);
+  assert.ok(sent(mock, '/events').every((r) => r.body.events.length <= 100));
+});
+
+test('a PGN 129808 goes too, and the boat\'s own call says so', async (t) => {
+  const { mock, app } = await startRuntime(t, { routes: EVENTS_OK });
+  const fields = { dscFormat: 'Distress', dscCategory: 'Distress', dscMessageAddress: '1112223330', natureOfDistress: 'Man overboard', latitudeOfVesselReported: 30.25, longitudeOfVesselReported: -40.5 };
+  app.emit('N2KAnalyzerOut', { pgn: 129808, src: 7, dst: 255, prio: 3, fields });
+  await until(() => events(mock).length === 1, 'the call');
+  // canboatjs 3 gives the same address as a number that is not the MMSI.
+  app.emit('N2KAnalyzerOut', { pgn: 129808, src: 7, dst: 255, prio: 3, fields: { ...fields, dscMessageAddress: 555093023 } });
+  await until(() => events(mock).length === 2, 'the call, from canboatjs 3');
+  const [call, v3] = events(mock);
+  assert.deepEqual([call.source, call.mmsi, call.natureOfDistress, call.self], ['n2k', '111222333', 'mob', true]);
+  assert.deepEqual(call.raw, fields);
+  assert.deepEqual([v3.mmsi, v3.self, v3.natureOfDistress], [undefined, undefined, 'mob']);
+});
+
+test('restarted on the same app, as Signal K does, the plugin sends each call once', async (t) => {
+  const mock = fakeServer({ ...ROUTES, ...EVENTS_OK });
+  const url = await mock.listen();
+  t.after(() => mock.close());
+  const app = boat(tmpdir(t));
+  for (let run = 1; run <= 3; run++) {
+    const runtime = new Runtime(app, { uuid: ID }, { env: { SAILLOGGER_API_URL: url } });
+    t.after(() => runtime.stop());
+    runtime.start();
+    app.emit('nmea0183', DISTRESS);
+    await until(() => events(mock).length === run, `the call of run ${run}`);
+    await runtime.stop();
+  }
+  await sleep(100);
+  assert.equal(events(mock).length, 3);
+});
+
+test('a call that could not be sent before a restart goes after it, with the same id', async (t) => {
+  const dir = tmpdir(t);
+  const first = await startRuntime(t, { dataDir: dir, routes: { 'POST /events': { status: 503 } } });
+  first.app.emit('nmea0183', DISTRESS);
+  await until(() => sent(first.mock, '/events').length === 1, 'the first attempt');
+  await first.runtime.stop();
+  assert.equal(first.runtime.parts.events.queue.count, 1, 'it waits on disk');
+
+  const second = await startRuntime(t, { dataDir: dir, routes: EVENTS_OK });
+  await until(() => sent(second.mock, '/events').length === 1, 'the call, after the restart');
+  assert.equal(events(second.mock)[0].id, events(first.mock)[0].id);
+  await until(() => second.runtime.parts.events.queue.count === 0, 'the queue to empty');
+});
+
+test('DSC calls do not wait for the telemetry, nor the telemetry for them', async (t) => {
+  const stuck = await startRuntime(t, { routes: { ...EVENTS_OK, 'POST /telemetry': { hang: true } } });
+  await until(() => sent(stuck.mock, '/telemetry').length > 0, 'the keepalive, never answered');
+  stuck.app.emit('nmea0183', DISTRESS);
+  await until(() => events(stuck.mock).length === 1, 'the call, while the keepalive waits');
+
+  const { mock, app, runtime } = await startRuntime(t, { routes: { 'POST /events': { status: 503 } } });
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  app.emit('nmea0183', DISTRESS);
+  await until(() => sent(mock, '/events').length === 1, 'the call');
+  app.push('navigation.position', { latitude: 30.2, longitude: -40.4 });
+  assert.ok(runtime.parts.sampler.tick());
+  await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.length === 1), 'the sample, while the call waits');
+  assert.equal(runtime.parts.events.queue.count, 1);
 });

@@ -8,7 +8,7 @@ const BASE = '/api';
 /**
  * A local HTTP server that records every request (method, path, Authorization
  * header and body) and answers each route, such as 'POST /telemetry', with the
- * { status, body } the test set; 404 otherwise.
+ * { status, body } the test set, or never with { hang: true }; 404 otherwise.
  */
 function fakeServer(routes = {}) {
   const requests = [];
@@ -25,7 +25,8 @@ function fakeServer(routes = {}) {
         authorization: req.headers.authorization ?? null,
         body: raw.length ? JSON.parse(raw.toString('utf8')) : null,
       });
-      const { status, body } = routes[`${req.method} ${route}`] || { status: 404 };
+      const { status, body, hang } = routes[`${req.method} ${route}`] || { status: 404 };
+      if (hang) return;
       if (body === undefined) {
         res.writeHead(status);
         res.end();

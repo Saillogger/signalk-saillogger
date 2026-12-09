@@ -17,12 +17,19 @@ The plugin's status line in the Signal K admin says what it is doing. Keep the C
 - **Telemetry, once a minute** while a GPS position arrives: the position, the highest speed over ground and the strongest apparent wind of the minute, with its angle, the course and heading, engine hours while an engine runs, the anchor watch if an anchor alarm plugin keeps one, and every reading you chose under **Settings › Sensors** on saillogger.com. A reading that did not arrive is left out, never sent as zero.
 - **Boat details**, hourly: her name, MMSI, dimensions and type as Signal K knows them, the plugin version, the device it runs on and a serial number derived from its machine ID, and the list of readings the boat offers, so you can pick them on saillogger.com.
 - **AIS targets**, every five minutes, if you turned that on in Saillogger: new position reports of the targets your receiver hears, with their names and details.
+- **DSC calls** from your VHF radio, right away ([below](#dsc-calls)).
 
 ## Offline and at sea
 
 Every sample is written to disk before it is sent, so neither a lost connection nor a restart loses one. If the disk stops taking writes (a memory card gone read-only, a full disk), samples are kept in memory and still sent, and the status line says so; those kept in memory do not survive a restart. While offline, samples wait on the device, up to a tenth of the free disk space and at most 32 MB (weeks of logging), and the oldest give way first if that fills up. When the connection returns they are sent, oldest first.
 
 On a computer without a battery-backed clock that starts without internet, the plugin uses the GPS time Signal K publishes (`navigation.datetime`) when the system clock is clearly wrong, so a passage is not logged at the wrong time.
+
+## DSC calls
+
+The plugin sends Saillogger every Digital Selective Calling (DSC) call it finds in Signal K's data, right away: distress alerts, relays and acknowledgements, urgency, safety and routine calls. It reads them from NMEA 0183 (`$--DSC`, with the `$--DSE` that refines a position) and from NMEA 2000 PGN 129808. Calls heard while the boat is offline are stored on disk, across restarts, and go out once the connection is back. They may take up to 1 MB, and the oldest give way first if that fills up.
+
+The plugin only listens, so Signal K's own handling of DSC and any other DSC plugin keep working. On the radio's NMEA 0183 connection, leave **Send nmea0183 event for** at **All sentences**, as it is by default, or include `DSC,DSE` under **These sentences**. Over NMEA 2000, the caller's MMSI needs a Signal K server with canboatjs 4 or later, which decodes it correctly; with an older one, the plugin sends those calls without it.
 
 ## Upgrading from version 5
 
