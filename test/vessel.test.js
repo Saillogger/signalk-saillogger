@@ -60,6 +60,79 @@ test('two sources of one reading do not take turns', () => {
   assert.equal(model.number('environment.depth.belowTransducer'), 22);
 });
 
+test('a source that reports a reading as unavailable gives way to one that has it', () => {
+  const { model, put, time } = setup();
+  const level = 'tanks.fuel.0.currentLevel';
+  put(level, NaN, { source: 'a' });
+  put(level, 0.7, { source: 'b' });
+  assert.equal(model.number(level), 0.7);
+  // b reports every 30 s; a says every second that it has none
+  for (let i = 0; i < 20; i++) {
+    time.advance(1000);
+    put(level, null, { source: 'a' });
+  }
+  assert.equal(model.number(level), 0.7, 'a does not take it back while b has it');
+  // b loses it while a has it again
+  put(level, NaN, { source: 'b' });
+  put(level, 0.68, { source: 'a' });
+  assert.equal(model.number(level), 0.68);
+  // the window's highest values come from the source that has the reading
+  put('navigation.speedOverGround', null, { source: 'c' });
+  put('navigation.speedOverGround', 2.5, { source: 'd' });
+  assert.equal(model.takeWindow().maxSog, 2.5);
+});
+
+test('when the source followed loses a reading, another that has it is used at once', () => {
+  const { model, put, time } = setup();
+  const level = 'tanks.fuel.0.currentLevel';
+  put(level, 0.8, { source: 'a' });
+  put(level, 0.7, { source: 'b' });
+  time.advance(1000);
+  put(level, NaN, { source: 'a' });
+  assert.equal(model.number(level), 0.7);
+  // the same when Signal K replays them from its cache, in either order
+  for (const order of [['b', 'a'], ['a', 'b']]) {
+    const s = setup();
+    const replayed = {
+      a: () => s.put(level, NaN, { source: 'a', replay: true, timestamp: new Date(s.time.system - 1000).toISOString() }),
+      b: () => s.put(level, 0.7, { source: 'b', replay: true, timestamp: new Date(s.time.system - 10 * 1000).toISOString() }),
+    };
+    order.forEach((source) => replayed[source]());
+    s.put(level, NaN, { source: 'a' });
+    assert.equal(s.model.number(level), 0.7, `replayed ${order.join(' then ')}`);
+  }
+});
+
+test('an anchor raised by the source followed stays raised while another still has its position', () => {
+  const { model, put, time } = setup();
+  put('navigation.anchor.position', HERE, { source: 'a' });
+  put('navigation.anchor.position', HERE, { source: 'b' });
+  time.advance(1000);
+  put('navigation.anchor.position', null, { source: 'a' });
+  put('navigation.anchor.position', HERE, { source: 'b' });
+  assert.equal(model.reading('navigation.anchor.position').value, null);
+  // and when Signal K replays the older position after the raise
+  const s = setup();
+  const ago = (ms) => new Date(s.time.system - ms).toISOString();
+  s.put('navigation.anchor.position', null, { source: 'a', replay: true, timestamp: ago(10 * 1000) });
+  s.put('navigation.anchor.position', HERE, { source: 'b', replay: true, timestamp: ago(40 * 1000) });
+  assert.equal(s.model.reading('navigation.anchor.position').value, null);
+});
+
+test('a source back for a moment after hours away does not hold a reading another has', () => {
+  const { model, put, time } = setup();
+  const sog = 'navigation.speedOverGround';
+  put(sog, 2, { source: 'a', replay: true, timestamp: new Date(time.system - 2 * 3600 * 1000).toISOString() });
+  put(sog, NaN, { source: 'b' });
+  put(sog, 2, { source: 'a' });
+  model.takeWindow();
+  for (let i = 0; i < 10; i++) {
+    time.advance(1000);
+    put(sog, 6, { source: 'b' });
+  }
+  assert.equal(model.takeWindow().maxSog, 6);
+});
+
 test('the GPS source option keeps every other position out', () => {
   const { model, put } = setup({ gpsSource: 'test.3' });
   put('navigation.position', { latitude: 1, longitude: 1 }, { source: 'test.9' });
