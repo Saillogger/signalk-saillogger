@@ -504,7 +504,7 @@ test('the loopback guard of these tests', () => {
 
 // ---- The alarm ----
 
-test('FusionAlarm: nothing listens and nothing is sent before an alarm sounds; a file or an address it cannot use is refused', async (t) => {
+test('FusionAlarm: nothing listens and nothing is sent before an alarm sounds; a file or an address it cannot use, or a Signal K before 2.15, is refused', async (t) => {
   const app = new FusionApp();
   const fusion = new FusionAlarm(app, { upnp: { addresses: () => [], target: { address: '127.0.0.1', port: 9 } }, timing: FAST });
   const dir = tmpdir(t);
@@ -520,6 +520,12 @@ test('FusionAlarm: nothing listens and nothing is sent before an alarm sounds; a
     assert.throws(() => new FusionAlarm(app, { stereo }), /0 to 253/);
   }
   assert.equal(new FusionAlarm(app, { stereo: 0 }).stereo, 0);
+  for (const version of ['1.46.3', '2.14.3', '2.0.0']) {
+    assert.throws(() => new FusionAlarm(Object.assign(new FusionApp(), { config: { version } })), /Signal K 2\.15 or later/);
+  }
+  for (const version of ['2.15.0', '2.15.0-beta.1', '2.38.0', '3.0.0', undefined]) {
+    assert.ok(new FusionAlarm(Object.assign(new FusionApp(), { config: { version } })));
+  }
   assert.equal(app.listenerCount('N2KAnalyzerOut'), 0);
   assert.equal(app.sent.length, 0);
   assert.equal(fusion.alarm, null);
