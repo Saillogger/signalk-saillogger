@@ -205,6 +205,75 @@ test('a newer configuration version seen in an answer fetches the configuration'
   assert.equal(p.configDue(10 * MIN), false);
 });
 
+test('a configuration in hand is fetched again every hour, and the loop wakes for it', () => {
+  const p = started();
+  p.setIntervals(3600, 86400);
+  p.metadataResult(200, 1, 30 * MIN, MID);
+  p.telemetryResult(204, 0, false, 30 * MIN, MID);
+  assert.equal(p.nextWakeMs(30 * MIN, 1), 60 * MIN);
+  assert.equal(p.configDue(59 * MIN), false);
+  assert.equal(p.configDue(60 * MIN), true);
+  p.configResult(200, 1, 60 * MIN, MID);
+  assert.equal(p.configDue(119 * MIN), false);
+  assert.equal(p.configDue(120 * MIN), true);
+});
+
+test('a configuration check that gets no answer backs off on its own, whatever the keepalives get', () => {
+  const p = started();
+  const fail = (at) => {
+    p.configResult(503, -1, at, MID);
+    p.telemetryResult(204, 0, false, at + 10 * S, MID); // a keepalive answered meanwhile
+  };
+  fail(60 * MIN);
+  assert.equal(p.configDue(60 * MIN + 29 * S), false);
+  assert.equal(p.configDue(60 * MIN + 30 * S), true);
+  fail(61 * MIN);
+  assert.equal(p.configDue(61 * MIN + 59 * S), false);
+  assert.equal(p.configDue(62 * MIN), true);
+  fail(62 * MIN);
+  assert.equal(p.configDue(63 * MIN + 59 * S), false);
+  assert.equal(p.configDue(64 * MIN), true);
+  p.configResult(200, 1, 64 * MIN, MID);
+  assert.equal(p.configDue(123 * MIN), false);
+  assert.equal(p.configDue(124 * MIN), true);
+});
+
+test('with a cached configuration, a first fetch that fails is tried again after its own wait', () => {
+  const p = new Policy(0);
+  p.configLoaded(3);
+  p.configResult(429, -1, 0, MID);
+  assert.equal(p.configDue(4 * MIN), false);
+  assert.equal(p.configDue(5 * MIN), true);
+});
+
+test('while the link is inactive the configuration is still fetched hourly, and its answer leaves the link as it is', () => {
+  const p = started();
+  p.telemetryResult(403, 0, false, 10 * MIN, MID); // probes then at 15, 30, 90 minutes
+  p.telemetryResult(403, 0, false, 15 * MIN, MID);
+  p.telemetryResult(403, 0, false, 30 * MIN, MID);
+  assert.equal(p.link, LinkState.INACTIVE);
+  assert.equal(p.configDue(60 * MIN), true);
+  p.configResult(200, 2, 60 * MIN, MID);
+  assert.equal(p.link, LinkState.INACTIVE, 'only telemetry ends it');
+  assert.equal(p.telemetryDue(89 * MIN), false, 'the probe keeps its deadline');
+  assert.equal(p.telemetryDue(90 * MIN), true);
+  assert.equal(p.configDue(119 * MIN), false);
+  assert.equal(p.configDue(120 * MIN), true);
+});
+
+test('while the link is inactive, a configuration answer leaves the probes\' backoff as it is', () => {
+  const p = started();
+  p.telemetryResult(403, 0, false, 0, MID);
+  p.telemetryResult(503, 0, false, 5 * MIN, MID); // probes answered with errors: 30 s, then 60 s
+  p.telemetryResult(503, 0, false, 5 * MIN + 30 * S, MID);
+  p.configResult(200, 1, 5 * MIN + 40 * S, MID);
+  assert.equal(p.link, LinkState.INACTIVE);
+  assert.equal(p.telemetryDue(6 * MIN + 29 * S), false, 'the backoff holds');
+  p.telemetryResult(503, 0, false, 6 * MIN + 30 * S, MID);
+  assert.equal(p.telemetryDue(8 * MIN + 29 * S), false, 'and keeps growing: 2 min');
+  assert.equal(p.telemetryDue(8 * MIN + 30 * S), true);
+});
+
 test('without an answer the cached configuration does not unlock the metadata', () => {
   const p = new Policy(0);
   p.configLoaded(3);

@@ -8,7 +8,8 @@ const BASE = '/api';
 /**
  * A local HTTP server that records every request (method, path, Authorization
  * header and body) and answers each route, such as 'POST /telemetry', with the
- * { status, body } the test set, or never with { hang: true }; 404 otherwise.
+ * { status, body } the test set (or a function of the request's body giving
+ * it), or never with { hang: true }; 404 otherwise.
  */
 function fakeServer(routes = {}) {
   const requests = [];
@@ -19,13 +20,15 @@ function fakeServer(routes = {}) {
       let raw = Buffer.concat(chunks);
       if (req.headers['content-encoding'] === 'gzip') raw = zlib.gunzipSync(raw);
       const route = req.url.startsWith(BASE) ? req.url.slice(BASE.length) : req.url;
+      const sent = raw.length ? JSON.parse(raw.toString('utf8')) : null;
       requests.push({
         method: req.method,
         path: route,
         authorization: req.headers.authorization ?? null,
-        body: raw.length ? JSON.parse(raw.toString('utf8')) : null,
+        body: sent,
       });
-      const { status, body, hang } = routes[`${req.method} ${route}`] || { status: 404 };
+      const answer = routes[`${req.method} ${route}`] || { status: 404 };
+      const { status, body, hang } = typeof answer === 'function' ? answer(sent) : answer;
       if (hang) return;
       if (body === undefined) {
         res.writeHead(status);

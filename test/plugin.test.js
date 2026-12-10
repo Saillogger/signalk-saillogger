@@ -19,10 +19,20 @@ const { nmea } = require('./helpers/nmea');
 
 const ID = 'TESTCOLLECTOR1234X';
 
+const SERVER_TIME = 1765000000000;
+
+/** The service's configuration answer, with `fields` in it. */
+const configured = (fields = {}) => ({ status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, ...fields } });
+
+/** The service's answer to a telemetry request: 204 to the keepalive, else the batch's answer. */
+const telemetryAnswer = (body) => (body.samples.length === 0
+  ? { status: 204 }
+  : { status: 200, body: { accepted: body.samples.length, rejected: [], configVersion: 1, refreshMetadata: false, serverTime: SERVER_TIME } });
+
 const ROUTES = {
-  'GET /configuration': { status: 200, body: {} },
+  'GET /configuration': configured(),
   'POST /metadata': { status: 200 },
-  'POST /telemetry': { status: 200 },
+  'POST /telemetry': telemetryAnswer,
 };
 
 async function until(predicate, what, ms = 4000) {
@@ -113,7 +123,7 @@ test('a sample goes with what the boat reported, in SI, and leaves the journal',
       pressureKey: 'environment.outside.pressure',
     },
   };
-  const { mock, app, runtime } = await startRuntime(t, { routes: { 'GET /configuration': { status: 200, body: configuration } } });
+  const { mock, app, runtime } = await startRuntime(t, { routes: { 'GET /configuration': configured(configuration) } });
   await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
   app.push('navigation.position', { latitude: 48.253, longitude: -123.104 });
   app.push('navigation.speedOverGround', 3.2);
@@ -142,7 +152,7 @@ test('a sample goes with what the boat reported, in SI, and leaves the journal',
 
 test('AIS targets go when the configuration asks, the boat herself left out', async (t) => {
   const { mock, runtime } = await startRuntime(t, {
-    routes: { 'GET /configuration': { status: 200, body: { sendAisTargets: true } }, 'POST /ais': { status: 200 } },
+    routes: { 'GET /configuration': configured({ sendAisTargets: true }), 'POST /ais': { status: 200 } },
   });
   await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
   runtime.parts.uplink._nextAis = 0;
@@ -330,7 +340,7 @@ test('the journal out of reach and back while the plugin runs: the unsent backlo
 
 const DISTRESS = nmea('CDDSC,12,2223334440,12,05,00,1301504030,1423,,,S,E');
 const DSE = nmea('CDDSE,1,1,A,2223334440,00,12345678');
-const EVENTS_OK = { 'POST /events': { status: 200, body: { rejected: [] } } };
+const EVENTS_OK = { 'POST /events': (body) => ({ status: 200, body: { accepted: body.events.length, rejected: [], serverTime: SERVER_TIME } }) };
 const events = (mock) => sent(mock, '/events').flatMap((r) => r.body.events);
 
 test('a DSC call heard on an NMEA 0183 connection goes at once, and its $--DSE as an event of its own', async (t) => {

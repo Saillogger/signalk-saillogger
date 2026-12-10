@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
-const { EventUplink, eventQueue, GAP_MS, RETRY_FIRST_MS, HALT_MS, REFUSALS } = require('../lib/uplink/events');
+const { EventUplink, eventQueue, GAP_MS, RETRY_FIRST_MS, RETRY_MAX_MS, HALT_MS, REFUSALS } = require('../lib/uplink/events');
 const constants = require('../lib/constants');
 const { controlledClock, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
@@ -13,14 +13,15 @@ function scriptedClient(script) {
   const client = { requests: [] };
   client.post = async (p, body) => {
     client.requests.push({ path: p, body: JSON.parse(JSON.stringify(body)) });
-    return { body: null, ...(script(body.events, client.requests.length) || { status: 200, body: { rejected: [] } }) };
+    return { body: null, ...(script(body.events, client.requests.length) || ok(body.events.length)) };
   };
   return client;
 }
 
-const ok = () => ({ status: 200, body: { rejected: [] } });
+/** The service's answer to a batch of calls. */
+const ok = (accepted = 1, rejected = []) => ({ status: 200, body: { accepted, rejected, serverTime: 1765000000000 } });
 
-function setup(t, script = ok, { dir = path.join(tmpdir(t), 'events'), start } = {}) {
+function setup(t, script = (events) => ok(events.length), { dir = path.join(tmpdir(t), 'events'), start } = {}) {
   const { clock, time } = controlledClock(start);
   const queue = eventQueue({ dir, now: () => clock.monoNow(), fsync: false });
   const client = scriptedClient(script);
@@ -113,6 +114,28 @@ test('a 403 or a 429 keeps the calls, retried with the backoff', async (t) => {
   assert.equal(queue.count, 0);
 });
 
+test('a 2xx without the service\'s answer keeps the calls, retried with the backoff', async (t) => {
+  const answers = [{ status: 200, body: null }, { status: 200, body: { rejected: [] } }, { status: 204 }, { status: 201, body: ok().body }];
+  const { uplink, client, queue, time } = setup(t, (events) => answers.shift() || ok(events.length));
+  const sent = call();
+  uplink.add(sent, 1000);
+  await uplink.step();
+  // At random 0.5 the waits are exactly 10, 20, 40 and 80 s.
+  for (const wait of [10, 20, 40, 80].map((s) => s * 1000)) {
+    const before = client.requests.length;
+    time.advance(wait - 1);
+    await uplink.step();
+    assert.equal(client.requests.length, before, `not before ${wait} ms`);
+    time.advance(1);
+    await uplink.step();
+    assert.equal(client.requests.length, before + 1, `at ${wait} ms`);
+  }
+  assert.equal(client.requests.length, 5);
+  assert.equal(queue.count, 0, 'delivered on the fifth, the service\'s 200');
+  assert.equal(uplink.stats.sent, 1);
+  assert.ok(client.requests.every((r) => r.body.events[0].id === sent.id), 'the same call each time');
+});
+
 test('a 413 splits the batch until the calls go, in order', async (t) => {
   const { uplink, client, queue, time } = setup(t, (events) => (events.length > 2 ? { status: 413 } : ok()));
   const calls = Array.from({ length: 5 }, () => call());
@@ -126,7 +149,7 @@ test('a 413 splits the batch until the calls go, in order', async (t) => {
 });
 
 test('a 200 clears the batch, and the calls it lists as rejected are counted', async (t) => {
-  const { uplink, queue } = setup(t, () => ({ status: 200, body: { rejected: [{ index: 1, reason: 'bad call' }] } }));
+  const { uplink, queue } = setup(t, () => ok(1, [{ index: 1, reason: 'bad call' }]));
   uplink.add(call(), 1000);
   uplink.add(call(), 1000);
   uplink.add(call(), 1000);
@@ -158,7 +181,7 @@ test('calls waiting survive a restart, and go with the same ids', async (t) => {
   await first.uplink.step();
   assert.equal(first.queue.count, 2);
 
-  const second = setup(t, ok, { dir: first.dir });
+  const second = setup(t, (events) => ok(events.length), { dir: first.dir });
   assert.equal(second.queue.count, 2);
   await second.uplink.step();
   assert.deepEqual(ids(second.client.requests[0]), calls.map((c) => c.id));
