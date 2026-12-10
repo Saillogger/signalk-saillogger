@@ -53,7 +53,7 @@ test('requests carry the Collector ID as a bearer token, never in the URL', asyn
   assert.ok(!seen.url.includes(ID));
 });
 
-test('small bodies go plain, bodies of a kilobyte or more gzipped', async (t) => {
+test('bodies go gzipped when that makes the request smaller, and plain otherwise', async (t) => {
   const got = [];
   const { url } = await serve(t, async (req, res) => {
     got.push({ encoding: req.headers['content-encoding'], body: JSON.parse(await readBody(req)) });
@@ -62,14 +62,52 @@ test('small bodies go plain, bodies of a kilobyte or more gzipped', async (t) =>
   });
   const c = client(url);
   t.after(() => c.close());
-  const small = { samples: [] };
-  const large = { samples: Array.from({ length: 40 }, (_, i) => ({ t: i, position: { lat: 1, lon: 2 } })) };
-  assert.equal((await c.post('/telemetry', small)).status, 204);
-  assert.equal((await c.post('/telemetry', large)).status, 204);
-  assert.equal(got[0].encoding, undefined);
-  assert.deepEqual(got[0].body, small);
-  assert.equal(got[1].encoding, 'gzip');
-  assert.deepEqual(got[1].body, large);
+  const position = { lat: 31.4159265, lon: -42.7182818 };
+  const values = {
+    'environment.depth.belowTransducer': 6.412345, 'environment.wind.speedTrue': 4.823154,
+    'environment.outside.temperature': 291.1523, 'environment.outside.pressure': 101523.4,
+    'environment.water.temperature': 288.7012, 'electrical.batteries.0.voltage': 12.84123,
+    'electrical.batteries.0.current': -3.412345, 'electrical.batteries.0.capacity.stateOfCharge': 0.92,
+    'electrical.batteries.1.voltage': 13.11234, 'electrical.solar.0.panelPower': 142.5123,
+    'tanks.fuel.0.currentLevel': 0.6512345, 'tanks.freshWater.0.currentLevel': 0.4312345,
+    'navigation.speedThroughWater': 2.871234, 'environment.inside.temperature': 294.2512,
+  };
+  const bodies = [
+    // A keepalive: below the size worth trying.
+    { samples: [] },
+    // One sample with no values: gzip saves less than its header line costs.
+    { samples: [{ t: 1797000000000, position, sog: 2.912345, cog: 3.141593, heading: 1.570796 }] },
+    // Three samples with no values, about 300 bytes: gzip saves more than half.
+    { samples: [0, 1, 2].map((i) => ({ t: 1797000000000 + i * 60000, position, sog: 2.912345, cog: 3.141593 })) },
+    // One sample with values, under a kilobyte: gzip halves it.
+    { samples: [{ t: 1797000000000, position, sog: 2.912345, cog: 3.141593, values }] },
+    // Many samples.
+    { samples: Array.from({ length: 40 }, (_, i) => ({ t: i, position: { lat: 1, lon: 2 } })) },
+  ];
+  for (const body of bodies) assert.equal((await c.post('/telemetry', body)).status, 204);
+  assert.deepEqual(got.map((r) => r.encoding), [undefined, undefined, 'gzip', 'gzip', 'gzip']);
+  assert.deepEqual(got.map((r) => r.body), bodies);
+});
+
+test('an unused connection stays open for the next request, then closes', async (t) => {
+  const ports = [];
+  const { url } = await serve(t, (req, res) => {
+    ports.push(req.socket.remotePort);
+    res.setHeader('Content-Type', 'application/json');
+    res.end('{"ok":true}');
+  });
+  const c = client(url, { keepOpenMs: 400 });
+  t.after(() => c.close());
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  assert.equal((await c.get('/configuration')).status, 200);
+  await pause(100);
+  assert.equal((await c.get('/configuration')).status, 200);
+  await pause(1000);
+  assert.equal((await c.get('/configuration')).status, 200);
+  assert.equal(ports[1], ports[0], 'the second request went on the first connection');
+  assert.notEqual(ports[2], ports[1], 'the third request needed a new connection');
+  // No TCP keep-alive probe starts while a connection is kept open.
+  assert.ok(c.agent.keepAliveMsecs > c.agent.options.timeout);
 });
 
 test('statuses come through with their bodies; an empty or non-JSON body is null', async (t) => {
@@ -119,6 +157,20 @@ test('a server that goes quiet is given up on after the idle deadline', async (t
   assert.ok(Date.now() - started < 2000);
 });
 
+test('a connection that never gets set up is given up on after the idle deadline', async (t) => {
+  const dns = require('dns');
+  const lookup = dns.lookup;
+  dns.lookup = () => {}; // a lookup that never answers, and sends nothing
+  t.after(() => { dns.lookup = lookup; });
+  const c = client('http://stall.invalid/api/v2/collector', { idleTimeoutMs: 100, totalTimeoutMs: 5000 });
+  t.after(() => c.close());
+  const started = Date.now();
+  const answer = await c.get('/configuration');
+  assert.equal(answer.status, 0);
+  assert.equal(answer.error.code, 'ETIMEDOUT');
+  assert.ok(Date.now() - started < 2000);
+});
+
 test('a server that trickles bytes is given up on after the total deadline', async (t) => {
   const { url } = await serve(t, (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -153,6 +205,20 @@ test('a kept-alive connection the server dropped is retried once on a new one', 
   const second = await c.get('/configuration');
   assert.equal(second.status, 200);
   assert.equal(requests, 3, 'the dropped request went once more');
+});
+
+test('a client closed while a body is being packed sends nothing', async (t) => {
+  let requests = 0;
+  const { url } = await serve(t, (req, res) => {
+    requests += 1;
+    res.end();
+  });
+  const c = client(url);
+  const pending = c.post('/telemetry', { samples: [0, 1, 2, 3, 4].map((i) => ({ t: i, position: { lat: 1, lon: 2 } })) });
+  c.close();
+  assert.equal((await pending).status, 0);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(requests, 0);
 });
 
 test('a closed client sends nothing', async (t) => {
