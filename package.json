@@ -5,7 +5,7 @@
   "main": "index.js",
   "signalk-plugin-enabled-by-default": true,
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test --require ./test/helpers/net-guard.js test/*.test.js"
   },
   "keywords": [
     "signalk-node-server-plugin"

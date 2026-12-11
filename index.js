@@ -19,8 +19,13 @@
 
 const { Runtime } = require('./lib/runtime');
 const { PLUGIN_ID, PLUGIN_NAME } = require('./lib/constants');
+const { COLLECTOR_ID_OPTION } = require('./lib/pairing/option-import');
 
-module.exports = function saillogger(app) {
+/**
+ * @param {object} app             the Signal K server
+ * @param {object} runtimeOptions  for tests: what Runtime takes besides the options
+ */
+module.exports = function saillogger(app, runtimeOptions) {
   let runtime = null;
 
   const plugin = {
@@ -31,13 +36,8 @@ module.exports = function saillogger(app) {
     // The option names are those of earlier versions, so an upgrade keeps them.
     schema: {
       type: 'object',
-      required: ['uuid'],
       properties: {
-        uuid: {
-          type: 'string',
-          title: 'Collector ID',
-          description: 'From saillogger.com: Settings › Boat, in the Identity card. Keep it private: it lets whoever holds it report as your boat.',
-        },
+        uuid: { ...COLLECTOR_ID_OPTION },
         source: {
           type: 'string',
           title: 'GPS source (optional)',
@@ -48,7 +48,7 @@ module.exports = function saillogger(app) {
 
     start(options) {
       if (runtime) runtime.stop();
-      runtime = new Runtime(app, options);
+      runtime = new Runtime(app, options, runtimeOptions);
       if (!runtime.start()) runtime = null;
     },
 

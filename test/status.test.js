@@ -1,0 +1,106 @@
+'use strict';
+
+/*
+ * The line the Signal K admin shows for the plugin.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { describePlugin, PairingState } = require('../lib/status');
+const { LinkState } = require('../lib/uplink/policy');
+
+const OK = {
+  link: LinkState.OK, lastStatus: 204, nextTelemetryInMs: 60000, lastUploadAgoMs: 1000, waiting: 0, evicted: 0,
+  positionAgoMs: 0, clockSet: true, clockCorrectionMs: 0, testServer: null, storage: { degraded: false },
+};
+
+function line(fields) {
+  return describePlugin({
+    pairing: PairingState.PAIRED, label: 'Test Boat', anchorOnly: false, session: OK, linkFile: '/data/link.json',
+    linkError: null, unsaved: null, optionError: null, failure: null, portInUse: null, testServer: null, ...fields,
+  });
+}
+
+test('unpaired, and while a window is open', () => {
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null }),
+    { status: 'Not paired with Saillogger. Pair it from the Saillogger app on the boat\'s network.' });
+  assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null }), { status: 'Pairing with Saillogger…' });
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, testServer: '127.0.0.1:8080' }),
+    { status: 'Not paired with Saillogger. Pair it from the Saillogger app on the boat\'s network. Test server: 127.0.0.1:8080.' });
+});
+
+test('paired: the boat\'s label, and whether it logs', () => {
+  assert.deepEqual(line({}), { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now.' });
+  assert.deepEqual(line({ label: null }), { status: 'Paired with Saillogger · logging. Last upload just now.' });
+  assert.deepEqual(line({ anchorOnly: true }), { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging.' });
+});
+
+test('anchor-only, the line says nothing of uploads, samples or the GPS', () => {
+  const session = { ...OK, waiting: 3, evicted: 2, positionAgoMs: null, storage: { degraded: true, inMemory: 3, error: 'EACCES' } };
+  assert.match(line({ session }).status, /Last upload just now.*3 samples waiting.*No GPS position.*cannot be written to disk.*2 old samples dropped/);
+  assert.deepEqual(line({ session, anchorOnly: true }), { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging.' });
+  assert.deepEqual(line({ session: { ...session, lastUploadAgoMs: 3 * 3600 * 1000 }, anchorOnly: true }),
+    { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging.' });
+  const retrying = { ...session, link: LinkState.RETRYING, lastStatus: 503 };
+  assert.deepEqual(line({ session: retrying, anchorOnly: true }), {
+    status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. Cannot reach Saillogger (HTTP 503): nothing waiting, trying again in 1 min.',
+  });
+});
+
+test('Saillogger refusing the Collector ID is an error, after the pairing', () => {
+  assert.deepEqual(line({ session: { ...OK, link: LinkState.UNAUTHORIZED } }),
+    { error: 'Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min.' });
+  assert.deepEqual(line({ session: { ...OK, link: LinkState.UNKNOWN_COLLECTOR } }),
+    { error: 'Paired with Saillogger: Test Boat · logging. Saillogger does not know the Collector ID (HTTP 404): checking again in 1 min.' });
+});
+
+test('a claim from the app that could not be written to disk is an error while unpaired', () => {
+  const unpaired = { pairing: PairingState.UNPAIRED, label: null, unsavedClaim: 'EACCES' };
+  assert.deepEqual(line(unpaired), { error: 'The pairing from the Saillogger app could not be written to disk (EACCES), so the plugin is not paired.' });
+  assert.deepEqual(line({ ...unpaired, optionError: 'Not an ID.', portInUse: 27853, testServer: '127.0.0.1:8080' }), {
+    error: 'The pairing from the Saillogger app could not be written to disk (EACCES), so the plugin is not paired. Not an ID. '
+      + 'Port 27853 is in use by another program, so the Saillogger app cannot reach this device. Test server: 127.0.0.1:8080.',
+  });
+});
+
+test('a link.json that cannot be read, or a run that could not start, is an error', () => {
+  assert.deepEqual(line({ pairing: PairingState.UNREADABLE, label: null, linkError: 'EINVAL' }),
+    { error: 'The pairing with Saillogger could not be read from /data/link.json (EINVAL), so nothing is sent.' });
+  assert.deepEqual(line({ failure: 'no disk' }), { error: 'Saillogger could not start: no disk' });
+});
+
+test('a pairing not on disk is said; a port held by another program is a note while paired, an error while not', () => {
+  assert.deepEqual(line({ unsaved: 'EACCES' }),
+    { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. The pairing could not be written to disk (EACCES).' });
+  assert.deepEqual(line({ portInUse: 27853 }),
+    { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Port 27853 is in use by another program.' });
+  assert.deepEqual(line({ portInUse: 27853, session: { ...OK, link: LinkState.UNAUTHORIZED } }), {
+    error: 'Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ' +
+      'Port 27853 is in use by another program.',
+  });
+  const held = ' Port 27853 is in use by another program, so the Saillogger app cannot reach this device.';
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, portInUse: 27853 }),
+    { error: `Not paired with Saillogger. Pair it from the Saillogger app on the boat's network.${held}` });
+  assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, portInUse: 27853 }), { error: `Pairing with Saillogger…${held}` });
+});
+
+test('a Collector ID option that is not one is an error while unpaired, and a note while paired', () => {
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, optionError: 'Not an ID.' }), { error: 'Not an ID.' });
+  assert.deepEqual(line({ label: null, optionError: 'Not an ID.' }), { status: 'Paired with Saillogger · logging. Last upload just now. Not an ID.' });
+});
+
+test('a plugin that cannot announce itself on the network says so while unpaired or pairing, and not once paired', () => {
+  const note = ' The plugin cannot announce itself on the network: enter this device\'s address in the Saillogger app.';
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true }),
+    { status: `Not paired with Saillogger. Pair it from the Saillogger app on the boat's network.${note}` });
+  assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, unannounced: true, testServer: '127.0.0.1:8080' }),
+    { status: `Pairing with Saillogger…${note} Test server: 127.0.0.1:8080.` });
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true, optionError: 'Not an ID.' }),
+    { error: `Not an ID.${note}` });
+  assert.deepEqual(line({ unannounced: true }), line({}));
+  assert.deepEqual(line({ pairing: PairingState.UNREADABLE, label: null, linkError: 'EINVAL', unannounced: true }),
+    line({ pairing: PairingState.UNREADABLE, label: null, linkError: 'EINVAL' }));
+  // A held port says the app cannot reach the device at all.
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true, portInUse: 27853 }),
+    line({ pairing: PairingState.UNPAIRED, label: null, portInUse: 27853 }));
+});

@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const http = require('http');
 const zlib = require('zlib');
-const { CollectorClient } = require('../lib/http/client');
+const { CollectorClient, retryAfterMs } = require('../lib/http/client');
 
 const ID = 'ABCDEFGH12345678XY';
 
@@ -32,7 +32,7 @@ function readBody(req) {
 }
 
 function client(url, options = {}) {
-  return new CollectorClient({ baseUrl: url, collectorId: ID, userAgent: 'test/1.0', ...options });
+  return new CollectorClient({ baseUrl: url, token: ID, userAgent: 'test/1.0', ...options });
 }
 
 test('requests carry the Collector ID as a bearer token, never in the URL', async (t) => {
@@ -231,4 +231,69 @@ test('a closed client sends nothing', async (t) => {
   c.close();
   assert.equal((await c.get('/configuration')).status, 0);
   assert.equal(requests, 0);
+});
+
+test('every request names the installation, when there is one', async (t) => {
+  const seen = [];
+  const { url } = await serve(t, (req, res) => {
+    seen.push(req.headers['saillogger-installation'] ?? null);
+    res.statusCode = 204;
+    res.end();
+  });
+  const named = client(url, { installationId: '0123456789abcdef0123456789abcdef' });
+  const unnamed = client(url);
+  t.after(() => {
+    named.close();
+    unnamed.close();
+  });
+  await named.get('/configuration');
+  await named.post('/telemetry', { samples: [] });
+  await unnamed.get('/configuration');
+  assert.deepEqual(seen, ['0123456789abcdef0123456789abcdef', '0123456789abcdef0123456789abcdef', null]);
+});
+
+test('a 410 {"error":"unlinked"} is reported to onUnlinked; no other answer is', async (t) => {
+  const answers = {
+    '/unlinked': [410, '{"error":"unlinked"}'],
+    '/gone': [410, '{"error":"gone"}'],
+    '/more': [410, '{"error":"unlinked","detail":"x"}'],
+    '/empty': [410, ''],
+    '/forbidden': [403, '{"error":"unlinked"}'],
+    '/missing': [404, '{"error":"unlinked"}'],
+  };
+  const { url } = await serve(t, (req, res) => {
+    const [status, body] = answers[req.url.slice('/api/v2/collector'.length)];
+    res.statusCode = status;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(body);
+  });
+  const reported = [];
+  const c = client(url, { onUnlinked: () => reported.push('unlinked') });
+  t.after(() => c.close());
+  for (const route of Object.keys(answers)) {
+    const answer = await c.get(route);
+    assert.equal(answer.status, answers[route][0]);
+    assert.equal(reported.length, 1, route);
+  }
+  assert.deepEqual(reported, ['unlinked']);
+});
+
+test('the answer carries its headers, and Retry-After reads as seconds or a date', async (t) => {
+  const { url } = await serve(t, (req, res) => {
+    res.statusCode = 429;
+    res.setHeader('Retry-After', '30');
+    res.end();
+  });
+  const c = client(url);
+  t.after(() => c.close());
+  const answer = await c.get('/pairing');
+  assert.equal(answer.status, 429);
+  assert.equal(retryAfterMs(answer.headers), 30000);
+  const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+  assert.equal(retryAfterMs({ 'retry-after': 'Thu, 10 Dec 2026 12:01:00 GMT' }, now), 60000);
+  assert.equal(retryAfterMs({ 'retry-after': 'Thu, 10 Dec 2026 11:00:00 GMT' }, now), 0);
+  assert.equal(retryAfterMs({ 'retry-after': 'soon' }, now), null);
+  assert.equal(retryAfterMs({ 'retry-after': '' }, now), null);
+  assert.equal(retryAfterMs({}, now), null);
+  assert.equal(retryAfterMs(undefined, now), null);
 });

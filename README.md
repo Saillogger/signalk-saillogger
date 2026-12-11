@@ -7,10 +7,23 @@ See [announcements](https://community.saillogger.com/category/5/announcements-an
 ## Get started
 
 1. Create an account on [Saillogger.com](https://saillogger.com/).
-2. Copy your boat's **Collector ID** from **Settings › Boat**, in the **Identity** card.
-3. Install this plugin from the Signal K app store, open its configuration, paste the Collector ID and enable it.
+2. Install this plugin from the Signal K app store. Until it is paired with a boat, it collects nothing and sends nothing.
+3. Pair it with your boat, in either of two ways:
+   - from the Saillogger app, on a phone connected to the boat's network ([below](#pairing));
+   - or copy your boat's **Collector ID** from **Settings › Boat** on saillogger.com, in the **Identity** card, and paste it into the plugin's configuration. The plugin stores it, then clears the field.
 
-The plugin's status line in the Signal K admin says what it is doing. Keep the Collector ID private: whoever holds it can report as your boat. Only one device should report a boat at a time, or her trips are logged twice.
+The plugin's status line in the Signal K admin says whether it is paired and what it is doing. Keep the Collector ID private: whoever holds it can report as your boat. Only one device should report a boat at a time, or her trips are logged twice.
+
+## Pairing
+
+- The Saillogger app pairs the plugin with your boat over the boat's network.
+- Until it is paired, the plugin contacts Saillogger only while a pairing is under way.
+- Once paired, it stays paired across restarts and upgrades.
+- If Saillogger ends the pairing, the plugin deletes it and the data it kept for the boat, and can be paired again from the app.
+
+## Local API
+
+The plugin answers the Saillogger app on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the app finds it; where it cannot, its status line says so, and the device's address can be entered in the app instead.
 
 ## What it sends
 
@@ -18,6 +31,12 @@ The plugin's status line in the Signal K admin says what it is doing. Keep the C
 - **Boat details**, hourly: her name, MMSI, dimensions and type as Signal K knows them, the plugin version, the device it runs on and a serial number derived from its machine ID, and the list of readings the boat offers, so you can pick them on saillogger.com.
 - **AIS targets**, every five minutes, if you turned that on in Saillogger: new position reports of the targets your receiver hears, with their names and details.
 - **DSC calls** from your VHF radio, right away ([below](#dsc-calls)).
+
+Every request names the installation, by an ID the plugin makes at random the first time it starts.
+
+## Anchor-only boats
+
+A boat set up in Saillogger as anchor-only is not logged: the plugin takes no samples. It still sends a keepalive every telemetry interval, the boat details without the list of readings, the AIS targets if you turned them on, and DSC calls.
 
 ## Offline and at sea
 
@@ -33,11 +52,12 @@ The plugin only listens, so Signal K's own handling of DSC and any other DSC plu
 
 ## Upgrading from version 5
 
-Your settings carry over, and samples that version 5.1 or later had not sent yet are sent first. Versions before 5.1 kept waiting samples in a cache that the upgrade removes without sending them, so let an older version finish sending before you upgrade.
+Your settings carry over. The Collector ID moves from the plugin's configuration into its pairing, and the field is cleared. Samples that version 5.1 or later had not sent yet are sent first. Versions before 5.1 kept waiting samples in a cache that the upgrade removes without sending them, so let an older version finish sending before you upgrade.
 
 ## Troubleshooting
 
-- The status line in **Server › Plugin Config** says whether the plugin is connected, how many samples are waiting, and what to do if Saillogger does not accept the Collector ID.
+- The status line in **Server › Plugin Config** says whether the plugin is paired and connected, how many samples are waiting, and what to do if Saillogger does not accept the Collector ID.
+- The pairing is kept in `link.json`, in the plugin's data directory. If that file cannot be read, the status line says so, and the plugin sends nothing until it can be read; it stays paired.
 - `GET /plugins/signalk-saillogger/status` on the Signal K server returns the plugin's state in detail (never the full Collector ID).
 - For the full picture, enable debug logging for `signalk-saillogger` in the Signal K server log.
 - [Support pages](https://saillogger.com/support/) and the [community forum](https://community.saillogger.com/).

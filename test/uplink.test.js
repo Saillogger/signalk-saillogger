@@ -49,7 +49,7 @@ function defaultScript(method, p, body) {
   return { status: 404 };
 }
 
-function setup(t, script = defaultScript, { aisEntries = [] } = {}) {
+function setup(t, script = defaultScript, { aisEntries = [], anchorOnly } = {}) {
   const { clock, time } = controlledClock();
   const journal = new Journal(path.join(tmpdir(t), 'journal'), { fsync: false }).open();
   const client = scriptedClient(script);
@@ -61,7 +61,7 @@ function setup(t, script = defaultScript, { aisEntries = [] } = {}) {
   };
   const aisSent = [];
   const uplink = new Uplink({
-    client, policy, journal, settings, clock, random: () => 0.5,
+    client, policy, journal, settings, clock, random: () => 0.5, anchorOnly,
     metadata: () => ({ integration: 'Signal K', availableKeys: [] }),
     keysVersion: () => 1,
     ais: { pending: () => aisEntries, sent: (entries) => aisSent.push(...entries) },
@@ -349,6 +349,30 @@ test('AIS: nothing during the warm-up, and targets marked sent only once deliver
   assert.equal(aisSent.length, 3);
   const posted = client.requests.filter((r) => r.path === '/ais');
   assert.deepEqual(posted[posted.length - 1].body.targets, [{ mmsi: 1 }, { mmsi: 2 }, { mmsi: 3 }]);
+});
+
+test('while the boat is anchor-only, telemetry is the keepalive alone, and samples kept stay kept', async (t) => {
+  let anchorOnly = true;
+  const { uplink, client, journal, sample, time, clock } = setup(t, defaultScript, { anchorOnly: () => anchorOnly });
+  for (let i = 0; i < 5; i++) journal.append(sample(i));
+  await uplink.step();
+  await uplink.step();
+  await uplink.step();
+  assert.deepEqual(paths(client), ['GET /configuration', 'POST /metadata', 'POST /telemetry']);
+  assert.deepEqual(client.requests[2].body, { samples: [] });
+  await settle(uplink, clock);
+  assert.equal(client.requests.length, 3, 'the samples kept do not hurry the next request');
+  time.advance(60 * 1000);
+  await settle(uplink, clock);
+  const telemetry = client.requests.filter((r) => r.path === '/telemetry');
+  assert.equal(telemetry.length, 2);
+  assert.deepEqual(telemetry[1].body, { samples: [] });
+  assert.equal(journal.count, 5);
+  anchorOnly = false;
+  time.advance(60 * 1000);
+  await settle(uplink, clock);
+  assert.equal(client.requests.filter((r) => r.path === '/telemetry').at(-1).body.samples.length, 5);
+  assert.equal(journal.count, 0, 'once the boat logs again, they go');
 });
 
 test('an unknown Collector ID stops everything but the configuration check', async (t) => {

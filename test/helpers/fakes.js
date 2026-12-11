@@ -1,7 +1,9 @@
 'use strict';
 
+const http = require('http');
 const { EventEmitter } = require('events');
 const { Clock } = require('../../lib/clock');
+const { FakeSocket } = require('./mdns');
 
 const BASE = Date.UTC(2026, 10, 20, 14, 0, 0);
 
@@ -30,7 +32,9 @@ class FakeApp extends EventEmitter {
     this.config = { version };
     this.statuses = [];
     this.errors = [];
+    this.shown = []; // { status } or { error }, in the order the plugin set them
     this.debugLines = [];
+    this.savedOptions = []; // what the plugin saved as its options
     this.subscriptions = [];
     this.replay = []; // deltas handed to each new subscription, as Signal K's cache does
     this.subscriptionmanager = {
@@ -66,10 +70,22 @@ class FakeApp extends EventEmitter {
 
   setPluginStatus(message) {
     this.statuses.push(message);
+    this.shown.push({ status: message });
+  }
+
+  savePluginOptions(configuration, callback) {
+    this.savedOptions.push(JSON.parse(JSON.stringify(configuration)));
+    callback(null);
   }
 
   setPluginError(message) {
     this.errors.push(message);
+    this.shown.push({ error: message });
+  }
+
+  /** The line Signal K shows for the plugin now: { status } or { error }. */
+  get line() {
+    return this.shown.length ? this.shown[this.shown.length - 1] : {};
   }
 
   debug(...args) {
@@ -98,4 +114,50 @@ class FakeApp extends EventEmitter {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-module.exports = { controlledClock, FakeApp, sleep, BASE };
+// A LAN address on loopback, for the local API in tests.
+const LOOPBACK = Object.freeze({ name: 'test0', address: '127.0.0.1', family: 'IPv4', prefix: 8 });
+
+// The mDNS responder's probes and announcements, quicker than they are.
+const MDNS_TIMING = Object.freeze({ probeWaitMs: 0, probeIntervalMs: 5, announceIntervalMs: 5, closeWaitMs: 100 });
+
+/**
+ * Runtime options for a test: the local API on loopback, on a port of its
+ * own, and the mDNS responder on a fake socket.
+ */
+function testRuntime({ env = {}, localApi = {}, mdns = {}, ...rest } = {}) {
+  return {
+    env,
+    localApi: { port: 0, addresses: () => [LOOPBACK], hostName: 'testhost', ...localApi },
+    mdns: { createSocket: () => new FakeSocket(), addresses: () => [LOOPBACK], timing: MDNS_TIMING, ...mdns },
+    ...rest,
+  };
+}
+
+/**
+ * A request to the local API on loopback, as the app makes it (Host: an IP
+ * literal, Saillogger-App: test/1.0), with `headers` added, or left out when
+ * given as undefined: { status, headers, body }, status 0 when the
+ * connection closed unanswered.
+ */
+function localGet(port, path, { method = 'GET', headers = {}, localAddress } = {}) {
+  const sent = { Host: `127.0.0.1:${port}`, 'Saillogger-App': 'test/1.0', ...headers };
+  for (const name of Object.keys(sent)) {
+    if (sent[name] === undefined) delete sent[name];
+  }
+  return new Promise((resolve) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path, method, localAddress, agent: false, headers: sent,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, headers: res.headers, body: text ? JSON.parse(text) : null });
+      });
+    });
+    req.on('error', (error) => resolve({ status: 0, error }));
+    req.end();
+  });
+}
+
+module.exports = { controlledClock, FakeApp, sleep, BASE, LOOPBACK, testRuntime, localGet };

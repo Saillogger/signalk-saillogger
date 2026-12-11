@@ -11,7 +11,7 @@ const path = require('path');
 const { Runtime } = require('../lib/runtime');
 const pluginFactory = require('../index');
 const { fakeServer } = require('./helpers/fake-server');
-const { FakeApp, sleep } = require('./helpers/fakes');
+const { FakeApp, sleep, testRuntime } = require('./helpers/fakes');
 const { refuseSegmentWrites, denySegmentAccess } = require('./helpers/faults');
 const { Journal } = require('../lib/store/journal');
 const { tmpdir } = require('./helpers/tmp');
@@ -73,7 +73,7 @@ async function startRuntime(t, { dataDir, routes } = {}) {
   const url = await mock.listen();
   const dir = dataDir || tmpdir(t);
   const app = boat(dir);
-  const runtime = new Runtime(app, { uuid: ` ${ID} ` }, { env: { SAILLOGGER_API_URL: url } });
+  const runtime = new Runtime(app, { uuid: ` ${ID} ` }, testRuntime({ env: { SAILLOGGER_API_URL: url } }));
   assert.equal(runtime.start(), true);
   t.after(async () => {
     await runtime.stop();
@@ -184,7 +184,7 @@ test('what 5.x left waiting is imported and goes first', async (t) => {
 test('an unknown Collector ID shows an error, and nothing more is sent', async (t) => {
   const { mock, app } = await startRuntime(t, { routes: { 'GET /configuration': { status: 404 } } });
   await until(() => app.errors.length > 0, 'the error');
-  assert.match(app.errors[app.errors.length - 1], /does not know this Collector ID/);
+  assert.match(app.errors[app.errors.length - 1], /does not know the Collector ID \(HTTP 404\)/);
   await sleep(100);
   assert.equal(mock.requests.length, 1);
 });
@@ -194,7 +194,7 @@ test('stopping lets go of everything', async (t) => {
   const url = await mock.listen();
   t.after(() => mock.close());
   const app = boat(tmpdir(t));
-  const runtime = new Runtime(app, { uuid: ID }, { env: { SAILLOGGER_API_URL: url } });
+  const runtime = new Runtime(app, { uuid: ID }, testRuntime({ env: { SAILLOGGER_API_URL: url } }));
   t.after(() => runtime.stop());
   runtime.start();
   await until(() => mock.requests.length >= 3, 'the first requests');
@@ -210,21 +210,28 @@ test('stopping lets go of everything', async (t) => {
   assertAuthorized(mock);
 });
 
-test('the plugin: its schema keeps the option names, and a missing or malformed ID is shown', (t) => {
+test('the plugin: its schema keeps the option names, the Collector ID optional; a malformed one is shown', async (t) => {
   const app = boat(tmpdir(t));
-  const plugin = pluginFactory(app);
+  const plugin = pluginFactory(app, testRuntime({ env: { SAILLOGGER_API_URL: 'http://127.0.0.1:9/api' } }));
   assert.equal(plugin.id, 'signalk-saillogger');
   assert.deepEqual(Object.keys(plugin.schema.properties), ['uuid', 'source']);
-  plugin.start({});
-  assert.match(app.errors.pop(), /Enter the boat's Collector ID/);
-  plugin.start({ uuid: 'not an id' });
-  assert.match(app.errors.pop(), /does not look like one/);
-  plugin.stop();
+  assert.equal(plugin.schema.required, undefined);
   const routes = {};
   plugin.registerWithRouter({ get: (p, handler) => { routes[p] = handler; } });
-  let body;
-  routes['/status']({}, { json: (b) => { body = b; } });
-  assert.deepEqual(body, { running: false });
+  const status = () => {
+    let body;
+    routes['/status']({}, { json: (b) => { body = b; } });
+    return body;
+  };
+  plugin.start({});
+  assert.match(app.statuses.pop(), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+  assert.equal(status().running, true);
+  assert.equal(status().pairing.state, 'unpaired');
+  plugin.start({ uuid: 'not an id' });
+  assert.match(app.errors.pop(), /does not look like one/);
+  assert.deepEqual(app.savedOptions, [], 'a malformed ID stays in the settings');
+  await plugin.stop();
+  assert.deepEqual(status(), { running: false });
 });
 
 test('the status route tells all but the Collector ID', async (t) => {
@@ -244,7 +251,7 @@ test('a data directory that cannot be written: samples kept in memory, and still
   const mock = fakeServer(ROUTES);
   const url = await mock.listen();
   const app = boat(path.join(base, 'not-a-directory', 'saillogger'));
-  const runtime = new Runtime(app, { uuid: ID }, { env: { SAILLOGGER_API_URL: url } });
+  const runtime = new Runtime(app, { uuid: ID }, testRuntime({ env: { SAILLOGGER_API_URL: url } }));
   t.after(async () => {
     await runtime.stop();
     await mock.close();
@@ -385,7 +392,7 @@ test('restarted on the same app, as Signal K does, the plugin sends each call on
   t.after(() => mock.close());
   const app = boat(tmpdir(t));
   for (let run = 1; run <= 3; run++) {
-    const runtime = new Runtime(app, { uuid: ID }, { env: { SAILLOGGER_API_URL: url } });
+    const runtime = new Runtime(app, { uuid: ID }, testRuntime({ env: { SAILLOGGER_API_URL: url } }));
     t.after(() => runtime.stop());
     runtime.start();
     app.emit('nmea0183', DISTRESS);
