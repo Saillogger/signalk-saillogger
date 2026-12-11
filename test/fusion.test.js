@@ -23,7 +23,7 @@ const { MediaServer, mimeType, localAddressFor } = require('../lib/fusion/media-
 const { controlledClock, sleep } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 
-const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100 };
+const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
 const SOUND = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(4093, 0x55)]);
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
@@ -565,7 +565,8 @@ for (const format of [3, 4]) {
     assert.deepEqual(renderer.actions.map((a) => a.action), ['Stop', 'SetAVTransportURI', 'Play']);
     const [, set, play] = renderer.actions;
     const levels = stereo.received.filter((c) => c.id !== 'fusionRequestStatus');
-    assert.ok(levels.length === 5 && levels.every((c) => c.seq > set.seq && c.seq < play.seq), 'levels set once the renderer has the sound, before Play');
+    assert.ok(levels.slice(0, 5).every((c) => c.seq > set.seq && c.seq < play.seq), 'levels set once the renderer has the sound, before Play');
+    assert.deepEqual(levels.slice(5).map((c) => c.seq > play.seq && [c.id, c.zone, c.volume]), [0, 1, 2, 3].map((z) => ['fusionSetZoneVolume', z, 12]), 'the zone levels again once on UPnP');
     assert.equal(set.title, 'Anchor alarm');
     assert.match(set.metadata, /<upnp:artist>Boat &amp; Co<\/upnp:artist>/);
     assert.match(set.metadata, /<upnp:album>Anchor dragging<\/upnp:album>/);
@@ -684,6 +685,41 @@ test('another source taking the stereo: the alarm taken back with a new title an
   assert.ok(stereo.received.slice(received, received + 5).every((c) => c.seq > retake.seq), 'set again once played');
   await alarm.stop();
   assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] }, 'the source before the alarm, not the one that took over');
+});
+
+test('a Play that switches the stereo to UPnP: its zone levels set again relevelMs later, once; not after a Play already on UPnP', async (t) => {
+  let switches = 0;
+  const onUpnp = (s) => {
+    switches += 1;
+    setTimeout(() => {
+      s.volumes[0] = 5;
+      s.report('volumes');
+    }, 5);
+  };
+  const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { onUpnp } });
+  const zone0 = (from, to = Infinity) => stereo.received.filter((c) => c.id === 'fusionSetZoneVolume' && c.zone === 0 && c.seq > from && c.seq < to).map((c) => c.volume);
+  const alarm = fusion.sound({ file: sound, volume: [12, null, 12, null] });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  let [play] = renderer.plays();
+  assert.equal(switches, 1);
+  assert.deepEqual(zone0(0, play.seq), [12], 'before Play');
+  assert.deepEqual(zone0(play.seq), [12], 'again once on UPnP');
+  assert.deepEqual(stereo.volumes, [12, 3, 12, 1]);
+
+  stereo.freeze();
+  await until(() => renderer.plays().length === 2 && alarm.state === 'confirmed', 'played again on UPnP');
+  play = renderer.plays()[1];
+  assert.equal(switches, 1);
+  assert.deepEqual(zone0(play.seq), [12], 'after Play only');
+
+  stereo.takeOver(AUX);
+  await until(() => renderer.plays().length === 3 && alarm.state === 'confirmed', 'taken back from another source');
+  play = renderer.plays()[2];
+  assert.equal(switches, 2);
+  assert.deepEqual(zone0(play.seq), [12, 12], 'after Play, then again once on UPnP');
+  assert.deepEqual(stereo.volumes, [12, 3, 12, 1]);
+  await alarm.stop();
+  assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 });
 
 test('the sound ending, or its progress stalling: played again with a new title until stopped', async (t) => {

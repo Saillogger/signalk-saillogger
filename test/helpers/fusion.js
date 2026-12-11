@@ -127,15 +127,17 @@ const PLAYING_FLAGS = 0x0101;
  * report the track: its title (unless played untitled), then its progress,
  * one second every tickMs, until trackSeconds, when the track ends.
  * `drop(msg)` true ignores a command; `silent` lists kinds of status it
- * never sends, and `omit` fields it leaves out of its status.
+ * never sends, and `omit` fields it leaves out of its status. `onUpnp(stereo)`
+ * runs when a Play switches it to UPnP from another source.
  */
 class FakeStereo {
   constructor(app, {
     address = 43, format = 4, name = 'Test Stereo', power = true, mute = false,
     volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
     tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, silent = [],
+    onUpnp = null,
   } = {}) {
-    Object.assign(this, { app, address, format, name, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume });
+    Object.assign(this, { app, address, format, name, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp });
     this.silent = new Set(silent);
     this.omit = new Set();
     this.drop = null;
@@ -290,9 +292,11 @@ class FakeStereo {
     this.played.push({ title, titled });
     this._later(() => {
       if (!this.power) return;
+      const switched = this.source !== UPNP;
       this.track = { title: titled ? title : this.track.title, progress: 0, playing: true };
       this.source = UPNP;
       this.report('source');
+      if (switched && this.onUpnp) this.onUpnp(this);
       if (titled) this.report('title');
       this.report('media');
       this.report('progress');
