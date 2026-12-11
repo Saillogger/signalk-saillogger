@@ -36,10 +36,10 @@ const TIMING = {
   fastMs: 20, slowMs: 40, fastForMs: 200, windowMs: 3000, backoffMaxMs: 100, ackFirstMs: 20, ackMaxMs: 100, ackForMs: 2000,
 };
 
-const waiting = { status: 200, body: { state: 'waiting', serverTime: SERVER_TIME } };
+const pending = { status: 200, body: { state: 'pending', serverTime: SERVER_TIME } };
 const claimed = (fields = {}) => ({
   status: 200,
-  body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boat: { label: 'Test Boat' }, ...fields },
+  body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat', ...fields },
 });
 const acknowledged = { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME } };
 const configured = (fields = {}) => ({ status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, ...fields } });
@@ -49,7 +49,7 @@ const telemetryAnswer = (body) => (body.samples.length === 0
   : { status: 200, body: { accepted: body.samples.length, rejected: [], configVersion: 1, refreshMetadata: false, serverTime: SERVER_TIME } });
 
 const ROUTES = {
-  'GET /pairing': waiting,
+  'POST /pairing': pending,
   'POST /pairing/ack': acknowledged,
   'GET /configuration': configured(),
   'POST /metadata': { status: 200 },
@@ -149,9 +149,9 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
 test('pairing from the app: reading the request opens a window, and the claim pairs the plugin', async (t) => {
   let polls = 0;
   const mock = await saillogger(t, {
-    'GET /pairing': () => {
+    'POST /pairing': () => {
       polls += 1;
-      return polls < 3 ? waiting : claimed();
+      return polls < 3 ? pending : claimed();
     },
   });
   const dir = tmpdir(t);
@@ -178,7 +178,7 @@ test('pairing from the app: reading the request opens a window, and the claim pa
   const secret = asked[0].authorization.replace(/^Bearer /, '');
   assert.match(secret, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(crypto.createHash('sha256').update(secret, 'utf8').digest('base64url'), request.secretHash);
-  assert.ok(asked.every((r) => r.method === 'GET' && r.authorization === `Bearer ${secret}` && r.body === null));
+  assert.ok(asked.every((r) => r.method === 'POST' && r.authorization === `Bearer ${secret}` && r.body === null), 'POSTs without a body');
 
   // Then the ack, and the boat reported under her Collector ID.
   await until(() => sent(mock, '/pairing/ack').length === 1 && sent(mock, '/telemetry').length > 0, 'the ack and the keepalive');
@@ -234,7 +234,7 @@ test('restarted while a window is open, the plugin forgets the request; a new re
 test('a claimed answer lost on the way is asked for again', async (t) => {
   let polls = 0;
   const mock = await saillogger(t, {
-    'GET /pairing': () => {
+    'POST /pairing': () => {
       polls += 1;
       return polls === 1 ? { drop: true } : claimed();
     },
@@ -247,9 +247,26 @@ test('a claimed answer lost on the way is asked for again', async (t) => {
   await until(() => /^Paired with Saillogger: Test Boat/.test(status(app)), 'the paired status');
 });
 
+test('a claim names the boat by her boatName, cleaned, or not at all; never by the Collector ID', async (t) => {
+  for (const [boatName, label] of [[' Test\tBoat ', 'Test Boat'], [null, null], [ID, null]]) {
+    const mock = await saillogger(t, { 'POST /pairing': claimed({ boatName }) });
+    const dir = tmpdir(t);
+    const { app, runtime, port } = await startPlugin(t, { mock, dir });
+    await localGet(port, PAIRING);
+    await until(() => fs.existsSync(path.join(dir, LINK_FILE)), 'link.json');
+    const what = String(boatName);
+    assert.deepEqual(readLink(dir).boat, { label }, what);
+    assert.deepEqual((await localGet(port, INFO)).body.boat, { label }, what);
+    const head = label ? `Paired with Saillogger: ${label} · ` : 'Paired with Saillogger · ';
+    await until(() => status(app).startsWith(head), `the paired status, ${what}`);
+    assert.equal([...app.statuses, ...app.debugLines].join('\n').includes(ID), false, what);
+    await runtime.stop();
+  }
+});
+
 test('pairing from the app clears whatever the Collector ID field holds, whitespace included', async (t) => {
   for (const uuid of ['  ', 'not a collector id']) {
-    const mock = await saillogger(t, { 'GET /pairing': claimed() });
+    const mock = await saillogger(t, { 'POST /pairing': claimed() });
     const dir = tmpdir(t);
     const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { uuid, source: 'gps.1' } });
     assert.deepEqual(app.savedOptions, [], uuid);
@@ -263,7 +280,7 @@ test('pairing from the app clears whatever the Collector ID field holds, whitesp
   }
 
   // An empty field is left alone.
-  const mock = await saillogger(t, { 'GET /pairing': claimed() });
+  const mock = await saillogger(t, { 'POST /pairing': claimed() });
   const dir = tmpdir(t);
   const { app, port } = await startPlugin(t, { mock, dir, options: { uuid: '', source: 'gps.1' } });
   await localGet(port, PAIRING);
@@ -325,7 +342,7 @@ test('nothing else unpairs: another 410, a 401, 403, 404 or 500, or no answer', 
 });
 
 test('a 410 {"error":"unlinked"} to the ack unpairs too', async (t) => {
-  const mock = await saillogger(t, { 'GET /pairing': claimed(), 'POST /pairing/ack': UNLINKED });
+  const mock = await saillogger(t, { 'POST /pairing': claimed(), 'POST /pairing/ack': UNLINKED });
   const dir = tmpdir(t);
   const { app, runtime, port } = await startPlugin(t, { mock, dir });
   await localGet(port, PAIRING);
@@ -434,7 +451,7 @@ test('after three windows in an hour, reading the request answers 429 with Retry
 
 test('a boat claimed anchor-only takes no samples; keepalives, metadata without her readings, AIS and DSC go on', async (t) => {
   const mock = await saillogger(t, {
-    'GET /pairing': claimed({ anchorOnly: true }),
+    'POST /pairing': claimed({ anchorOnly: true }),
     'GET /configuration': configured({ sendAisTargets: true }),
     'POST /ais': { status: 200 },
   });
@@ -707,7 +724,7 @@ test('data left under another Collector ID is removed, not sent', async (t) => {
 });
 
 test('a pairing made in the app takes nothing left from before: untagged data and 5.x\'s files are removed', async (t) => {
-  const mock = await saillogger(t, { 'GET /pairing': claimed() });
+  const mock = await saillogger(t, { 'POST /pairing': claimed() });
   const dir = tmpdir(t);
   const before = Date.now() - 3600 * 1000;
   writeJournal(dir, null, [{ t: before, position: { lat: 30.1, lon: -40.1 } }]);
@@ -724,7 +741,7 @@ test('a pairing made in the app takes nothing left from before: untagged data an
 
 test('a claim that cannot be written to disk does not pair: no session, no ack, and an error until a window opens', async (t) => {
   let answer = claimed();
-  const mock = await saillogger(t, { 'GET /pairing': () => answer });
+  const mock = await saillogger(t, { 'POST /pairing': () => answer });
   const dir = tmpdir(t);
   const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { uuid: '  ' } });
   fs.mkdirSync(path.join(dir, `${LINK_FILE}.tmp`)); // link.json cannot be written
@@ -743,7 +760,7 @@ test('a claim that cannot be written to disk does not pair: no session, no ack, 
   assert.match(app.line.error, /could not be written to disk \(EISDIR\)/, 'the error stays');
 
   // A new window clears it.
-  answer = waiting;
+  answer = pending;
   assert.equal((await localGet(port, PAIRING)).status, 200);
   await until(() => /^Pairing with Saillogger…/.test(status(app)), 'the pairing status');
   assert.equal(runtime.unsavedClaim, null);
@@ -769,7 +786,7 @@ const announcedTxt = (socket) => socket.sent.filter((s) => s.message.response)
   .flatMap((s) => s.message.answers.filter((r) => r.type === TYPE.TXT && r.ttl > 0)).map((r) => r.data.join(' '));
 
 test('the plugin announces itself on the boat\'s network, paired=0 until it is paired from the app, and says goodbye on stop', async (t) => {
-  const mock = await saillogger(t, { 'GET /pairing': claimed() });
+  const mock = await saillogger(t, { 'POST /pairing': claimed() });
   const socket = new FakeSocket();
   const { app, runtime, port } = await startPlugin(t, { mock, dir: tmpdir(t), mdns: { createSocket: () => socket } });
   assert.deepEqual(socket.boundTo, { port: 5353, address: '224.0.0.251' });

@@ -20,10 +20,10 @@ const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 
-const waiting = { status: 200, body: { state: 'waiting', serverTime: SERVER_TIME } };
+const pending = { status: 200, body: { state: 'pending', serverTime: SERVER_TIME } };
 const claimed = (fields = {}) => ({
   status: 200,
-  body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boat: { label: 'Test Boat' }, ...fields },
+  body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat', ...fields },
 });
 const acknowledged = { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME } };
 
@@ -100,30 +100,31 @@ test('the secret is 32 random bytes in base64url; the request carries the SHA-25
 });
 
 test('an answer counts only when it is the service\'s: a state and a numeric serverTime', () => {
-  assert.equal(contract.isPairingAnswer(waiting.body), true);
+  assert.equal(contract.isPairingAnswer(pending.body), true);
   for (const body of [
-    null, 'waiting', [], {}, { state: 'waiting' }, { serverTime: SERVER_TIME }, { state: 1, serverTime: SERVER_TIME },
-    { state: 'waiting', serverTime: String(SERVER_TIME) }, { state: 'waiting', serverTime: Infinity },
+    null, 'pending', [], {}, { state: 'pending' }, { serverTime: SERVER_TIME }, { state: 1, serverTime: SERVER_TIME },
+    { state: 'pending', serverTime: String(SERVER_TIME) }, { state: 'pending', serverTime: Infinity },
   ]) {
     assert.equal(contract.isPairingAnswer(body), false, String(JSON.stringify(body)));
   }
 });
 
-test('a claim gives the Collector ID, the anchor-only flag and a label that is never the ID', () => {
+test('a claim gives the Collector ID, the anchor-only flag and the boat\'s name as a label that is never the ID', () => {
   assert.deepEqual(contract.claimFrom(claimed().body), { collectorId: ID, anchorOnly: false, label: 'Test Boat' });
-  assert.deepEqual(contract.claimFrom(claimed({ collectorId: ` ${ID} `, anchorOnly: true, boat: { label: null } }).body),
+  assert.deepEqual(contract.claimFrom(claimed({ collectorId: ` ${ID} `, anchorOnly: true, boatName: null }).body),
     { collectorId: ID, anchorOnly: true, label: null });
-  assert.equal(contract.claimFrom(claimed({ boat: { label: ID } }).body).label, null);
-  assert.equal(contract.claimFrom(claimed({ boat: { label: `Boat ${ID.toLowerCase()}` } }).body).label, null);
-  assert.equal(contract.claimFrom(claimed({ boat: { label: ' Test\n\tBoat\u0007 ' } }).body).label, 'Test Boat');
-  assert.equal(contract.claimFrom(claimed({ boat: { label: '   ' } }).body).label, null);
-  assert.equal(contract.claimFrom(claimed({ boat: { label: 'x'.repeat(300) } }).body).label.length, 100);
-  assert.equal(contract.claimFrom(claimed({ boat: { label: `${'x'.repeat(95)} ${ID}` } }).body).label, null, 'the ID past the cut too');
+  assert.equal(contract.claimFrom(claimed({ boatName: ID }).body).label, null);
+  assert.equal(contract.claimFrom(claimed({ boatName: `Boat ${ID.toLowerCase()}` }).body).label, null);
+  assert.equal(contract.claimFrom(claimed({ boatName: ' Test\n\tBoat\u0007 ' }).body).label, 'Test Boat');
+  assert.equal(contract.claimFrom(claimed({ boatName: '   ' }).body).label, null);
+  assert.equal(contract.claimFrom(claimed({ boatName: 'x'.repeat(300) }).body).label.length, 100);
+  assert.equal(contract.claimFrom(claimed({ boatName: `${'x'.repeat(95)} ${ID}` }).body).label, null, 'the ID past the cut too');
   assert.equal(contract.boatLabel(`${'x'.repeat(95)} ${ID}`, ID), null);
   assert.equal(contract.boatLabel(`${'x'.repeat(95)} ${ID}`, OTHER_ID), `${'x'.repeat(95)} ${ID.slice(0, 4)}`);
-  assert.equal(contract.claimFrom(claimed({ boat: undefined }).body).label, null);
+  assert.equal(contract.claimFrom(claimed({ boatName: undefined }).body).label, null);
+  assert.equal(contract.claimFrom(claimed({ boatName: 7 }).body).label, null);
   for (const body of [
-    waiting.body,
+    pending.body,
     claimed({ collectorId: 'short' }).body,
     claimed({ collectorId: 'not an id' }).body,
     claimed({ collectorId: undefined }).body,
@@ -161,7 +162,7 @@ test('the time between polls varies by up to 20 % either way', () => {
 });
 
 test('the first read opens a window with a new secret; reads during it give the same request', async (t) => {
-  const { w, clients, seen } = pairingWindow(t, () => waiting);
+  const { w, clients, seen } = pairingWindow(t, () => pending);
   assert.equal(w.isOpen, false);
   assert.equal(w.expiresInMs, null);
   const first = w.read();
@@ -182,11 +183,11 @@ test('the first read opens a window with a new secret; reads during it give the 
 });
 
 test('while the window is open, the plugin asks every 3 s for two minutes, then every 10 s, until it ends', async (t) => {
-  const { w, clients, seen } = pairingWindow(t, () => waiting);
+  const { w, clients, seen } = pairingWindow(t, () => pending);
   w.read();
   await advance(t, 11 * MINUTE);
   const [client] = clients.made;
-  assert.ok(client.calls.every((c) => c.method === 'GET' && c.path === '/pairing'));
+  assert.ok(client.calls.every((c) => c.method === 'POST' && c.path === '/pairing' && c.body === undefined), 'a POST without a body');
   const times = timesOf(client);
   assert.equal(times[0], 3 * SECOND);
   const gaps = gapsOf(times);
@@ -196,11 +197,12 @@ test('while the window is open, the plugin asks every 3 s for two minutes, then 
   assert.ok(times.at(-1) < 10 * MINUTE);
   assert.equal(w.isOpen, false);
   assert.equal(seen.changes, 2, 'opened, then ended');
+  assert.deepEqual(seen.lines, ['pairing: window open', 'pairing: window ended without a claim'], 'a pending answer is no failure');
   assert.equal(client.closed, true);
 });
 
 test('a window that ends without a claim keeps nothing of its secret; the next read opens another', async (t) => {
-  const { w, clients } = pairingWindow(t, () => waiting);
+  const { w, clients } = pairingWindow(t, () => pending);
   const first = w.read();
   await advance(t, 10 * MINUTE);
   assert.equal(w.isOpen, false);
@@ -221,7 +223,7 @@ test('a claim ends the window and goes to onClaimed with the secret', async (t) 
   let n = 0;
   const { w, clients, seen } = pairingWindow(t, () => {
     n += 1;
-    return n < 3 ? waiting : claimed({ anchorOnly: true });
+    return n < 3 ? pending : claimed({ anchorOnly: true });
   });
   w.read();
   await advance(t, 10 * SECOND);
@@ -238,7 +240,7 @@ test('a claim ends the window and goes to onClaimed with the secret', async (t) 
 
 test('lost answers are asked again, the claim among them', async (t) => {
   const answers = [
-    waiting,
+    pending,
     { status: 0 },
     { status: 502 },
     { status: 200, body: '<html>' },
@@ -246,7 +248,7 @@ test('lost answers are asked again, the claim among them', async (t) => {
     { status: 0 }, // the claim, lost on the way
     claimed(),
   ];
-  const { w, clients, seen } = pairingWindow(t, () => answers.shift() || waiting);
+  const { w, clients, seen } = pairingWindow(t, () => answers.shift() || pending);
   w.read();
   await advance(t, 2 * MINUTE);
   assert.equal(seen.claims.length, 1);
@@ -266,7 +268,7 @@ test('failures back off, up to a minute, inside the window', async (t) => {
 
 test('an answer ends the backoff', async (t) => {
   const answers = [{ status: 503 }, { status: 503 }, { status: 503 }];
-  const { w, clients } = pairingWindow(t, () => answers.shift() || waiting);
+  const { w, clients } = pairingWindow(t, () => answers.shift() || pending);
   w.read();
   await advance(t, MINUTE);
   const gaps = gapsOf(timesOf(clients.made[0]));
@@ -279,7 +281,7 @@ test('a 429 waits as long as Retry-After asks, and backs off without it', async 
     { status: 429, headers: {} },
     { status: 429, headers: { 'retry-after': '1' } },
   ];
-  const { w, clients } = pairingWindow(t, () => answers.shift() || waiting);
+  const { w, clients } = pairingWindow(t, () => answers.shift() || pending);
   w.read();
   await advance(t, MINUTE + 5 * SECOND);
   assert.deepEqual(timesOf(clients.made[0]).slice(0, 5), [3, 48, 54, 57, 60].map((s) => s * SECOND));
@@ -287,7 +289,7 @@ test('a 429 waits as long as Retry-After asks, and backs off without it', async 
 
 test('a Retry-After that outlasts its window holds the next window\'s first poll', async (t) => {
   const answers = [{ status: 429, headers: { 'retry-after': '900' } }];
-  const { w, clients } = pairingWindow(t, () => answers.shift() || waiting);
+  const { w, clients } = pairingWindow(t, () => answers.shift() || pending);
   w.read();
   await advance(t, 10 * MINUTE, SECOND);
   assert.equal(w.isOpen, false);
@@ -307,7 +309,7 @@ test('a claim the plugin cannot use is not taken; it keeps asking', async (t) =>
     claimed({ anchorOnly: null }),
     { status: 200, body: { state: 'something-else', serverTime: SERVER_TIME } },
   ];
-  const { w, clients, seen } = pairingWindow(t, () => answers.shift() || waiting);
+  const { w, clients, seen } = pairingWindow(t, () => answers.shift() || pending);
   w.read();
   await advance(t, MINUTE);
   assert.equal(seen.claims.length, 0);
@@ -316,7 +318,7 @@ test('a claim the plugin cannot use is not taken; it keeps asking', async (t) =>
 });
 
 test('at most three windows open in any hour; a read then says when the next may', async (t) => {
-  const { w, clients } = pairingWindow(t, () => waiting);
+  const { w, clients } = pairingWindow(t, () => pending);
   for (let i = 0; i < 3; i += 1) {
     assert.ok(w.read().request);
     await advance(t, 10 * MINUTE, SECOND);
@@ -334,7 +336,7 @@ test('at most three windows open in any hour; a read then says when the next may
 });
 
 test('stopping ends the window: nothing more is asked', async (t) => {
-  const { w, clients, seen } = pairingWindow(t, () => waiting);
+  const { w, clients, seen } = pairingWindow(t, () => pending);
   w.read();
   await advance(t, 10 * SECOND);
   const polls = clients.made[0].calls.length;

@@ -89,6 +89,26 @@ test('bodies go gzipped when that makes the request smaller, and plain otherwise
   assert.deepEqual(got.map((r) => r.body), bodies);
 });
 
+test('a POST without a payload goes with an empty body, of length 0', async (t) => {
+  let seen;
+  const { url } = await serve(t, async (req, res) => {
+    seen = {
+      method: req.method,
+      length: req.headers['content-length'],
+      type: req.headers['content-type'],
+      chunked: req.headers['transfer-encoding'],
+      body: await readBody(req),
+    };
+    res.setHeader('Content-Type', 'application/json');
+    res.end('{"state":"pending","serverTime":1765000000000}');
+  });
+  const c = client(url);
+  t.after(() => c.close());
+  const answer = await c.post('/pairing');
+  assert.equal(answer.status, 200);
+  assert.deepEqual(seen, { method: 'POST', length: '0', type: undefined, chunked: undefined, body: '' });
+});
+
 test('an unused connection stays open for the next request, then closes', async (t) => {
   const ports = [];
   const { url } = await serve(t, (req, res) => {
