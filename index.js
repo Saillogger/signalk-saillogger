@@ -20,6 +20,7 @@
 const { Runtime } = require('./lib/runtime');
 const { PLUGIN_ID, PLUGIN_NAME } = require('./lib/constants');
 const { COLLECTOR_ID_OPTION } = require('./lib/pairing/option-import');
+const { UNPAIR_OPTION } = require('./lib/pairing/unpair-option');
 
 /**
  * @param {object} app             the Signal K server
@@ -33,7 +34,7 @@ module.exports = function saillogger(app, runtimeOptions) {
     name: PLUGIN_NAME,
     description: 'Automatic logbook and remote monitoring with Saillogger',
 
-    // The option names are those of earlier versions, so an upgrade keeps them.
+    // uuid and source are named as in earlier versions, so an upgrade keeps them.
     schema: {
       type: 'object',
       properties: {
@@ -43,6 +44,7 @@ module.exports = function saillogger(app, runtimeOptions) {
           title: 'GPS source (optional)',
           description: 'The Signal K source of navigation.position to log, for example "can0.3". Leave empty to follow the best receiver.',
         },
+        unpair: { ...UNPAIR_OPTION },
       },
     },
 

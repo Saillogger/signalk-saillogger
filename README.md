@@ -20,6 +20,7 @@ The plugin's status line in the Signal K admin says whether it is paired and wha
 - Until it is paired, the plugin contacts Saillogger only while a pairing is under way.
 - Once paired, it stays paired across restarts and upgrades.
 - If Saillogger ends the pairing, the plugin deletes it and the data it kept for the boat, and can be paired again from the app.
+- To unpair it yourself, tick **Unpair from Saillogger** in the plugin's configuration and save. The plugin deletes its pairing and the data it kept for the boat, and can be paired again. Your boat on saillogger.com is not affected. The plugin clears the box once done; if it still shows ticked, reload the page before you save the configuration again.
 
 ## Local API
 

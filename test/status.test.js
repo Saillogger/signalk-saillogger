@@ -89,6 +89,24 @@ test('a Collector ID option that is not one is an error while unpaired, and a no
   assert.deepEqual(line({ label: null, optionError: 'Not an ID.' }), { status: 'Paired with Saillogger · logging. Last upload just now. Not an ID.' });
 });
 
+test('"Unpair from Saillogger" not done is an error while unpaired, and a note while paired or while link.json cannot be read', () => {
+  const note = 'Could not unpair from Saillogger: the plugin\'s settings could not be saved (EROFS). It tries again when the plugin restarts.';
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unpairError: note }), { error: note });
+  assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, unpairError: note }), { error: note });
+  assert.deepEqual(line({ unpairError: note }), { status: `Paired with Saillogger: Test Boat · logging. Last upload just now. ${note}` });
+  assert.deepEqual(line({ unpairError: note, session: { ...OK, link: LinkState.UNAUTHORIZED } }), {
+    error: `Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ${note}`,
+  });
+  assert.deepEqual(line({ pairing: PairingState.UNREADABLE, label: null, linkError: 'EINVAL', unpairError: note }),
+    { error: `The pairing with Saillogger could not be read from /data/link.json (EINVAL), so nothing is sent. ${note}` });
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, optionError: 'Not an ID.', unpairError: note, portInUse: 27853 }),
+    { error: `Not an ID. ${note} Port 27853 is in use by another program, so the Saillogger app cannot reach this device.` });
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unsavedClaim: 'EACCES', unpairError: note }),
+    { error: `The pairing from the Saillogger app could not be written to disk (EACCES), so the plugin is not paired. ${note}` });
+  assert.deepEqual(line({ failure: 'no disk', unpairError: note }), { error: `Saillogger could not start: no disk. ${note}` });
+  assert.deepEqual(line({ failure: 'no disk' }), { error: 'Saillogger could not start: no disk' });
+});
+
 test('a plugin that cannot announce itself on the network says so while unpaired or pairing, and not once paired', () => {
   const note = ' The plugin cannot announce itself on the network: enter this device\'s address in the Saillogger app.';
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true }),

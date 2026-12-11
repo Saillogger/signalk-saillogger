@@ -2,7 +2,8 @@
 
 /*
  * What the pairing keeps on disk: instance.json, link.json, the ID tags on
- * the data, the Collector ID option's import, and what unpairing removes.
+ * the data, the Collector ID option's import, the Unpair option, and what
+ * unpairing removes.
  */
 
 const test = require('node:test');
@@ -12,6 +13,7 @@ const path = require('path');
 const { LinkFile, newLink, LINK_FILE } = require('../lib/pairing/link-file');
 const { loadInstance, isInstanceId, INSTANCE_FILE } = require('../lib/pairing/instance');
 const { importCollectorIdOption, holdsOption, INVALID_OPTION } = require('../lib/pairing/option-import');
+const { asksToUnpair, withoutUnpair, saveOptions } = require('../lib/pairing/unpair-option');
 const { ownerTag, claimDir, readTag, OWNER_FILE } = require('../lib/store/owner');
 const { writeFileAtomic } = require('../lib/store/atomic-file');
 const { ConfigurationStore, parseConfiguration } = require('../lib/uplink/config');
@@ -39,8 +41,10 @@ test('link.json is written whole, readable by its owner only, and read back', (t
   assert.deepEqual(fs.readdirSync(dir), [LINK_FILE], 'no temporary file is left');
   assert.throws(() => links.write({ ...link, collectorId: 'not an id' }), { code: 'EINVAL' });
   assert.deepEqual(links.read(), { link });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(link)); // a write cut short
   links.remove();
   assert.deepEqual(links.read(), { link: null });
+  assert.deepEqual(fs.readdirSync(dir), [], 'nor its temporary file');
   links.remove();
 });
 
@@ -399,6 +403,51 @@ test('options that cannot be saved are logged; a Signal K without savePluginOpti
   const result = importCollectorIdOption({ options: { uuid: ID }, read: linkFile.read(), linkFile, app: {} });
   assert.equal(result.link.collectorId, ID);
   assert.deepEqual(linkFile.read(), { link: result.link });
+});
+
+test('only an Unpair option that is true asks to unpair; the options without it keep the rest', () => {
+  assert.equal(asksToUnpair({ unpair: true }), true);
+  for (const options of [{ unpair: 'true' }, { unpair: 1 }, { unpair: false }, {}, null, undefined]) {
+    assert.equal(asksToUnpair(options), false, JSON.stringify(options));
+  }
+  const options = { uuid: ID, source: 'gps.1', unpair: true };
+  assert.deepEqual(withoutUnpair(options), { uuid: ID, source: 'gps.1' });
+  assert.deepEqual(options, { uuid: ID, source: 'gps.1', unpair: true }, 'left as they were');
+});
+
+test('saving the options answers once, when Signal K does, at once or later; any throw or no savePluginOptions is a failure', () => {
+  const answers = [];
+  const done = (err) => answers.push(err);
+  const saved = [];
+  saveOptions({ savePluginOptions: (options, cb) => { saved.push(options); cb(null); cb(new Error('again')); } }, { source: 'gps.1' }, done);
+  assert.deepEqual(saved, [{ source: 'gps.1' }]);
+  assert.deepEqual(answers, [null], 'answered before it returns, once');
+
+  let answer;
+  saveOptions({ savePluginOptions: (options, cb) => { answer = cb; } }, {}, done);
+  assert.equal(answers.length, 1, 'not yet');
+  answer(undefined);
+  answer(new Error('again'));
+  assert.deepEqual(answers, [null, null]);
+
+  const refused = Object.assign(new Error('read-only file system'), { code: 'EROFS' });
+  saveOptions({ savePluginOptions: (options, cb) => cb(refused) }, {}, done);
+  saveOptions({ savePluginOptions: (options, cb) => { answer = cb; } }, {}, done);
+  answer(refused);
+  const thrown = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  saveOptions({ savePluginOptions: () => { throw thrown; } }, {}, done);
+  saveOptions({}, {}, done);
+  for (const falsy of [undefined, null, 0, '']) saveOptions({ savePluginOptions: () => { throw falsy; } }, {}, done);
+  assert.deepEqual(answers.slice(2, 5), [refused, refused, thrown]);
+  assert.equal(answers[5].message, 'not supported by this Signal K');
+  assert.deepEqual(answers.slice(6).map((err) => err.message), Array(4).fill('savePluginOptions failed'));
+  assert.equal(answers.length, 10);
+
+  // Answered at once, done is called once savePluginOptions has returned.
+  let returned = false;
+  let calledAfter = null;
+  saveOptions({ savePluginOptions: (options, cb) => { cb(null); returned = true; } }, {}, () => { calledAfter = returned; });
+  assert.equal(calledAfter, true);
 });
 
 test('what 5.x left can be removed without importing it', (t) => {

@@ -210,11 +210,17 @@ test('stopping lets go of everything', async (t) => {
   assertAuthorized(mock);
 });
 
-test('the plugin: its schema keeps the option names, the Collector ID optional; a malformed one is shown', async (t) => {
+test('the plugin: its schema keeps the option names and ends with Unpair, the Collector ID optional; a malformed one is shown', async (t) => {
   const app = boat(tmpdir(t));
   const plugin = pluginFactory(app, testRuntime({ env: { SAILLOGGER_API_URL: 'http://127.0.0.1:9/api' } }));
   assert.equal(plugin.id, 'signalk-saillogger');
-  assert.deepEqual(Object.keys(plugin.schema.properties), ['uuid', 'source']);
+  assert.deepEqual(Object.keys(plugin.schema.properties), ['uuid', 'source', 'unpair']);
+  assert.deepEqual(plugin.schema.properties.unpair, {
+    type: 'boolean',
+    title: 'Unpair from Saillogger',
+    description: 'Forgets the pairing with Saillogger and the data not sent yet, so the plugin can be paired again. '
+      + 'The plugin clears this box once done; if it still shows ticked, reload the page before you save again.',
+  });
   assert.equal(plugin.schema.required, undefined);
   const routes = {};
   plugin.registerWithRouter({ get: (p, handler) => { routes[p] = handler; } });

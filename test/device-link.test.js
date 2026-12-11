@@ -2,7 +2,8 @@
 
 /*
  * The plugin paired from the Saillogger app, whole: unpaired, pairing
- * through the local API, paired, anchor-only, and unpaired by Saillogger.
+ * through the local API, paired, anchor-only, and unpaired by Saillogger or
+ * from the plugin's settings.
  * The local API listens on loopback, and Saillogger is a fake server.
  */
 
@@ -108,8 +109,9 @@ async function saillogger(t, routes = {}) {
  * The plugin, started on `dir` against `mock`, its local API on loopback:
  * { app, runtime, port }.
  */
-async function startPlugin(t, { mock, dir, options = {}, pairing = {}, localApi = {}, mdns = {}, linkRetryMs, waitForApi = true }) {
-  const app = boat(dir);
+async function startPlugin(t, {
+  mock, dir, app = boat(dir), options = {}, pairing = {}, localApi = {}, mdns = {}, linkRetryMs, waitForApi = true,
+}) {
   const runtime = new Runtime(app, options, testRuntime({
     env: { SAILLOGGER_API_URL: mock.url },
     pairing: { timing: { ...TIMING, ...pairing } },
@@ -349,6 +351,283 @@ test('a 410 {"error":"unlinked"} to the ack unpairs too', async (t) => {
   await until(() => sent(mock, '/pairing/ack').length === 1, 'the ack');
   await until(() => !fs.existsSync(path.join(dir, LINK_FILE)) && /^Not paired/.test(status(app)), 'the unpairing');
   assert.equal(runtime.link, null);
+});
+
+const INSTANCE_ID = 'ab'.repeat(16);
+const BEFORE = Date.now() - 3600 * 1000;
+
+/** `dir` paired from `source` with `collectorId`, with an installation and the data a session keeps. */
+function pairedWithData(dir, { source = 'app', collectorId = ID } = {}) {
+  fs.writeFileSync(path.join(dir, 'instance.json'), JSON.stringify({ v: 1, instanceId: INSTANCE_ID }));
+  writeLink(dir, { source, collectorId, label: source === 'app' ? 'Test Boat' : null });
+  writeJournal(dir, collectorId, [{ t: BEFORE, position: { lat: 30.1, lon: -40.1 } }]);
+  new ConfigurationStore(path.join(dir, 'configuration.json'), { owner: ownerTag(collectorId) })
+    .save(parseConfiguration({ configVersion: 9, serverTime: 1, monitoring: {} }));
+  fs.mkdirSync(path.join(dir, 'events'));
+  fs.writeFileSync(path.join(dir, 'events', 'left-over'), 'x');
+}
+
+test('"Unpair from Saillogger" in the settings: the pairing, the boat\'s data and 5.x\'s files go, the installation stays, the box is cleared', async (t) => {
+  for (const source of ['app', 'legacy']) {
+    const mock = await saillogger(t);
+    const dir = tmpdir(t);
+    pairedWithData(dir, { source });
+    fs.writeFileSync(path.join(dir, 'saillogger_buffer.ndjson'), 'x');
+    fs.writeFileSync(path.join(dir, `${LINK_FILE}.tmp`), JSON.stringify(readLink(dir))); // a write cut short
+    const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { unpair: true, source: 'gps.1' } });
+    assert.deepEqual(app.savedOptions, [{ source: 'gps.1' }], source);
+    assert.deepEqual(fs.readdirSync(dir), ['instance.json'],
+      `${source}: link.json and its temporary file, the configuration, the journal, the DSC calls and 5.x's files are gone`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'instance.json'), 'utf8')), { v: 1, instanceId: INSTANCE_ID });
+    assert.equal(runtime.link, null);
+    assert.equal(runtime.parts, null);
+    assert.ok(app.debugLines.includes('unpaired from the settings: Collector ID …234X'), source);
+    assert.ok(app.debugLines.includes('removed the data of the ended pairing'), source);
+    assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+    assert.deepEqual(app.errors, []);
+    assert.equal((await localGet(port, INFO)).body.paired, false);
+    const read = await localGet(port, PAIRING);
+    assert.equal(read.status, 200, 'the app can pair it again');
+    assert.equal(read.body.request.instanceId, INSTANCE_ID);
+    await sleep(100);
+    assert.ok(mock.requests.every((r) => r.path === '/pairing'), 'nothing is reported');
+    assert.deepEqual(app.subscriptions, []);
+    assert.equal([...app.statuses, ...app.debugLines].join('\n').includes(ID), false);
+    await runtime.stop();
+  }
+});
+
+test('unpaired from the settings, the plugin pairs again from the app, and no later save of the settings ticks the box again', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed({ collectorId: OTHER_ID, boatName: 'Other Boat' }) });
+  const dir = tmpdir(t);
+  pairedWithData(dir);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { uuid: '  ', unpair: true, source: 'gps.1' } });
+  assert.equal(runtime.link, null);
+  assert.equal((await localGet(port, PAIRING)).status, 200);
+  await until(() => fs.existsSync(path.join(dir, LINK_FILE)), 'link.json');
+  assert.deepEqual([readLink(dir).source, readLink(dir).collectorId], ['app', OTHER_ID]);
+  await until(() => /^Paired with Saillogger: Other Boat · logging\./.test(status(app)), 'the paired status');
+  assert.deepEqual(app.savedOptions, [{ uuid: '  ', source: 'gps.1' }, { source: 'gps.1' }], 'the claim clears the Collector ID field, and only that');
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.ok(sent(mock, '/telemetry').every((r) => r.authorization === `Bearer ${OTHER_ID}` && r.body.samples.every((s) => s.t !== BEFORE)));
+});
+
+test('unpairing waits for Signal K to save the settings: until then nothing runs, nothing is removed, and no window opens', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  pairedWithData(dir, { collectorId: OTHER_ID });
+  const app = boat(dir);
+  app.heldSaves = [];
+  const { runtime, port } = await startPlugin(t, { mock, dir, app, options: { uuid: ID, unpair: true, source: 'gps.1' } });
+  assert.deepEqual(app.heldSaves.map((s) => s.options), [{ uuid: ID, source: 'gps.1' }]);
+  assert.equal((await localGet(port, INFO)).status, 200, 'the local API answers');
+  const read = await localGet(port, PAIRING);
+  assert.deepEqual([read.status, read.body], [503, { error: 'unavailable' }]);
+  assert.equal(runtime.window.isOpen, false);
+  await sleep(200);
+  assert.equal(runtime.parts, null, 'no session');
+  assert.equal(readLink(dir).collectorId, OTHER_ID, 'the Collector ID waits');
+  assert.ok(fs.existsSync(path.join(dir, 'journal')));
+  assert.deepEqual(mock.requests, []);
+  assert.deepEqual(app.subscriptions, []);
+  assert.deepEqual(app.shown, [], 'no status until Signal K answers');
+
+  // Saved: unpaired, then the Collector ID from the settings is the pairing, even in place of one from the app.
+  app.heldSaves[0].answer();
+  assert.deepEqual({ ...readLink(dir), pairedAt: null },
+    { v: 1, source: 'legacy', collectorId: ID, anchorOnly: false, boat: { label: null }, pairedAt: null });
+  assert.ok(app.debugLines.includes('unpaired from the settings: Collector ID …678Y'));
+  assert.equal(runtime.parts.journal.count, 0, 'the old pairing\'s samples are gone');
+  assert.deepEqual(app.heldSaves.map((s) => s.options), [{ uuid: ID, source: 'gps.1' }, { source: 'gps.1' }], 'clearing the Collector ID leaves the box unticked');
+  app.heldSaves[1].answer();
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.ok(mock.requests.every((r) => r.authorization === `Bearer ${ID}`));
+  assert.ok(sent(mock, '/telemetry').every((r) => r.body.samples.every((s) => s.t !== BEFORE)));
+  await until(() => /^Paired with Saillogger · logging\./.test(status(app)), 'the paired status');
+});
+
+test('stopped before Signal K saves the settings, the plugin does nothing more', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  pairedWithData(dir);
+  const app = boat(dir);
+  app.heldSaves = [];
+  const { runtime } = await startPlugin(t, { mock, dir, app, options: { uuid: OTHER_ID, unpair: true } });
+  await runtime.stop();
+  app.heldSaves[0].answer();
+  await sleep(100);
+  assert.equal(readLink(dir).collectorId, ID, 'still paired');
+  assert.ok(fs.existsSync(path.join(dir, 'journal')));
+  assert.equal(runtime.parts, null);
+  assert.equal(app.heldSaves.length, 1, 'the Collector ID is not taken');
+  assert.deepEqual(mock.requests, []);
+  assert.deepEqual(app.shown, []);
+});
+
+test('settings that cannot be saved: nothing is unpaired, a paired plugin runs on with its data, and its status line says so', async (t) => {
+  const refused = (code) => Object.assign(new Error('refused'), { code });
+  const failures = [
+    ['EROFS', (app) => { app.saveError = refused('EROFS'); }],
+    ['EACCES', (app) => { app.savePluginOptions = () => { throw refused('EACCES'); }; }],
+    ['savePluginOptions failed', (app) => { app.savePluginOptions = () => { throw undefined; }; }],
+    ['not supported by this Signal K', (app) => { app.savePluginOptions = undefined; }],
+  ];
+  const note = (code) => `Could not unpair from Saillogger: the plugin's settings could not be saved (${code}). It tries again when the plugin restarts.`;
+  for (const [code, fail] of failures) {
+    const mock = await saillogger(t);
+    const dir = tmpdir(t);
+    pairedWithData(dir);
+    const app = boat(dir);
+    fail(app);
+    const { runtime, port } = await startPlugin(t, { mock, dir, app, options: { unpair: true, source: 'gps.1' } });
+    assert.deepEqual(app.savedOptions, [], code);
+    assert.equal(readLink(dir).collectorId, ID, code);
+    assert.ok(runtime.parts, code);
+    assert.equal((await localGet(port, PAIRING)).status, 503, code);
+    await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.some((s) => s.t === BEFORE)), `the sample kept, ${code}`);
+    await until(() => /^Paired with Saillogger: Test Boat · logging\. Last upload just now\./.test(status(app)) && status(app).endsWith(` ${note(code)}`),
+      `the note, ${code}`);
+    assert.deepEqual(app.errors, [], code);
+    assert.ok(app.debugLines.includes(`could not unpair: the settings could not be saved (${code}); it is tried again when the plugin restarts`), code);
+    await runtime.stop();
+  }
+
+  // Unpaired, an error.
+  const mock = await saillogger(t);
+  const app = boat(tmpdir(t));
+  app.saveError = refused('EROFS');
+  const { port } = await startPlugin(t, { mock, dir: app.dataDir, app, options: { unpair: true } });
+  assert.ok(app.line.error.startsWith(note('EROFS')), app.line.error);
+  const read = await localGet(port, PAIRING);
+  assert.deepEqual([read.status, read.body], [503, { error: 'unavailable' }], 'nor can it be paired in this run');
+});
+
+test('settings that cannot be saved, with a Collector ID entered: the pairing there and its data stay, and the ID waits in the settings', async (t) => {
+  const refused = () => Object.assign(new Error('refused'), { code: 'EROFS' });
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  pairedWithData(dir, { source: 'legacy', collectorId: OTHER_ID });
+  const pairingA = readLink(dir);
+  const app = boat(dir);
+  app.saveError = refused();
+  await startPlugin(t, { mock, dir, app, options: { uuid: ID, unpair: true, source: 'gps.1' } });
+  assert.deepEqual(readLink(dir), pairingA);
+  assert.deepEqual(app.savedOptions, [], 'nothing saved: the ID stays in the settings');
+  await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.some((s) => s.t === BEFORE)), 'the sample kept');
+  assert.equal(readTag(path.join(dir, 'journal')), ownerTag(OTHER_ID));
+  assert.ok(mock.requests.every((r) => r.authorization === `Bearer ${OTHER_ID}`));
+  assert.equal(app.debugLines.some((line) => line.includes('…234X')), false, 'the ID is not used');
+
+  // A link.json that can be read only later: the ID waits all the same.
+  const second = await saillogger(t);
+  const later = tmpdir(t);
+  fs.writeFileSync(path.join(later, LINK_FILE), '{"v":1,');
+  const laterApp = boat(later);
+  laterApp.saveError = refused();
+  await startPlugin(t, { mock: second, dir: later, app: laterApp, options: { uuid: ID, unpair: true }, linkRetryMs: 50 });
+  assert.match(laterApp.line.error, /could not be read from .*\(EINVAL\), so nothing is sent\. Could not unpair from Saillogger: the plugin's settings could not be saved \(EROFS\)\./);
+  writeLink(later, { source: 'legacy', collectorId: OTHER_ID, label: null });
+  await until(() => sent(second, '/telemetry').length > 0, 'the pairing there, once it can be read');
+  assert.equal(readLink(later).collectorId, OTHER_ID);
+  assert.deepEqual(laterApp.savedOptions, []);
+  assert.ok(second.requests.every((r) => r.authorization === `Bearer ${OTHER_ID}`));
+});
+
+test('data that cannot all be removed: link.json stays, a Collector ID entered waits, and the status line says so', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  pairedWithData(dir, { source: 'legacy', collectorId: OTHER_ID });
+  const pairingA = readLink(dir);
+  fs.mkdirSync(path.join(dir, 'saillogger_buffer.ndjson')); // cannot be removed as a file
+  const { app, port } = await startPlugin(t, { mock, dir, options: { uuid: ID, unpair: true, source: 'gps.1' } });
+  assert.deepEqual(app.savedOptions, [{ uuid: ID, source: 'gps.1' }], 'the box is cleared, the ID kept');
+  assert.deepEqual(readLink(dir), pairingA, 'link.json stays');
+  assert.ok(app.debugLines.includes('could not remove all the data of the ended pairing: 5.x files (EISDIR)'));
+  assert.ok(app.debugLines.includes('could not unpair: the data could not all be removed (EISDIR)'));
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.ok(mock.requests.every((r) => r.authorization === `Bearer ${OTHER_ID}`), 'the ID is not taken');
+  const note = 'Could not unpair from Saillogger: the data the plugin kept for the boat could not all be removed (EISDIR). Tick Unpair from Saillogger again to retry.';
+  await until(() => /^Paired with Saillogger · logging\./.test(status(app)) && status(app).endsWith(` ${note}`), 'the note');
+  assert.equal((await localGet(port, PAIRING)).status, 503);
+});
+
+test('a link.json that cannot be read is unpaired too; one that cannot even be removed stays, and so does the plugin', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  fs.writeFileSync(path.join(dir, LINK_FILE), '{"v":1,');
+  writeJournal(dir, ID, [{ t: BEFORE, position: { lat: 30.1, lon: -40.1 } }]);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { unpair: true } });
+  assert.deepEqual(app.savedOptions, [{}]);
+  assert.deepEqual(fs.readdirSync(dir), ['instance.json']);
+  assert.ok(app.debugLines.includes('unpaired from the settings: the pairing could not be read'));
+  assert.match(status(app), /^Not paired with Saillogger\./);
+  assert.equal((await localGet(port, PAIRING)).status, 200);
+  await runtime.stop();
+
+  const stuck = tmpdir(t);
+  fs.mkdirSync(path.join(stuck, LINK_FILE));
+  writeJournal(stuck, ID, [{ t: BEFORE, position: { lat: 30.1, lon: -40.1 } }]);
+  const again = await startPlugin(t, { mock, dir: stuck, options: { unpair: true }, linkRetryMs: 50 });
+  assert.deepEqual(again.app.savedOptions, [{}]);
+  assert.ok(fs.statSync(path.join(stuck, LINK_FILE)).isDirectory());
+  assert.equal(fs.existsSync(path.join(stuck, 'journal')), false, 'the data goes first');
+  assert.ok(again.app.debugLines.some((line) => /^could not unpair: .*link\.json could not be removed \(EISDIR\)$/.test(line)));
+  assert.match(again.app.line.error,
+    /^The pairing with Saillogger could not be read from .*link\.json \(EISDIR\), so nothing is sent\. Could not unpair from Saillogger: .*link\.json could not be removed \(EISDIR\)\. Tick Unpair from Saillogger again to retry\./);
+  assert.equal((await localGet(again.port, PAIRING)).status, 503);
+  await sleep(100);
+  assert.deepEqual(mock.requests, []);
+});
+
+test('a pairing whose link.json cannot be removed stays, its data gone; a Collector ID entered waits, and the status line says so', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  pairedWithData(dir);
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'unlinkSync', function unlinkSync(file, ...rest) {
+    if (String(file).endsWith(`/${LINK_FILE}`)) throw Object.assign(new Error('EACCES: refused by the test'), { code: 'EACCES' });
+    return unlink.call(fs, file, ...rest);
+  });
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { uuid: OTHER_ID, unpair: true } });
+  assert.deepEqual(app.savedOptions, [{ uuid: OTHER_ID }], 'the box is cleared, the ID kept');
+  assert.equal(readLink(dir).collectorId, ID);
+  assert.equal(runtime.parts.journal.count, 0, 'the data went first');
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.ok(mock.requests.every((r) => r.authorization === `Bearer ${ID}`), 'the ID is not taken');
+  await until(() => /^Paired with Saillogger: Test Boat · logging\..* Could not unpair from Saillogger: .*link\.json could not be removed \(EACCES\)\. Tick Unpair from Saillogger again to retry\.$/
+    .test(status(app)), 'the note');
+  assert.ok(app.debugLines.some((line) => /^could not unpair: .*link\.json could not be removed \(EACCES\)$/.test(line)));
+  assert.equal((await localGet(port, PAIRING)).status, 503);
+});
+
+test('ticked on a plugin that is not paired, the box is cleared and what was left from before is removed', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  fs.writeFileSync(path.join(dir, 'saillogger_buffer.ndjson'), 'x');
+  writeJournal(dir, null, [{ t: BEFORE, position: { lat: 30.1, lon: -40.1 } }]);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, options: { unpair: true, source: 'gps.1' } });
+  assert.deepEqual(app.savedOptions, [{ source: 'gps.1' }]);
+  assert.deepEqual(fs.readdirSync(dir), ['instance.json']);
+  assert.ok(app.debugLines.includes('removed the data of earlier pairings'));
+  assert.ok(app.debugLines.includes('"Unpair from Saillogger" is cleared from the settings: the plugin is not paired'));
+  assert.equal(app.debugLines.some((line) => /unpaired/.test(line)), false);
+  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+  assert.equal(runtime.unpairError, null);
+  assert.equal((await localGet(port, PAIRING)).status, 200);
+});
+
+test('ticked with a Collector ID entered on a plugin that is not paired, the ID takes nothing 5.x left unsent', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  fs.writeFileSync(path.join(dir, 'saillogger_buffer.ndjson'), `${JSON.stringify({ ts: BEFORE, latitude: 30.1, longitude: -40.1 })}\n`);
+  const { app, runtime } = await startPlugin(t, { mock, dir, options: { uuid: ID, unpair: true, source: 'gps.1' } });
+  assert.deepEqual(app.savedOptions, [{ uuid: ID, source: 'gps.1' }, { source: 'gps.1' }]);
+  assert.equal(readLink(dir).collectorId, ID);
+  assert.equal(fs.existsSync(path.join(dir, 'saillogger_buffer.ndjson')), false);
+  assert.equal(runtime.parts.journal.count, 0, 'no position from 5.x');
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.ok(sent(mock, '/telemetry').every((r) => r.body.samples.every((s) => s.t !== BEFORE)));
+  assert.ok(mock.requests.every((r) => r.authorization === `Bearer ${ID}`));
 });
 
 test('a link.json that cannot be read: an error, nothing sent, no window, until it can be read', async (t) => {

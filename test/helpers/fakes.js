@@ -35,6 +35,8 @@ class FakeApp extends EventEmitter {
     this.shown = []; // { status } or { error }, in the order the plugin set them
     this.debugLines = [];
     this.savedOptions = []; // what the plugin saved as its options
+    this.saveError = null; // when set, saving the options fails with it
+    this.heldSaves = null; // when an array, saves wait in it for the test to answer: { options, answer(err) }
     this.subscriptions = [];
     this.replay = []; // deltas handed to each new subscription, as Signal K's cache does
     this.subscriptionmanager = {
@@ -73,9 +75,15 @@ class FakeApp extends EventEmitter {
     this.shown.push({ status: message });
   }
 
+  /** Answers at once, unless the test holds the saves; a save that fails is not recorded. */
   savePluginOptions(configuration, callback) {
-    this.savedOptions.push(JSON.parse(JSON.stringify(configuration)));
-    callback(null);
+    const options = JSON.parse(JSON.stringify(configuration));
+    const answer = (err = this.saveError) => {
+      if (!err) this.savedOptions.push(options);
+      callback(err);
+    };
+    if (this.heldSaves) this.heldSaves.push({ options, answer });
+    else answer();
   }
 
   setPluginError(message) {
