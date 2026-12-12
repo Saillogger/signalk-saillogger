@@ -230,7 +230,7 @@ test('the plugin: its schema keeps the option names and ends with Unpair, the Co
     return body;
   };
   plugin.start({});
-  assert.match(app.statuses.pop(), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+  assert.match(app.statuses.pop(), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
   assert.equal(status().running, true);
   assert.equal(status().pairing.state, 'unpaired');
   plugin.start({ uuid: 'not an id' });

@@ -273,7 +273,7 @@ test('on a plugin paired from the app, a Collector ID in the options is not used
     assert.deepEqual(removed, [], uuid);
     assert.deepEqual(linkFile.read(), { link });
     assert.deepEqual(app.saved.map((s) => s.options), [{ source: 'gps.1' }]);
-    assert.ok(lines.some((line) => /not used: the plugin is paired from the Saillogger app/.test(line)));
+    assert.ok(lines.some((line) => /not used: the plugin is paired from the app/.test(line)));
   }
 });
 

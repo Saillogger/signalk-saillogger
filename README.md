@@ -9,14 +9,14 @@ See [announcements](https://community.saillogger.com/category/5/announcements-an
 1. Create an account on [Saillogger.com](https://saillogger.com/).
 2. Install this plugin from the Signal K app store. Until it is paired with a boat, it collects nothing and sends nothing.
 3. Pair it with your boat, in either of two ways:
-   - from the Saillogger app, on a phone connected to the boat's network ([below](#pairing));
+   - from the **Anchor Alarm by Saillogger** app, on a phone connected to the boat's network ([below](#pairing));
    - or copy your boat's **Collector ID** from **Settings › Boat** on saillogger.com, in the **Identity** card, and paste it into the plugin's configuration. The plugin stores it, then clears the field.
 
 The plugin's status line in the Signal K admin says whether it is paired and what it is doing. Keep the Collector ID private: whoever holds it can report as your boat. Only one device should report a boat at a time, or her trips are logged twice.
 
 ## Pairing
 
-- The Saillogger app pairs the plugin with your boat over the boat's network.
+- The Anchor Alarm app pairs the plugin with your boat over the boat's network.
 - Until it is paired, the plugin contacts Saillogger only while a pairing is under way.
 - Once paired, it stays paired across restarts and upgrades.
 - If Saillogger ends the pairing, the plugin deletes it and the data it kept for the boat, and can be paired again from the app.
@@ -24,7 +24,7 @@ The plugin's status line in the Signal K admin says whether it is paired and wha
 
 ## Local API
 
-The plugin answers the Saillogger app on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the app finds it; where it cannot, its status line says so, and the device's address can be entered in the app instead.
+The plugin answers the Anchor Alarm app on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the app finds it; where it cannot, its status line says so, and the device's address can be entered in the app instead.
 
 ## What it sends
 

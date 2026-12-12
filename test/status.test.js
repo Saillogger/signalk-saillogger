@@ -23,10 +23,10 @@ function line(fields) {
 
 test('unpaired, and while a window is open', () => {
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null }),
-    { status: 'Not paired with Saillogger. Pair it from the Saillogger app on the boat\'s network.' });
+    { status: 'Not paired with Saillogger. Pair it from the Anchor Alarm app on the boat\'s network.' });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null }), { status: 'Pairing with Saillogger…' });
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, testServer: '127.0.0.1:8080' }),
-    { status: 'Not paired with Saillogger. Pair it from the Saillogger app on the boat\'s network. Test server: 127.0.0.1:8080.' });
+    { status: 'Not paired with Saillogger. Pair it from the Anchor Alarm app on the boat\'s network. Test server: 127.0.0.1:8080.' });
 });
 
 test('paired: the boat\'s label, and whether it logs', () => {
@@ -56,10 +56,10 @@ test('Saillogger refusing the Collector ID is an error, after the pairing', () =
 
 test('a claim from the app that could not be written to disk is an error while unpaired', () => {
   const unpaired = { pairing: PairingState.UNPAIRED, label: null, unsavedClaim: 'EACCES' };
-  assert.deepEqual(line(unpaired), { error: 'The pairing from the Saillogger app could not be written to disk (EACCES), so the plugin is not paired.' });
+  assert.deepEqual(line(unpaired), { error: 'The pairing from the Anchor Alarm app could not be written to disk (EACCES), so the plugin is not paired.' });
   assert.deepEqual(line({ ...unpaired, optionError: 'Not an ID.', portInUse: 27853, testServer: '127.0.0.1:8080' }), {
-    error: 'The pairing from the Saillogger app could not be written to disk (EACCES), so the plugin is not paired. Not an ID. '
-      + 'Port 27853 is in use by another program, so the Saillogger app cannot reach this device. Test server: 127.0.0.1:8080.',
+    error: 'The pairing from the Anchor Alarm app could not be written to disk (EACCES), so the plugin is not paired. Not an ID. '
+      + 'Port 27853 is in use by another program, so the Anchor Alarm app cannot reach this device. Test server: 127.0.0.1:8080.',
   });
 });
 
@@ -78,9 +78,9 @@ test('a pairing not on disk is said; a port held by another program is a note wh
     error: 'Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ' +
       'Port 27853 is in use by another program.',
   });
-  const held = ' Port 27853 is in use by another program, so the Saillogger app cannot reach this device.';
+  const held = ' Port 27853 is in use by another program, so the Anchor Alarm app cannot reach this device.';
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, portInUse: 27853 }),
-    { error: `Not paired with Saillogger. Pair it from the Saillogger app on the boat's network.${held}` });
+    { error: `Not paired with Saillogger. Pair it from the Anchor Alarm app on the boat's network.${held}` });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, portInUse: 27853 }), { error: `Pairing with Saillogger…${held}` });
 });
 
@@ -100,17 +100,17 @@ test('"Unpair from Saillogger" not done is an error while unpaired, and a note w
   assert.deepEqual(line({ pairing: PairingState.UNREADABLE, label: null, linkError: 'EINVAL', unpairError: note }),
     { error: `The pairing with Saillogger could not be read from /data/link.json (EINVAL), so nothing is sent. ${note}` });
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, optionError: 'Not an ID.', unpairError: note, portInUse: 27853 }),
-    { error: `Not an ID. ${note} Port 27853 is in use by another program, so the Saillogger app cannot reach this device.` });
+    { error: `Not an ID. ${note} Port 27853 is in use by another program, so the Anchor Alarm app cannot reach this device.` });
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unsavedClaim: 'EACCES', unpairError: note }),
-    { error: `The pairing from the Saillogger app could not be written to disk (EACCES), so the plugin is not paired. ${note}` });
+    { error: `The pairing from the Anchor Alarm app could not be written to disk (EACCES), so the plugin is not paired. ${note}` });
   assert.deepEqual(line({ failure: 'no disk', unpairError: note }), { error: `Saillogger could not start: no disk. ${note}` });
   assert.deepEqual(line({ failure: 'no disk' }), { error: 'Saillogger could not start: no disk' });
 });
 
 test('a plugin that cannot announce itself on the network says so while unpaired or pairing, and not once paired', () => {
-  const note = ' The plugin cannot announce itself on the network: enter this device\'s address in the Saillogger app.';
+  const note = ' The plugin cannot announce itself on the network: enter this device\'s address in the Anchor Alarm app.';
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true }),
-    { status: `Not paired with Saillogger. Pair it from the Saillogger app on the boat's network.${note}` });
+    { status: `Not paired with Saillogger. Pair it from the Anchor Alarm app on the boat's network.${note}` });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, unannounced: true, testServer: '127.0.0.1:8080' }),
     { status: `Pairing with Saillogger…${note} Test server: 127.0.0.1:8080.` });
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true, optionError: 'Not an ID.' }),

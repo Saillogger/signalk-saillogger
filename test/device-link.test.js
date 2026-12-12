@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * The plugin paired from the Saillogger app, whole: unpaired, pairing
+ * The plugin paired from the app, whole: unpaired, pairing
  * through the local API, paired, anchor-only, and unpaired by Saillogger or
  * from the plugin's settings.
  * The local API listens on loopback, and Saillogger is a fake server.
@@ -130,7 +130,7 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
   const mock = await saillogger(t);
   const dir = tmpdir(t);
   const { app, runtime, port } = await startPlugin(t, { mock, dir });
-  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
   assert.equal(app.errors.length, 0);
   const info = await localGet(port, INFO);
   assert.equal(info.status, 200);
@@ -275,7 +275,7 @@ test('pairing from the app clears whatever the Collector ID field holds, whitesp
     await localGet(port, PAIRING);
     await until(() => fs.existsSync(path.join(dir, LINK_FILE)), 'link.json');
     assert.deepEqual(app.savedOptions, [{ source: 'gps.1' }], uuid);
-    assert.ok(app.debugLines.includes('the Collector ID in the settings is cleared: the plugin is paired from the Saillogger app'), uuid);
+    assert.ok(app.debugLines.includes('the Collector ID in the settings is cleared: the plugin is paired from the app'), uuid);
     await until(() => /^Paired with Saillogger: Test Boat · logging\./.test(status(app)), 'the paired status');
     assert.doesNotMatch(status(app), /Collector ID entered/, uuid);
     await runtime.stop();
@@ -383,7 +383,7 @@ test('"Unpair from Saillogger" in the settings: the pairing, the boat\'s data an
     assert.equal(runtime.parts, null);
     assert.ok(app.debugLines.includes('unpaired from the settings: Collector ID …234X'), source);
     assert.ok(app.debugLines.includes('removed the data of the ended pairing'), source);
-    assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+    assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
     assert.deepEqual(app.errors, []);
     assert.equal((await localGet(port, INFO)).body.paired, false);
     const read = await localGet(port, PAIRING);
@@ -611,7 +611,7 @@ test('ticked on a plugin that is not paired, the box is cleared and what was lef
   assert.ok(app.debugLines.includes('removed the data of earlier pairings'));
   assert.ok(app.debugLines.includes('"Unpair from Saillogger" is cleared from the settings: the plugin is not paired'));
   assert.equal(app.debugLines.some((line) => /unpaired/.test(line)), false);
-  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\./);
+  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
   assert.equal(runtime.unpairError, null);
   assert.equal((await localGet(port, PAIRING)).status, 200);
 });
@@ -672,7 +672,7 @@ test('the local API\'s port held by another program is an error, until it is fre
     mock, dir: tmpdir(t), localApi: { port, timing: { recheckMs: 50 } }, waitForApi: false,
   });
   await until(() => app.line.error, 'the error');
-  assert.match(app.line.error, new RegExp(`^Not paired with Saillogger\\..* Port ${port} is in use by another program, so the Saillogger app cannot reach this device\\.`));
+  assert.match(app.line.error, new RegExp(`^Not paired with Saillogger\\..* Port ${port} is in use by another program, so the Anchor Alarm app cannot reach this device\\.`));
   await new Promise((resolve) => blocker.close(resolve));
   await until(() => runtime.localApi.status.listening.length === 1, 'the local API');
   await until(() => /^Not paired with Saillogger\./.test(status(app)), 'the error to clear');
@@ -1026,8 +1026,8 @@ test('a claim that cannot be written to disk does not pair: no session, no ack, 
   fs.mkdirSync(path.join(dir, `${LINK_FILE}.tmp`)); // link.json cannot be written
   await localGet(port, PAIRING);
   await until(() => runtime.window.isOpen === false && app.line.error, 'the claim');
-  assert.match(app.line.error, /^The pairing from the Saillogger app could not be written to disk \(EISDIR\), so the plugin is not paired\./);
-  assert.ok(app.debugLines.includes('the pairing from the Saillogger app could not be written to disk (EISDIR): not paired'));
+  assert.match(app.line.error, /^The pairing from the Anchor Alarm app could not be written to disk \(EISDIR\), so the plugin is not paired\./);
+  assert.ok(app.debugLines.includes('the pairing from the app could not be written to disk (EISDIR): not paired'));
   assert.equal(runtime.link, null);
   assert.equal(runtime.parts, null, 'no session');
   assert.equal(fs.existsSync(path.join(dir, LINK_FILE)), false);
@@ -1093,10 +1093,10 @@ test('the plugin announces itself on the boat\'s network, paired=0 until it is p
 
 test('an unpaired plugin that cannot announce itself says so on its status line; a paired one goes on without a note', async (t) => {
   const mock = await saillogger(t);
-  const note = 'The plugin cannot announce itself on the network: enter this device\'s address in the Saillogger app.';
+  const note = 'The plugin cannot announce itself on the network: enter this device\'s address in the Anchor Alarm app.';
   const unpaired = await startPlugin(t, { mock, dir: tmpdir(t), mdns: { createSocket: () => new FakeSocket({ bindError: 'EADDRINUSE' }) } });
   await until(() => status(unpaired.app).includes(note), 'the note');
-  assert.match(status(unpaired.app), /^Not paired with Saillogger\. Pair it from the Saillogger app on the boat's network\. The plugin cannot/);
+  assert.match(status(unpaired.app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\. The plugin cannot/);
   assert.deepEqual(unpaired.app.errors, []);
   assert.equal(unpaired.runtime.snapshot().mdns.error, 'EADDRINUSE');
   assert.equal((await localGet(unpaired.port, INFO)).status, 200, 'the local API answers all the same');
