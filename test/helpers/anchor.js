@@ -1,0 +1,64 @@
+'use strict';
+
+/*
+ * Synthetic positions and GNSS deltas for the anchor watch's tests:
+ * offsets in metres from points at the equator, at 70° N and by the
+ * antimeridian.
+ */
+
+const geo = require('../../lib/anchor/geo');
+const { SELF_CONTEXT: SELF } = require('./fakes');
+
+const EQUATOR = Object.freeze({ lat: 0, lon: -140 });
+const NORTH = Object.freeze({ lat: 70, lon: 25 });
+const ANTIMERIDIAN = Object.freeze({ lat: -17, lon: 179.9997 });
+
+/** `meters` from `from` along `bearing` (radians, default east). */
+function at(from, meters, bearing = Math.PI / 2) {
+  return geo.destination(from, bearing, meters);
+}
+
+/**
+ * A delta with one update from `source`: navigation.position, plus the
+ * quality fields given (method, integrity, satellites, hdop), in the order
+ * given by `order` when set.
+ */
+function fixDelta(source, position, { method, integrity, satellites, hdop, context = SELF, order = null } = {}) {
+  const values = [];
+  if (position !== undefined) {
+    values.push({ path: 'navigation.position', value: position === null ? null : { latitude: position.lat, longitude: position.lon } });
+  }
+  if (method !== undefined) values.push({ path: 'navigation.gnss.methodQuality', value: method });
+  if (integrity !== undefined) values.push({ path: 'navigation.gnss.integrity', value: integrity });
+  if (satellites !== undefined) values.push({ path: 'navigation.gnss.satellites', value: satellites });
+  if (hdop !== undefined) values.push({ path: 'navigation.gnss.horizontalDilution', value: hdop });
+  if (order === 'reversed') values.reverse();
+  return { context, updates: [{ $source: source, timestamp: '2030-01-01T00:00:00.000Z', values }] };
+}
+
+/** As NMEA 2000's GNSS position data: position, method, integrity, satellites and HDOP together. */
+function n2kFix(source, position, quality = {}) {
+  return fixDelta(source, position, { method: 'GNSS Fix', integrity: 'no Integrity checking', satellites: 10, hdop: 0.8, ...quality });
+}
+
+/** As NMEA 0183's GGA: position, method, satellites and HDOP. */
+function ggaFix(source, position, quality = {}) {
+  return fixDelta(source, position, { method: 'DGNSS fix', satellites: 9, hdop: 1.1, ...quality });
+}
+
+/** As NMEA 2000's rapid position, or NMEA 0183's RMC: the position alone. */
+function positionOnly(source, position) {
+  return fixDelta(source, position);
+}
+
+/** A clock for the fixes and readings: { now(), advance(ms) }. */
+function manualClock(start = 1000) {
+  const clock = { t: start };
+  clock.now = () => clock.t;
+  clock.advance = (ms) => {
+    clock.t += ms;
+  };
+  return clock;
+}
+
+module.exports = { SELF, EQUATOR, NORTH, ANTIMERIDIAN, at, fixDelta, n2kFix, ggaFix, positionOnly, manualClock };

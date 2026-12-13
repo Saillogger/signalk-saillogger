@@ -1,0 +1,404 @@
+'use strict';
+
+/*
+ * The anchor watch inside the whole plugin: started with the pairing,
+ * fed by the delta input handler, resumed after a restart, ended with the
+ * pairing, its alarm on the stereo. Saillogger is a fake server, and the
+ * stereo, its renderer and SSDP stand-ins, all on loopback.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { Runtime } = require('../lib/runtime');
+const { LinkFile, newLink, LINK_FILE } = require('../lib/pairing/link-file');
+const { ownerTag, readTag } = require('../lib/store/owner');
+const { RESTORE_FILE } = require('../lib/anchor/stereo');
+const { fakeServer } = require('./helpers/fake-server');
+const { FakeApp, controlledClock, sleep, testRuntime, localGet } = require('./helpers/fakes');
+const { loopbackOnly, FakeStereo, FakeSsdp, FakeRenderer, sourcesWith } = require('./helpers/fusion');
+const { tmpdir } = require('./helpers/tmp');
+const { EQUATOR, at, n2kFix } = require('./helpers/anchor');
+
+loopbackOnly();
+
+const ID = 'TESTCOLLECTOR1234X';
+const SERVER_TIME = 1765000000000;
+const A = 'can0.receiver-a';
+const DROP = { command: 'anchor.set', radius: 30, placement: { type: 'position', position: { ...EQUATOR }, kind: 'chart' } };
+
+let sent = 0;
+/** `command` as the app's transport gives it to the watch: with an id, and a drop's deadline a minute on. */
+function fromApp(watch, command) {
+  return watch.execute({ id: `app${++sent}`, ...command }, { via: 'app' }, { deadline: watch.clock.monoNow() + 60000 });
+}
+const PAIRING = '/saillogger/v1/pairing';
+const UNLINKED = { status: 410, body: { error: 'unlinked' } };
+const CLAIMED = { status: 200, body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat' } };
+const FUSION_TIMING = {
+  findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
+  restoreMs: 300, afterPlayMs: 100, relevelMs: 20, holdMs: 600, settleMs: 100,
+};
+
+const ROUTES = {
+  'POST /pairing': { status: 200, body: { state: 'pending', serverTime: SERVER_TIME } },
+  'POST /pairing/ack': { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME } },
+  'GET /configuration': { status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {} } },
+  'POST /metadata': { status: 200 },
+  'POST /telemetry': (body) => (body.samples.length === 0
+    ? { status: 204 }
+    : { status: 200, body: { accepted: body.samples.length, rejected: [], configVersion: 1, refreshMetadata: false, serverTime: SERVER_TIME } }),
+};
+
+async function until(predicate, what, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (predicate()) return;
+    await sleep(10);
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+async function saillogger(t, routes = {}) {
+  const mock = fakeServer({ ...ROUTES, ...routes });
+  mock.url = await mock.listen();
+  t.after(() => mock.close());
+  return mock;
+}
+
+function writeLink(dir, { anchorOnly = false } = {}) {
+  new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source: 'app', collectorId: ID, anchorOnly, label: 'Test Boat' }));
+}
+
+/** The plugin on `dir`, the watch ticked by the test on `time`: { app, runtime, watch(), second(position) }. */
+function startPlugin(t, { mock, dir, app = new FakeApp({ dataDir: dir }), options = {}, time = controlledClock(), stereo = {} } = {}) {
+  const runtime = new Runtime(app, options, testRuntime({
+    env: { SAILLOGGER_API_URL: mock.url },
+    pairing: { timing: { fastMs: 20, slowMs: 40, fastForMs: 200, windowMs: 3000, backoffMaxMs: 100, ackFirstMs: 20, ackMaxMs: 100, ackForMs: 2000 } },
+    clock: time.clock,
+    anchor: { autoTick: false },
+    stereo,
+  }));
+  assert.equal(runtime.start(), true);
+  t.after(() => runtime.stop());
+  const watch = () => runtime.parts && runtime.parts.watch;
+  const second = (position = null) => {
+    time.time.advance(1000);
+    if (position) app.pushDelta(n2kFix(A, position));
+    watch().tick();
+  };
+  return { app, runtime, watch, second, time };
+}
+
+const anchorDir = (dir) => path.join(dir, 'anchor-watch');
+
+/** The plugin, as startPlugin, with a stereo Signal K lists at address 43, its renderer and SSDP; stopped before they close. */
+async function startWithStereo(t, { mock, dir }) {
+  const app = new FakeApp({ dataDir: dir, sources: sourcesWith({}) });
+  const stereo = new FakeStereo(app);
+  const ssdp = await new FakeSsdp().start();
+  const renderer = await new FakeRenderer({ stereo, ssdp }).start();
+  const plugin = startPlugin(t, {
+    mock, dir, app, stereo: { fusion: { upnp: { ...ssdp.upnpOptions, soapMs: 6000 }, timing: FUSION_TIMING }, stopWaitMs: 4000 },
+  });
+  t.after(async () => {
+    await plugin.runtime.stop();
+    stereo.close();
+    await renderer.close();
+    await ssdp.close();
+  });
+  return { ...plugin, stereo, renderer };
+}
+
+/** Pairs the plugin again, as the app does through the local API. */
+async function pairAgain(mock, runtime) {
+  mock.routes['POST /pairing'] = CLAIMED;
+  await until(() => runtime.localApi.status.listening.length === 1, 'the local API');
+  await localGet(runtime.localApi.status.listening[0].port, PAIRING);
+  await until(() => runtime.parts !== null, 'paired again');
+}
+
+test('unpaired: no watch and no files; every delta passes on unchanged', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  const { app, runtime } = startPlugin(t, { mock, dir });
+  assert.equal(runtime.parts, null);
+  assert.equal(app.inputHandlers.length, 1);
+  const delta = n2kFix(A, EQUATOR);
+  assert.equal(app.pushDelta(delta), delta);
+  assert.equal(fs.existsSync(anchorDir(dir)), false);
+});
+
+test('paired: the watch starts with the session, in a directory claimed for the pairing', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { app, watch } = startPlugin(t, { mock, dir });
+  assert.ok(watch());
+  assert.equal(readTag(anchorDir(dir)), ownerTag(ID));
+  assert.deepEqual(watch().statusSnapshot(), { armed: false, state: 'disarmed', faults: [], conflict: false });
+  assert.doesNotMatch(app.line.status, /anchor/i);
+});
+
+test('the input handler hands every delta on, the same object, unchanged, once, even when the watch throws', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { app, watch, runtime } = startPlugin(t, { mock, dir });
+  const passed = [];
+  app.registerDeltaInputHandler((delta, next) => {
+    passed.push(delta);
+    next(delta);
+  });
+  const delta = n2kFix(A, EQUATOR);
+  const before = JSON.stringify(delta);
+  app.pushDelta(delta);
+  assert.deepEqual(passed, [delta]);
+  assert.equal(passed[0], delta);
+  assert.equal(JSON.stringify(delta), before);
+  assert.equal(watch().fixes.current, A, 'the watch has it');
+
+  watch().onDelta = () => {
+    throw new Error('broken');
+  };
+  app.pushDelta(delta);
+  app.pushDelta(delta);
+  assert.equal(passed.length, 3);
+  assert.equal(app.debugLines.filter((l) => /the anchor watch could not take a delta \(broken\)/.test(l)).length, 1, 'logged once a minute');
+  assert.equal(runtime._handlerErrors, 2);
+});
+
+test('a restart resumes the watch: the same watch, acquiring again', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const app = new FakeApp({ dataDir: dir });
+  const first = startPlugin(t, { mock, dir, app });
+  const dropped = fromApp(first.watch(), { id: 'c1', ...DROP });
+  assert.equal(dropped.status, 'applied');
+  for (let i = 0; i < 3; i++) first.second(at(EQUATOR, 10));
+  assert.equal(first.watch().state().watch.state, 'holding');
+  await first.runtime.stop();
+
+  const second = startPlugin(t, { mock, dir, app });
+  const state = second.watch().state();
+  assert.equal(state.watch.watchId, dropped.watchId);
+  assert.equal(state.watch.state, 'acquiring');
+  assert.equal(app.inputHandlers.length, 2, 'one handler a start');
+  for (let i = 0; i < 3; i++) second.second(at(EQUATOR, 10));
+  assert.equal(second.watch().state().watch.state, 'holding', 'fixes reach the new watch only');
+  assert.deepEqual(fromApp(second.watch(), { id: 'c1', ...DROP }), { ...dropped, saved: true });
+});
+
+test('a 410 while armed: the watch ends at once, its files go in the same tick, and the line says so until paired again', async (t) => {
+  const mock = await saillogger(t, { 'POST /telemetry': UNLINKED });
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { app, runtime, watch, second } = startPlugin(t, { mock, dir });
+  const w = watch();
+  const alarms = [];
+  w.on('alarm', (a) => alarms.push(a));
+  let goneAtOnce = null;
+  w.on('stopping', () => queueMicrotask(() => {
+    goneAtOnce = !fs.existsSync(anchorDir(dir));
+  }));
+  fromApp(w, DROP);
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  assert.equal(w.judge.state(), 'dragging');
+
+  await until(() => goneAtOnce !== null, 'the 410');
+  assert.equal(goneAtOnce, true, 'gone in the same tick');
+  assert.ok(app.debugLines.some((line) => /ended the pairing \(HTTP 410\)/.test(line)));
+  assert.deepEqual(alarms.map((a) => [a.action, a.reason || null]), [['raised', null], ['ended', 'unpaired']]);
+  assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'));
+  assert.equal(w.execute(DROP).reason, 'busy', 'stopped');
+  const delta = n2kFix(A, EQUATOR);
+  assert.equal(app.pushDelta(delta), delta, 'deltas still pass on');
+  await until(() => /^The anchor watch ended with the pairing\. Not paired/.test(app.line.error || ''), 'the line');
+
+  mock.routes['POST /telemetry'] = ROUTES['POST /telemetry'];
+  await pairAgain(mock, runtime);
+  await until(() => /^Paired with Saillogger/.test(app.line.status || ''), 'the paired line');
+  assert.equal(runtime.watchEnded, false);
+  assert.equal(watch().armed, false, 'a new pairing starts with no watch');
+});
+
+test('a 410 while the stereo sounds the alarm: anchor-watch/ removed in the same tick, and the stereo put back afterwards', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { runtime, watch, second, stereo } = await startWithStereo(t, { mock, dir });
+  const was = stereo.state;
+  const w = watch();
+  fromApp(w, DROP);
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  await until(() => runtime.stereo.status().phase === 'audible', 'the alarm audible', 6000);
+  assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
+  const received = stereo.received.length;
+  let atOnce = null;
+  w.on('stopping', () => queueMicrotask(() => {
+    atOnce = { gone: !fs.existsSync(anchorDir(dir)), sent: stereo.received.length - received, kept: fs.existsSync(path.join(dir, RESTORE_FILE)) };
+  }));
+
+  runtime.session.onUnlinked(runtime.session); // as Saillogger's 410 has it
+  await until(() => atOnce !== null, 'the watch stopped');
+  assert.deepEqual(atOnce, { gone: true, sent: 0, kept: true }, 'the files gone at once, the stereo not yet put back, what to put back kept');
+  await until(() => runtime.stereo.status().phase === 'idle', 'put back');
+  assert.deepEqual(stereo.state, was);
+  assert.equal(fs.existsSync(path.join(dir, RESTORE_FILE)), false);
+  assert.equal(runtime.parts, null);
+});
+
+test('paired again while the stereo is put back: the same stereo, and an alarm in the new pairing sounded on it once it is back', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { runtime, watch, second, stereo, renderer } = await startWithStereo(t, { mock, dir });
+  const was = stereo.state;
+  fromApp(watch(), DROP);
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  await until(() => runtime.stereo.status().phase === 'audible', 'the alarm audible', 6000);
+  const controller = runtime.stereo;
+  renderer.delays = { Stop: 3000 }; // the stereo put back once the renderer has stopped
+  runtime.session.onUnlinked(runtime.session);
+
+  await pairAgain(mock, runtime);
+  renderer.delays = {};
+  assert.equal(runtime.stereo, controller, 'the same stereo');
+  assert.equal(watch().state().channels.stereo.phase, 'stopping', 'still being put back');
+  assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
+  const { watchId } = fromApp(watch(), DROP);
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  assert.equal(watch().judge.state(), 'dragging');
+
+  await until(() => stereo.received.some((c) => c.id === 'fusionSetSource'), 'put back', 8000);
+  await until(() => runtime.stereo.status().phase === 'audible', 'the new alarm audible', 8000);
+  const back = stereo.received.findIndex((c) => c.id === 'fusionSetSource');
+  assert.ok(stereo.received.slice(back).some((c) => c.id === 'fusionSetZoneVolume' && c.volume === 14), 'sounded after');
+  assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
+  fromApp(watch(), { command: 'anchor.raise', watchId });
+  await until(() => runtime.stereo.status().phase === 'idle', 'put back again');
+  assert.deepEqual(stereo.state, was, 'as before the first alarm');
+});
+
+test('Unpair from the settings while armed: the watch ends with the pairing, and the line says so', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const app = new FakeApp({ dataDir: dir });
+  const first = startPlugin(t, { mock, dir, app });
+  fromApp(first.watch(), DROP);
+  await first.runtime.stop();
+
+  const { runtime } = startPlugin(t, { mock, dir, app, options: { unpair: true } });
+  await until(() => !fs.existsSync(path.join(dir, LINK_FILE)), 'unpaired');
+  assert.equal(fs.existsSync(anchorDir(dir)), false);
+  assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'));
+  await until(() => /^The anchor watch ended with the pairing\./.test(app.line.error || ''), 'the line');
+  assert.equal(runtime.parts, null);
+});
+
+/** `fs[name]` refusing `refused(file)` with EACCES until restored. */
+function refuse(t, name, refused) {
+  const real = fs[name];
+  return t.mock.method(fs, name, function refusing(file, ...rest) {
+    if (refused(String(file))) throw Object.assign(new Error('EACCES: refused by the test'), { code: 'EACCES' });
+    return real.call(fs, file, ...rest);
+  });
+}
+
+test('Unpair that cannot remove the rest of the data, or link.json: the pairing and its armed watch stay, and the line says why', async (t) => {
+  const mock = await saillogger(t);
+  const faults = {
+    'the 5.x buffer': (dir) => {
+      fs.mkdirSync(path.join(dir, 'saillogger_buffer.ndjson'));
+      return () => {};
+    },
+    'link.json': () => {
+      const refused = refuse(t, 'unlinkSync', (file) => file.endsWith(`/${LINK_FILE}`));
+      return () => refused.mock.restore();
+    },
+  };
+  for (const [what, fault] of Object.entries(faults)) {
+    const dir = tmpdir(t);
+    writeLink(dir);
+    const app = new FakeApp({ dataDir: dir });
+    const first = startPlugin(t, { mock, dir, app });
+    const { watchId } = fromApp(first.watch(), DROP);
+    await first.runtime.stop();
+    const restore = fault(dir);
+    const { runtime, watch } = startPlugin(t, { mock, dir, app, options: { unpair: true } });
+    await until(() => runtime.unpairError !== null, `the unpair refused: ${what}`);
+    restore();
+    assert.ok(fs.existsSync(path.join(dir, LINK_FILE)), what);
+    assert.equal(watch().armed, true, what);
+    assert.equal(watch().record.watchId, watchId, what);
+    assert.equal(runtime.watchEnded, false, what);
+    assert.equal(app.debugLines.includes('the anchor watch ended with the pairing'), false, what);
+    await until(() => /^Paired with Saillogger: Test Boat\b.* Could not unpair from Saillogger: /.test(app.line.status || app.line.error || ''), `the line: ${what}`);
+    await runtime.stop();
+  }
+});
+
+test('Unpair whose anchor watch files cannot be removed: unpaired, the line says the watch ended, and a later Unpair removes them', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const app = new FakeApp({ dataDir: dir });
+  const first = startPlugin(t, { mock, dir, app });
+  fromApp(first.watch(), DROP);
+  await first.runtime.stop();
+
+  const refused = refuse(t, 'rmSync', (file) => file === anchorDir(dir));
+  const { runtime } = startPlugin(t, { mock, dir, app, options: { unpair: true } });
+  await until(() => !fs.existsSync(path.join(dir, LINK_FILE)), 'unpaired');
+  refused.mock.restore();
+  assert.equal(runtime.parts, null);
+  assert.ok(fs.existsSync(path.join(anchorDir(dir), 'state.json')), 'the files stay');
+  assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'));
+  assert.ok(app.debugLines.includes('could not remove the anchor watch\'s files (EACCES)'));
+  await until(() => /^The anchor watch ended with the pairing\. Could not unpair from Saillogger: the data the plugin kept for the boat could not all be removed \(EACCES\)\. Tick Unpair from Saillogger again to retry\./
+    .test(app.line.error || ''), 'the line');
+  await runtime.stop();
+
+  const again = startPlugin(t, { mock, dir, app: new FakeApp({ dataDir: dir }), options: { unpair: true } });
+  await until(() => !fs.existsSync(anchorDir(dir)), 'the files removed');
+  assert.equal(again.runtime.unpairError, null);
+});
+
+test('a pairing ended with no watch armed says nothing of one', async (t) => {
+  const mock = await saillogger(t, { 'POST /telemetry': UNLINKED });
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { app, runtime } = startPlugin(t, { mock, dir });
+  await until(() => /^Not paired with Saillogger\./.test(app.line.status || ''), 'the unpaired line');
+  assert.equal(runtime.parts, null);
+  assert.equal(fs.existsSync(anchorDir(dir)), false);
+  assert.equal(app.debugLines.includes('the anchor watch ended with the pairing'), false);
+});
+
+test('anchor-only: the watch judges while the telemetry carries no samples', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const { app, watch, second } = startPlugin(t, { mock, dir });
+  await until(() => mock.requests.some((r) => r.path === '/telemetry'), 'a keepalive');
+  fromApp(watch(), DROP);
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  assert.equal(watch().judge.state(), 'dragging');
+  assert.ok(mock.requests.filter((r) => r.path === '/telemetry').every((r) => r.body.samples.length === 0));
+  assert.match(app.line.status, /anchor-only/);
+});
+
+test('a telemetry 403 while armed: the watch keeps judging', async (t) => {
+  const mock = await saillogger(t, { 'POST /telemetry': { status: 403 } });
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { app, watch, second } = startPlugin(t, { mock, dir });
+  fromApp(watch(), DROP);
+  await until(() => /HTTP 403/.test(app.line.status || ''), 'the 403');
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  assert.equal(watch().judge.state(), 'dragging');
+  await until(() => /Anchor watch: dragging\./.test(app.line.status || ''), 'the line');
+});

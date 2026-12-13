@@ -6,7 +6,7 @@
  */
 
 const test = require('node:test');
-const assert = require('node:assert');
+const assert = require('node:assert/strict');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');

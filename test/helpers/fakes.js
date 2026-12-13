@@ -6,6 +6,7 @@ const { Clock } = require('../../lib/clock');
 const { FakeSocket } = require('./mdns');
 
 const BASE = Date.UTC(2026, 10, 20, 14, 0, 0);
+const SELF_CONTEXT = 'vessels.urn:mrn:signalk:uuid:00000000-0000-4000-8000-000000000001';
 
 /** A Clock whose time the test moves: `time.mono` and `time.system`. */
 function controlledClock(start = BASE) {
@@ -21,15 +22,26 @@ function controlledClock(start = BASE) {
 /**
  * Enough of a Signal K server for the plugin: the self tree for
  * getSelfPath, a subscription manager that records rows and lets the test
- * push deltas, the events, and the status calls.
+ * push deltas, the delta input handlers, the plugin list, the delta cache,
+ * the sources, the events, and the status calls.
  */
 class FakeApp extends EventEmitter {
-  constructor({ dataDir, self = {}, vessels = {}, version = '2.37.0' } = {}) {
+  constructor({ dataDir, self = {}, vessels = {}, version = '2.37.0', selfContext = SELF_CONTEXT, sources = null } = {}) {
     super();
     this.dataDir = dataDir;
     this.selfTree = self;
     this.vessels = vessels;
-    this.config = { version };
+    this.sourcesTree = sources; // what getPath('/sources') answers
+    this.selfContext = selfContext;
+    this.config = { version, settings: {} };
+    this.inputHandlers = [];
+    this.features = { plugins: [] }; // what getFeatures answers
+    this.cachedDeltas = []; // what the delta cache holds, every source
+    this.deltaCache = {
+      canonicaliseSourceRef: (ref) => ref,
+      getCachedDeltas: (filter, user, key) => this.cachedDeltas
+        .filter((d) => filter({ context: d.context }) && d.updates.some((u) => u.values.some((v) => v.path === key))),
+    };
     this.statuses = [];
     this.errors = [];
     this.shown = []; // { status } or { error }, in the order the plugin set them
@@ -64,6 +76,7 @@ class FakeApp extends EventEmitter {
   }
 
   getPath(path) {
+    if (path === '/sources') return this.sourcesTree || undefined;
     if (path === 'vessels') return this.vessels;
     if (path === 'self') return 'vessels.self';
     if (path === 'vessels.self') return this.selfTree;
@@ -102,6 +115,42 @@ class FakeApp extends EventEmitter {
 
   error(...args) {
     this.debugLines.push(`ERROR ${args.join(' ')}`);
+  }
+
+  registerDeltaInputHandler(handler) {
+    this.inputHandlers.push(handler);
+  }
+
+  getFeatures() {
+    return this.features;
+  }
+
+  /**
+   * Runs `delta` through the input handlers, then to every live
+   * subscription that asked for one of its paths: what came out, or null
+   * when a handler kept it. A handler that calls next twice throws.
+   */
+  pushDelta(delta) {
+    let out = null;
+    const step = (i, d) => {
+      if (i === this.inputHandlers.length) {
+        out = d;
+        return;
+      }
+      let called = false;
+      this.inputHandlers[i](d, (passed) => {
+        if (called) throw new Error('next called twice');
+        called = true;
+        step(i + 1, passed);
+      });
+    };
+    step(0, delta);
+    if (!out) return null;
+    for (const sub of this.subscriptions) {
+      const asked = (p) => sub.command.subscribe.some((row) => row.path === p);
+      if (sub.active && out.updates.some((u) => (u.values || []).some((v) => asked(v.path)))) sub.callback(out);
+    }
+    return out;
   }
 
   /** Sends a delta to every live subscription that asked for one of its paths. */
@@ -168,4 +217,4 @@ function localGet(port, path, { method = 'GET', headers = {}, localAddress } = {
   });
 }
 
-module.exports = { controlledClock, FakeApp, sleep, BASE, LOOPBACK, testRuntime, localGet };
+module.exports = { controlledClock, FakeApp, sleep, BASE, LOOPBACK, SELF_CONTEXT, testRuntime, localGet };

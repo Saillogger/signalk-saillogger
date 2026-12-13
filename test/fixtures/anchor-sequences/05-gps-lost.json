@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "stepMs": 1000,
+  "wall0": "2030-01-01T00:00:00Z",
+  "initial": {"armed":{"watch":"W1","lat":0,"lon":-140,"radiusM":30}},
+  "rows": [
+    {"s":0,"repeat":60,"expect":{"state":"acquiring","incidents":[],"alarms":[]}},
+    {"s":60,"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[["raised","L1",1]]}},
+    {"s":61,"repeat":9,"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[]}},
+    {"s":70,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[],"median":null}},
+    {"s":71,"repeat":29,"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[]}},
+    {"s":100,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[],"median":null}},
+    {"s":101,"repeat":29,"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[]}},
+    {"s":130,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[],"median":null}},
+    {"s":131,"repeat":29,"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[]}},
+    {"s":160,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix","offsetMs":-1}],"expect":{"state":"holding","incidents":[["L1","position_lost","cleared",true,1,0]],"alarms":[["cleared","L1",1]],"median":20}},
+    {"s":161,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"repeat":10,"expect":{"state":"holding","incidents":[["L1","position_lost","cleared",true,1,0]],"alarms":[],"median":20}},
+    {"s":171,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"commands":[{"actor":{"via":"app","member":"M","phone":"P"},"body":{"id":"c1","command":"anchor.silence","incidents":[{"id":"L1","sounding":1}]}}],"expect":{"state":"holding","incidents":[],"alarms":[["ended","L1",1]],"result":{"status":"applied"}}},
+    {"s":172,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"holding","incidents":[],"alarms":[],"median":20}},
+    {"s":173,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":10,"expect":{"state":"holding","incidents":[],"alarms":[],"median":40}},
+    {"s":183,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"dragging","incidents":[["D1","drag","active",true,1,0]],"alarms":[["raised","D1",1]]}},
+    {"s":184,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":6,"expect":{"state":"dragging","incidents":[["D1","drag","active",true,1,0]],"alarms":[]}},
+    {"s":190,"repeat":59,"expect":{"state":"dragging","incidents":[["D1","drag","active",true,1,0]],"alarms":[]}},
+    {"s":249,"expect":{"state":"position_lost","incidents":[["D1","drag","active",true,1,0],["L2","position_lost","active",true,1,0]],"alarms":[["raised","L2",1]]}},
+    {"s":250,"repeat":10,"expect":{"state":"position_lost","incidents":[["D1","drag","active",true,1,0],["L2","position_lost","active",true,1,0]],"alarms":[]}},
+    {"s":260,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":2,"expect":{"state":"position_lost","incidents":[["D1","drag","active",true,1,0],["L2","position_lost","active",true,1,0]],"alarms":[],"median":null}},
+    {"s":262,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"dragging","incidents":[["D1","drag","active",true,1,0],["L2","position_lost","cleared",true,1,0]],"alarms":[["cleared","L2",1]],"median":40}},
+    {"s":263,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":3,"expect":{"state":"dragging","incidents":[["D1","drag","active",true,1,0],["L2","position_lost","cleared",true,1,0]],"alarms":[]}}
+  ]
+}

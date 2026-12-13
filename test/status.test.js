@@ -5,7 +5,7 @@
  */
 
 const test = require('node:test');
-const assert = require('node:assert');
+const assert = require('node:assert/strict');
 const { describePlugin, PairingState } = require('../lib/status');
 const { LinkState } = require('../lib/uplink/policy');
 
@@ -121,4 +121,34 @@ test('a plugin that cannot announce itself on the network says so while unpaired
   // A held port says the app cannot reach the device at all.
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true, portInUse: 27853 }),
     line({ pairing: PairingState.UNPAIRED, label: null, portInUse: 27853 }));
+});
+
+test('the anchor watch: its state while armed, another plugin\'s watch, and its faults; two of them are errors', () => {
+  const anchor = (fields) => ({ ...OK, anchor: { armed: false, state: 'disarmed', faults: [], conflict: false, ...fields } });
+  assert.deepEqual(line({ session: anchor({}) }), line({}), 'not armed: nothing');
+  assert.deepEqual(line({ session: anchor({ armed: true, state: 'dragging' }) }),
+    { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: dragging.' });
+  assert.deepEqual(line({ anchorOnly: true, session: anchor({ armed: true, state: 'holding', conflict: true }) }),
+    { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. Anchor watch: holding. Another anchor alarm plugin is keeping a watch too.' });
+  assert.deepEqual(line({ session: anchor({ armed: true, state: 'position_lost', faults: ['unsaved'] }) }), {
+    status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: no position from the GPS. '
+      + 'The anchor watch cannot be saved to disk, so a restart of Signal K would lose it.',
+  });
+  assert.deepEqual(line({ session: anchor({ armed: true, state: 'holding', faults: ['judge_error'] }) }), {
+    error: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: holding. The anchor watch cannot judge the boat\'s position.',
+  });
+  assert.deepEqual(line({ session: anchor({ faults: ['recovery_needed'] }) }), {
+    error: 'Paired with Saillogger: Test Boat · logging. Last upload just now. The anchor watch saved on this device could not be read, so no anchor is being watched.',
+  });
+  const refused = line({ session: { ...anchor({ armed: true, state: 'holding' }), link: LinkState.UNAUTHORIZED } });
+  assert.match(refused.error, /HTTP 401.*Anchor watch: holding\.$/);
+});
+
+test('an anchor watch that ended with the pairing is an error until the plugin is paired again', () => {
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, watchEnded: true }), {
+    error: 'The anchor watch ended with the pairing. Not paired with Saillogger. Pair it from the Anchor Alarm app on the boat\'s network.',
+  });
+  assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, watchEnded: true }),
+    { error: 'The anchor watch ended with the pairing. Pairing with Saillogger…' });
+  assert.deepEqual(line({ watchEnded: true }), line({}));
 });
