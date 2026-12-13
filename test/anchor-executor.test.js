@@ -5,22 +5,22 @@ const assert = require('node:assert/strict');
 const geo = require('../lib/anchor/geo');
 const { Fixes, Readings } = require('../lib/anchor/fixes');
 const { Judge } = require('../lib/anchor/judge');
-const { plan, Results, bowPoint, actorOf, RESULTS_KEPT, RESULT_HOLD_MS } = require('../lib/anchor/executor');
+const { plan, Results, herePoint, actorOf, RESULTS_KEPT } = require('../lib/anchor/executor');
 const { defaults } = require('../lib/anchor/settings');
-const { SELF, EQUATOR, NORTH, ANTIMERIDIAN, at, n2kFix, manualClock } = require('./helpers/anchor');
+const { SELF, EQUATOR, NORTH, at, n2kFix, manualClock } = require('./helpers/anchor');
 
 const A = 'can0.receiver-a';
 const DEGREE_M = (geo.EARTH_RADIUS_M * Math.PI) / 180;
 
 /** A context for plan(): real fixes and readings, a judge, a watch or none. */
-function context({ app = {}, settings = defaults(), watch = null, peersArmed = false, recovery = null } = {}) {
+function context({ app = {}, settings = defaults(), watch = null } = {}) {
   const clock = manualClock(100000);
   const readings = new Readings({ now: clock.now });
-  const fixes = new Fixes({ now: clock.now, app: { selfContext: SELF, ...app }, readings });
+  const fixes = new Fixes({ now: clock.now, app: { selfContext: SELF, ...app } });
   const judge = new Judge({ newId: () => 'I1' });
   if (watch) judge.drop(clock.now(), { anchor: watch.anchor, radius: watch.radius });
   const ctx = {
-    clock, readings, fixes, judge, settings, watch, peersArmed, recovery,
+    clock, readings, fixes, judge, settings, watch,
     get now() { return clock.now(); },
     deadline: undefined,
   };
@@ -28,7 +28,13 @@ function context({ app = {}, settings = defaults(), watch = null, peersArmed = f
   return ctx;
 }
 
+/** A context whose Signal K has `gps` as its sensors.gps values. */
+function withGps(gps) {
+  return context({ app: { getSelfPath: (p) => gps[p] } });
+}
+
 const drop = (extra = {}) => ({ command: 'anchor.set', radius: 40, placement: { type: 'position', position: at(EQUATOR, 30), kind: 'chart' }, ...extra });
+const HERE = drop({ placement: { type: 'here' } });
 const WATCH = { watchId: 'W1', revision: 3, anchor: { ...EQUATOR }, radius: 40 };
 
 function near(a, b, tolerance = 0.01) {
@@ -36,16 +42,14 @@ function near(a, b, tolerance = 0.01) {
   assert.ok(d <= tolerance, `${d} m apart`);
 }
 
-test('a drop is refused in order: expired, already armed, another watch, out of range, invalid position, no fix', () => {
-  const all = context({ watch: WATCH, peersArmed: true });
+test('a drop is refused in order: expired, already armed, out of range, invalid position, no fix', () => {
+  const all = context({ watch: WATCH });
   all.deadline = all.now;
   const bad = { command: 'anchor.set', radius: 5, placement: { type: 'nowhere' } };
   assert.deepEqual(plan(bad, all), { reason: 'expired' }, 'expiry is checked at equality');
   all.deadline = all.now + 1;
   assert.deepEqual(plan(bad, all), { reason: 'already_armed' });
   all.watch = null;
-  assert.deepEqual(plan(bad, all), { reason: 'other_watch' });
-  all.peersArmed = false;
   assert.deepEqual(plan(bad, all), { reason: 'out_of_range' });
   assert.deepEqual(plan({ ...bad, radius: undefined }, all), { reason: 'out_of_range' }, 'a missing radius');
   assert.deepEqual(plan({ ...bad, radius: '40' }, all), { reason: 'out_of_range' });
@@ -61,17 +65,16 @@ test('radii 10 and 1000 are taken, 9.99 and 1000.01 are not', () => {
   assert.deepEqual(plan(drop({ radius: 1000.01 }), ctx), { reason: 'out_of_range' });
 });
 
-test('a position placement: as given, any kind; malformed ones are invalid; no fix needed', () => {
+test('a chart placement: as given, no fix needed; other kinds and malformed ones are invalid', () => {
   const ctx = context();
-  for (const kind of ['antenna', 'chart', 'coordinates', 'back']) {
-    assert.deepEqual(plan(drop({ placement: { type: 'position', position: at(NORTH, 5), kind } }), ctx),
-      { type: 'drop', anchor: at(NORTH, 5), placed: kind, radius: 40 });
-  }
+  assert.deepEqual(plan(drop({ placement: { type: 'position', position: at(NORTH, 5), kind: 'chart' } }), ctx),
+    { type: 'drop', anchor: at(NORTH, 5), placed: 'chart', radius: 40 });
   for (const placement of [
     { type: 'position', position: { lat: 0, lon: 0 }, kind: 'chart' },
     { type: 'position', position: { lat: 91, lon: 0 }, kind: 'chart' },
-    { type: 'position', position: at(NORTH, 5), kind: 'bow' },
+    ...['antenna', 'coordinates', 'back', 'bow', undefined].map((kind) => ({ type: 'position', position: at(NORTH, 5), kind })),
     { type: 'position', kind: 'chart' },
+    { type: 'relative', from: 'bow', distance: 30 },
     null,
     'here',
   ]) {
@@ -79,92 +82,59 @@ test('a position placement: as given, any kind; malformed ones are invalid; no f
   }
 });
 
-test('a drop at the bow needs a fix at most 5 s old, then a fresh heading, then offsets', () => {
+test('a drop here: no fix once the latest is over 5 s old', () => {
   const ctx = context();
-  const here = drop({ placement: { type: 'here' } });
   ctx.fixes.onDelta(n2kFix(A, EQUATOR));
   ctx.clock.advance(5001);
-  assert.deepEqual(plan(here, ctx), { reason: 'no_fix' }, '5.001 s old');
+  assert.deepEqual(plan(HERE, ctx), { reason: 'no_fix' }, '5.001 s old');
   ctx.fixes.onDelta(n2kFix(A, EQUATOR));
   ctx.clock.advance(5000);
-  assert.deepEqual(plan(here, ctx), { reason: 'no_heading' }, '5 s old: a fix');
-  ctx.put('navigation.headingMagnetic', 1);
-  assert.deepEqual(plan(here, ctx), { reason: 'no_heading' }, 'magnetic without variation');
-  ctx.put('navigation.magneticVariation', 0.1);
-  assert.deepEqual(plan(here, ctx), { reason: 'no_offset' }, 'no offsets anywhere');
-  ctx.settings = { ...ctx.settings, antenna: { source: A, fromBow: 8, fromCenter: 0 } };
-  const placed = plan(here, ctx);
-  assert.equal(placed.placed, 'bow');
-  near(placed.anchor, geo.destination(EQUATOR, 1.1, 8));
+  assert.equal(plan(HERE, ctx).type, 'drop', '5 s old');
 });
 
-test('a drop at the bow, worked by hand: off, both, replace blocked, replace active; both offset signs', () => {
+test('a drop here with sensors.gps.fromBow and no fromCenter, and a fresh heading: at the bow', () => {
+  const ctx = withGps({ 'sensors.gps.fromBow.value': 8 });
+  ctx.fixes.onDelta(n2kFix(A, EQUATOR));
+  ctx.put('navigation.headingMagnetic', 1);
+  ctx.put('navigation.magneticVariation', 0.1);
+  const placed = plan(HERE, ctx);
+  assert.equal(placed.placed, 'bow');
+  near(placed.anchor, geo.offset(EQUATOR, 1.1, 8, 0));
+  assert.deepEqual(herePoint(ctx), { point: placed.anchor, placed: 'bow' }, 'what the state offers');
+});
+
+test('a drop here without a heading: at the antenna, never refused', () => {
+  const ctx = withGps({ 'sensors.gps.fromBow.value': 8, 'sensors.gps.fromCenter.value': 1 });
+  ctx.fixes.onDelta(n2kFix(A, EQUATOR));
+  assert.deepEqual(plan(HERE, ctx), { type: 'drop', anchor: EQUATOR, placed: 'antenna', radius: 40 });
+  ctx.put('navigation.headingMagnetic', 1);
+  assert.equal(plan(HERE, ctx).placed, 'antenna', 'magnetic without variation is no heading');
+  ctx.put('navigation.headingTrue', 1);
+  ctx.clock.advance(3001);
+  ctx.fixes.onDelta(n2kFix(A, EQUATOR));
+  assert.equal(plan(HERE, ctx).placed, 'antenna', 'a heading over 3 s old is no heading');
+  const unknown = withGps({ 'sensors.gps.fromCenter.value': 1 });
+  unknown.fixes.onDelta(n2kFix(A, EQUATOR));
+  unknown.put('navigation.headingTrue', 1);
+  assert.equal(plan(HERE, unknown).placed, 'antenna', 'a heading but no fromBow');
+  assert.deepEqual(herePoint(unknown), { point: EQUATOR, placed: 'antenna' }, 'what the state offers');
+});
+
+test('a drop here at the bow, worked by hand: both offset signs, the position as received, Signal K\'s .ccrp copy left out', () => {
   // Heading due east: the bow is fromBow east of the antenna, and fromCenter north of it for a starboard antenna.
   const antenna = at(EQUATOR, 100);
   const expected = (fromBow, fromCenter) => ({
     lat: antenna.lat + fromCenter / DEGREE_M,
     lon: antenna.lon + fromBow / DEGREE_M,
   });
-  const row = (fromBow, fromCenter) => [{ $source: A, sensorId: 'gps1', fromBow, fromCenter }];
-  const here = drop({ placement: { type: 'here' } });
-
   for (const [fromBow, fromCenter] of [[10, 2], [10, -2], [0.5, 0]]) {
-    for (const mode of ['off', 'both']) {
-      const ctx = context({ app: { config: { settings: { gnssCorrection: mode, gnssSensors: row(fromBow, fromCenter) } } } });
-      ctx.put('navigation.headingTrue', Math.PI / 2);
-      ctx.fixes.onDelta(n2kFix(A, antenna));
-      ctx.fixes.onDelta(n2kFix('gps1.ccrp', at(antenna, 50)));
-      near(plan(here, ctx).anchor, expected(fromBow, fromCenter), 0.01);
-    }
+    const gps = { 'sensors.gps.fromBow.value': fromBow, 'sensors.gps.fromCenter.value': fromCenter };
+    const ctx = context({ app: { getSelfPath: (p) => gps[p], config: { settings: { gnssCorrection: 'replace' } } } });
+    ctx.put('navigation.headingTrue', Math.PI / 2);
+    ctx.fixes.onDelta(n2kFix(A, antenna));
+    ctx.fixes.onDelta(n2kFix('gps1.ccrp', at(antenna, 50)));
+    near(plan(HERE, ctx).anchor, expected(fromBow, fromCenter), 0.01);
   }
-
-  const status = { mode: 'replace', active: false, blocked: 'no-length' };
-  const replaceApp = {
-    config: { settings: { gnssCorrection: 'replace', gnssSensors: row(10, 2) } },
-    gnssOffsetCorrector: { getStatus: () => status },
-    getSelfPath: (p) => (p === 'design.length.value' ? { overall: 12 } : undefined),
-  };
-  const blocked = context({ app: replaceApp });
-  blocked.put('navigation.headingTrue', Math.PI / 2);
-  blocked.fixes.onDelta(n2kFix(A, antenna));
-  assert.deepEqual(plan(here, blocked), { reason: 'no_offset' }, 'one blocked fix proves nothing yet');
-  blocked.clock.advance(1000);
-  blocked.fixes.onDelta(n2kFix(A, antenna));
-  near(plan(here, blocked).anchor, expected(10, 2), 0.01);
-
-  status.active = true;
-  delete status.blocked;
-  const active = context({ app: replaceApp });
-  active.put('navigation.headingTrue', Math.PI / 2);
-  const centre = geo.toCentre(antenna, Math.PI / 2, { fromBow: 10, fromCenter: 2 }, 12);
-  active.fixes.onDelta(n2kFix(A, centre));
-  active.clock.advance(1000);
-  active.fixes.onDelta(n2kFix(A, centre));
-  near(plan(here, active).anchor, expected(10, 2), 0.01);
-});
-
-test('relative placements: ahead of the bow along her heading, or along a bearing; from the anchor; at most 2000 m', () => {
-  const ctx = context({ settings: { ...defaults(), antenna: { source: A, fromBow: 6, fromCenter: 0 } } });
-  ctx.put('navigation.headingTrue', 0.5);
-  ctx.fixes.onDelta(n2kFix(A, NORTH));
-  const bow = geo.destination(NORTH, 0.5, 6);
-  const ahead = plan(drop({ placement: { type: 'relative', from: 'bow', distance: 30 } }), ctx);
-  assert.equal(ahead.placed, 'relative');
-  near(ahead.anchor, geo.destination(bow, 0.5, 30));
-  near(plan(drop({ placement: { type: 'relative', from: 'bow', distance: 30, bearing: -Math.PI / 2 } }), ctx).anchor,
-    geo.destination(bow, 1.5 * Math.PI, 30), 0.02);
-  assert.deepEqual(plan(drop({ placement: { type: 'relative', from: 'bow', distance: 2000.1 } }), ctx), { reason: 'out_of_range' });
-  assert.deepEqual(plan(drop({ placement: { type: 'relative', from: 'bow', distance: -1 } }), ctx), { reason: 'out_of_range' });
-  assert.deepEqual(plan(drop({ placement: { type: 'relative', from: 'anchor', distance: 10 } }), ctx), { reason: 'invalid_position' }, 'no anchor on a drop');
-  assert.deepEqual(plan(drop({ placement: { type: 'relative', from: 'stern', distance: 10 } }), ctx), { reason: 'invalid_position' });
-  assert.deepEqual(plan(drop({ placement: { type: 'relative', from: 'bow', distance: '10' } }), ctx), { reason: 'invalid_position' });
-
-  const armed = context({ watch: { ...WATCH, anchor: { ...ANTIMERIDIAN } } });
-  const moved = plan({ command: 'anchor.adjust', watchId: 'W1', revision: 3, placement: { type: 'relative', from: 'anchor', distance: 50, bearing: Math.PI / 2 } }, armed);
-  near(moved.anchor, geo.destination(ANTIMERIDIAN, Math.PI / 2, 50));
-  assert.ok(moved.anchor.lon < -179.9, 'across the antimeridian');
-  assert.deepEqual(plan({ command: 'anchor.adjust', watchId: 'W1', revision: 3, placement: { type: 'relative', from: 'anchor', distance: 15 } }, armed),
-    { reason: 'no_heading' }, 'no bearing and no heading');
 });
 
 test('an adjust: no watch, a changed watch, then the radius and placement checked before either changes', () => {
@@ -177,23 +147,11 @@ test('an adjust: no watch, a changed watch, then the radius and placement checke
   assert.deepEqual(adjust({ radius: 5000, placement: { type: 'here' } }), { reason: 'out_of_range' }, 'a refused combination changes nothing');
   assert.deepEqual(adjust({ radius: 50, placement: { type: 'here' } }), { reason: 'no_fix' });
   assert.deepEqual(adjust({}), { reason: 'invalid_position' });
-  const both = adjust({ radius: 50, placement: { type: 'relative', from: 'anchor', distance: 15, bearing: 0 } });
-  assert.equal(both.changed, true);
-  assert.equal(both.radius, 50);
-  near(both.anchor, geo.destination(EQUATOR, 0, 15));
+  const point = at(EQUATOR, 15, 0);
+  const both = adjust({ radius: 50, placement: { type: 'position', position: point, kind: 'chart' } });
+  assert.deepEqual(both, { type: 'adjust', anchor: point, placed: 'chart', radius: 50, changed: true });
   assert.deepEqual(adjust({ radius: 40 }), { type: 'adjust', anchor: null, placed: null, radius: null, changed: false }, 'the same radius');
   assert.deepEqual(adjust({ placement: { type: 'position', position: { ...EQUATOR }, kind: 'chart' } }).changed, false, 'the same point');
-});
-
-test('the cloud\'s setRadius is an adjust of the radius with the radius seen checked', () => {
-  const ctx = context({ watch: WATCH });
-  assert.equal(plan({ command: 'anchor.setRadius', radius: 60, expectedRadius: 40 }, ctx).radius, 60);
-  assert.deepEqual(plan({ command: 'anchor.setRadius', radius: 60, expectedRadius: 45 }, ctx), { reason: 'watch_changed' });
-  assert.deepEqual(plan({ command: 'anchor.setRadius', radius: 60, watchId: 'W0' }, ctx), { reason: 'watch_changed' });
-  assert.deepEqual(plan({ command: 'anchor.setRadius', radius: 60 }, context()), { reason: 'no_watch' });
-  const moved = context({ watch: { ...WATCH, revision: 2 } });
-  assert.deepEqual(plan({ command: 'anchor.setRadius', radius: 60, watchId: 'W1', revision: 1 }, moved), { reason: 'watch_changed' }, 'the revision given is kept');
-  assert.equal(plan({ command: 'anchor.setRadius', radius: 60, watchId: 'W1', revision: 2 }, moved).radius, 60);
 });
 
 test('a weigh: the watch named, or nothing to do', () => {
@@ -204,94 +162,42 @@ test('a weigh: the watch named, or nothing to do', () => {
   assert.deepEqual(plan({ command: 'anchor.raise', watchId: 'W1' }, ctx), { type: 'raise', changed: true });
 });
 
-test('a silence: the incidents named at the counts seen, or all that sound', () => {
+test('a silence: the incidents named at the counts seen, never all at once', () => {
   const ctx = context({ watch: WATCH });
-  assert.deepEqual(plan({ command: 'anchor.silence', all: true }, ctx), { reason: 'not_sounding' });
   assert.deepEqual(plan({ command: 'anchor.silence', incidents: [{ id: 'I1', sounding: 1 }] }, ctx), { reason: 'alarm_changed' });
   assert.deepEqual(plan({ command: 'anchor.silence' }, ctx), { reason: 'unsupported' });
   for (let s = 1; s <= 70; s++) ctx.judge.tick(ctx.now + s * 1000, null);
   assert.deepEqual(plan({ command: 'anchor.silence', incidents: [{ id: 'I1', sounding: 1 }] }, ctx), { type: 'silence', targets: [{ id: 'I1', sounding: 1 }] });
   assert.deepEqual(plan({ command: 'anchor.silence', incidents: [{ id: 'I1', sounding: 2 }] }, ctx), { reason: 'alarm_changed' });
   assert.deepEqual(plan({ command: 'anchor.silence', incidents: [{ id: 'I1' }] }, ctx), { reason: 'alarm_changed' });
-  assert.deepEqual(plan({ command: 'anchor.silence', all: true }, ctx), { type: 'silence', targets: 'all' });
-  assert.deepEqual(plan({ command: 'anchor.silence', all: true }, { ...ctx, external: true }), { reason: 'unsupported' });
+  assert.deepEqual(plan({ command: 'anchor.silence', all: true }, ctx), { reason: 'unsupported' });
 });
 
-test('settings: checked whole, antenna offsets bound to the receiver followed', () => {
+test('settings: the stereo\'s, checked whole', () => {
   const ctx = context();
-  ctx.fixes.onDelta(n2kFix(A, EQUATOR));
-  const set = plan({ command: 'boat.settings', settings: { antenna: { fromBow: 9, fromCenter: -0.5 }, usualRadius: 35 } }, ctx);
-  assert.deepEqual(set.settings.antenna, { source: A, fromBow: 9, fromCenter: -0.5 });
-  assert.deepEqual(set.changed, ['antenna', 'usualRadius']);
-  assert.deepEqual(plan({ command: 'boat.settings', settings: { usualRadius: 35, bowHeight: 11 } }, ctx), { reason: 'out_of_range' });
-  assert.deepEqual(plan({ command: 'boat.settings', settings: { usualRadius: 35, nope: 1 } }, ctx), { reason: 'invalid_setting' });
+  assert.deepEqual(plan({ command: 'boat.settings', settings: { stereo: { on: false, high: 20 } } }, ctx),
+    { type: 'settings', settings: { stereo: { on: false, high: 20 } }, changed: ['stereo'] });
+  assert.deepEqual(plan({ command: 'boat.settings', settings: { stereo: { high: 25 } } }, ctx), { reason: 'out_of_range' });
+  assert.deepEqual(plan({ command: 'boat.settings', settings: { stereo: { on: false }, usualRadius: 35 } }, ctx), { reason: 'invalid_setting' });
 });
 
 test('anything else is unsupported', () => {
-  for (const command of [{ command: 'alarm.test' }, { command: 'anchor.drop' }, {}, null, 'anchor.set']) {
-    assert.deepEqual(plan(command, context()), { reason: 'unsupported' });
+  for (const command of [{ command: 'alarm.test' }, { command: 'anchor.drop' }, { command: 'anchor.setRadius', radius: 60 }, {}, null, 'anchor.set']) {
+    assert.deepEqual(plan(command, context({ watch: WATCH })), { reason: 'unsupported' });
   }
 });
 
-test('in recovery, a drop is taken only when tapped after this run began', () => {
-  const ctx = context({ recovery: { cutoff: true, runStart: 100000 } });
-  ctx.deadline = 100000 + 60000;
-  assert.deepEqual(plan(drop(), ctx), { reason: 'expired' }, 'tapped as the run began');
-  ctx.deadline = 100001 + 60000;
-  assert.equal(plan(drop(), ctx).type, 'drop');
-  ctx.deadline = undefined;
-  assert.deepEqual(plan(drop(), ctx), { reason: 'expired' }, 'no tap time to go by');
-});
-
-test('kept results: an hour at least, at most 1024, and busy rather than forgetting one within its hour', () => {
-  const clock = manualClock(0);
-  const results = new Results({ now: clock.now });
-  for (let i = 0; i < RESULTS_KEPT; i++) results.add(`c${i}`, { id: `c${i}`, status: 'applied' });
-  assert.equal(results.hasRoom(), false);
-  clock.advance(RESULT_HOLD_MS - 1);
-  assert.equal(results.hasRoom(), false);
-  clock.advance(1);
-  assert.equal(results.hasRoom(), true);
-  results.add('new', { id: 'new', status: 'failed', reason: 'expired' });
-  assert.equal(results.get('c0'), undefined, 'the oldest gave way');
-  assert.equal(results.get('c1').status, 'applied');
+test('kept results: the latest 1024, the oldest forgotten', () => {
+  const results = new Results();
+  for (let i = 0; i <= RESULTS_KEPT; i++) results.add(`c${i}`, { id: `c${i}`, status: 'applied' });
   assert.equal(results.size, RESULTS_KEPT);
-  assert.deepEqual(results.list().map(([id]) => id), ['new'], 'only those within their hour are saved');
-
-  const loaded = new Results({ now: clock.now });
-  loaded.load([['old', { id: 'old', status: 'applied' }]]);
-  clock.advance(RESULT_HOLD_MS - 1);
-  assert.deepEqual(loaded.list().map(([id]) => id), ['old'], 'another hour from loading');
-  clock.advance(1);
-  assert.deepEqual(loaded.list(), []);
-});
-
-test('kept results: whether each was saved when it was made, kept through a list and a load', () => {
-  const clock = manualClock(0);
-  const results = new Results({ now: clock.now });
-  const result = (id) => ({ id, status: 'applied' });
-  results.add('lost', result('lost'));
-  results.noteSaved('lost', false);
-  results.add('saved', result('saved'));
-  results.noteSaved('saved', true);
-  results.add('saving', result('saving'));
-  const list = results.list();
-  assert.deepEqual(list, [['lost', result('lost'), false], ['saved', result('saved')], ['saving', result('saving')]]);
-  const loaded = new Results({ now: clock.now });
-  loaded.load(list);
-  assert.deepEqual(['lost', 'saved', 'saving'].map((id) => loaded.get(id).saved), [false, true, true]);
-  assert.deepEqual(loaded.list(), list);
+  assert.equal(results.get('c0'), undefined, 'the oldest forgotten');
+  assert.deepEqual(results.get('c1'), { id: 'c1', status: 'applied' });
+  results.get('c1').status = 'changed';
+  assert.equal(results.get('c1').status, 'applied', 'a copy');
 });
 
 test('who: only the known fields, bounded', () => {
   assert.deepEqual(actorOf({ via: 'app', member: 'M', phone: 'x'.repeat(100), extra: 1, name: 7 }), { via: 'app', member: 'M', phone: 'x'.repeat(64) });
   assert.deepEqual(actorOf(null), {});
-});
-
-test('the bow point is what the state offers', () => {
-  const ctx = context({ settings: { ...defaults(), antenna: { source: A, fromBow: 3, fromCenter: 0 } } });
-  assert.deepEqual(bowPoint(ctx), { reason: 'no_fix' });
-  ctx.fixes.onDelta(n2kFix(A, EQUATOR));
-  ctx.put('navigation.headingTrue', 0);
-  assert.equal(bowPoint(ctx).offsets.applied, 'settings');
 });

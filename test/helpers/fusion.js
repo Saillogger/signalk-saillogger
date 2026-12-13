@@ -615,7 +615,7 @@ class FakeRenderer {
 /** Signal K's sources with a Fusion media player at an address, as the server lists it (serial null: none). */
 function sourcesWith(...players) {
   const provider = { label: 'test', type: 'NMEA2000' };
-  for (const { address = 43, serial = '1234567890', name = 'Test Stereo', deviceFunction = 130, canName = null } of players) {
+  for (const { address = 43, serial = '1234567890', name = 'Test Stereo', deviceFunction = 130 } of players) {
     const n2k = {
       src: String(address),
       manufacturerCode: 'Fusion Electronics',
@@ -625,7 +625,6 @@ function sourcesWith(...players) {
       installationDescription2: name,
     };
     if (serial !== null) n2k.modelSerialCode = serial;
-    if (canName !== null) n2k.canName = canName;
     provider[address] = { n2k };
   }
   return { test: provider };

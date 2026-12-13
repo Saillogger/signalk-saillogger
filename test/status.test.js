@@ -123,19 +123,16 @@ test('a plugin that cannot announce itself on the network says so while unpaired
     line({ pairing: PairingState.UNPAIRED, label: null, portInUse: 27853 }));
 });
 
-test('the anchor watch: its state while armed, another plugin\'s watch, and its faults; two of them are errors', () => {
-  const anchor = (fields) => ({ ...OK, anchor: { armed: false, state: 'disarmed', faults: [], conflict: false, ...fields } });
+test('the anchor watch: its state while armed, and its faults; the one that leaves no anchor watched is an error', () => {
+  const anchor = (fields) => ({ ...OK, anchor: { armed: false, state: 'disarmed', faults: [], ...fields } });
   assert.deepEqual(line({ session: anchor({}) }), line({}), 'not armed: nothing');
   assert.deepEqual(line({ session: anchor({ armed: true, state: 'dragging' }) }),
     { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: dragging.' });
-  assert.deepEqual(line({ anchorOnly: true, session: anchor({ armed: true, state: 'holding', conflict: true }) }),
-    { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. Anchor watch: holding. Another anchor alarm plugin is keeping a watch too.' });
+  assert.deepEqual(line({ anchorOnly: true, session: anchor({ armed: true, state: 'holding' }) }),
+    { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. Anchor watch: holding.' });
   assert.deepEqual(line({ session: anchor({ armed: true, state: 'position_lost', faults: ['unsaved'] }) }), {
     status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: no position from the GPS. '
       + 'The anchor watch cannot be saved to disk, so a restart of Signal K would lose it.',
-  });
-  assert.deepEqual(line({ session: anchor({ armed: true, state: 'holding', faults: ['judge_error'] }) }), {
-    error: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: holding. The anchor watch cannot judge the boat\'s position.',
   });
   assert.deepEqual(line({ session: anchor({ faults: ['recovery_needed'] }) }), {
     error: 'Paired with Saillogger: Test Boat · logging. Last upload just now. The anchor watch saved on this device could not be read, so no anchor is being watched.',

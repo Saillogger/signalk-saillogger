@@ -274,7 +274,7 @@ test('event ids count each incident\'s transitions', () => {
 
 test('a resume keeps the circle and the furthest, acquiring with 60 s to find a median', () => {
   const judge = new Judge({ newId: () => 'R1' });
-  judge.resume(5000, { anchor: EQUATOR, radius: 30, furthest: { distance: 25, t: null, position: at(EQUATOR, 25) } });
+  judge.resume(5000, { anchor: EQUATOR, radius: 30, furthest: { distance: 25, t: null, at: 1000 } });
   assert.equal(judge.state(), 'acquiring');
   assert.equal(judge.furthest.distance, 25);
   assert.deepEqual(judge.incidents(5000), []);

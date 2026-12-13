@@ -15,7 +15,7 @@ const ANTIMERIDIAN = Object.freeze({ lat: -17, lon: 179.9997 });
 
 /** `meters` from `from` along `bearing` (radians, default east). */
 function at(from, meters, bearing = Math.PI / 2) {
-  return geo.destination(from, bearing, meters);
+  return geo.offset(from, bearing, meters, 0);
 }
 
 /**

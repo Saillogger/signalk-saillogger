@@ -36,10 +36,7 @@ function fromApp(watch, command) {
 const PAIRING = '/saillogger/v1/pairing';
 const UNLINKED = { status: 410, body: { error: 'unlinked' } };
 const CLAIMED = { status: 200, body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat' } };
-const FUSION_TIMING = {
-  findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
-  restoreMs: 300, afterPlayMs: 100, relevelMs: 20, holdMs: 600, settleMs: 100,
-};
+const FUSION_TIMING = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
 
 const ROUTES = {
   'POST /pairing': { status: 200, body: { state: 'pending', serverTime: SERVER_TIME } },
@@ -137,7 +134,7 @@ test('paired: the watch starts with the session, in a directory claimed for the 
   const { app, watch } = startPlugin(t, { mock, dir });
   assert.ok(watch());
   assert.equal(readTag(anchorDir(dir)), ownerTag(ID));
-  assert.deepEqual(watch().statusSnapshot(), { armed: false, state: 'disarmed', faults: [], conflict: false });
+  assert.deepEqual(watch().statusSnapshot(), { armed: false, state: 'disarmed', faults: [] });
   assert.doesNotMatch(app.line.status, /anchor/i);
 });
 
@@ -169,7 +166,7 @@ test('the input handler hands every delta on, the same object, unchanged, once, 
   assert.equal(runtime._handlerErrors, 2);
 });
 
-test('a restart resumes the watch: the same watch, acquiring again', async (t) => {
+test('a restart resumes the watch: the same watch, acquiring again; a drop sent again refused', async (t) => {
   const mock = await saillogger(t);
   const dir = tmpdir(t);
   writeLink(dir);
@@ -188,7 +185,7 @@ test('a restart resumes the watch: the same watch, acquiring again', async (t) =
   assert.equal(app.inputHandlers.length, 2, 'one handler a start');
   for (let i = 0; i < 3; i++) second.second(at(EQUATOR, 10));
   assert.equal(second.watch().state().watch.state, 'holding', 'fixes reach the new watch only');
-  assert.deepEqual(fromApp(second.watch(), { id: 'c1', ...DROP }), { ...dropped, saved: true });
+  assert.deepEqual(fromApp(second.watch(), { id: 'c1', ...DROP }), { id: 'c1', status: 'failed', reason: 'already_armed', watchId: dropped.watchId, revision: 1 }, 'sent again: refused, the result not kept over a restart');
 });
 
 test('a 410 while armed: the watch ends at once, its files go in the same tick, and the line says so until paired again', async (t) => {
@@ -308,7 +305,7 @@ function refuse(t, name, refused) {
   });
 }
 
-test('Unpair that cannot remove the rest of the data, or link.json: the pairing and its armed watch stay, and the line says why', async (t) => {
+test('Unpair that cannot remove the rest of the data, or link.json: still paired, the watch ended with its files, and the line says why', async (t) => {
   const mock = await saillogger(t);
   const faults = {
     'the 5.x buffer': (dir) => {
@@ -325,46 +322,19 @@ test('Unpair that cannot remove the rest of the data, or link.json: the pairing 
     writeLink(dir);
     const app = new FakeApp({ dataDir: dir });
     const first = startPlugin(t, { mock, dir, app });
-    const { watchId } = fromApp(first.watch(), DROP);
+    fromApp(first.watch(), DROP);
     await first.runtime.stop();
     const restore = fault(dir);
     const { runtime, watch } = startPlugin(t, { mock, dir, app, options: { unpair: true } });
     await until(() => runtime.unpairError !== null, `the unpair refused: ${what}`);
     restore();
     assert.ok(fs.existsSync(path.join(dir, LINK_FILE)), what);
-    assert.equal(watch().armed, true, what);
-    assert.equal(watch().record.watchId, watchId, what);
-    assert.equal(runtime.watchEnded, false, what);
-    assert.equal(app.debugLines.includes('the anchor watch ended with the pairing'), false, what);
+    assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'), what);
+    assert.equal(watch().armed, false, what);
+    assert.equal(fs.existsSync(path.join(anchorDir(dir), 'state.json')), false, what);
     await until(() => /^Paired with Saillogger: Test Boat\b.* Could not unpair from Saillogger: /.test(app.line.status || app.line.error || ''), `the line: ${what}`);
     await runtime.stop();
   }
-});
-
-test('Unpair whose anchor watch files cannot be removed: unpaired, the line says the watch ended, and a later Unpair removes them', async (t) => {
-  const mock = await saillogger(t);
-  const dir = tmpdir(t);
-  writeLink(dir);
-  const app = new FakeApp({ dataDir: dir });
-  const first = startPlugin(t, { mock, dir, app });
-  fromApp(first.watch(), DROP);
-  await first.runtime.stop();
-
-  const refused = refuse(t, 'rmSync', (file) => file === anchorDir(dir));
-  const { runtime } = startPlugin(t, { mock, dir, app, options: { unpair: true } });
-  await until(() => !fs.existsSync(path.join(dir, LINK_FILE)), 'unpaired');
-  refused.mock.restore();
-  assert.equal(runtime.parts, null);
-  assert.ok(fs.existsSync(path.join(anchorDir(dir), 'state.json')), 'the files stay');
-  assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'));
-  assert.ok(app.debugLines.includes('could not remove the anchor watch\'s files (EACCES)'));
-  await until(() => /^The anchor watch ended with the pairing\. Could not unpair from Saillogger: the data the plugin kept for the boat could not all be removed \(EACCES\)\. Tick Unpair from Saillogger again to retry\./
-    .test(app.line.error || ''), 'the line');
-  await runtime.stop();
-
-  const again = startPlugin(t, { mock, dir, app: new FakeApp({ dataDir: dir }), options: { unpair: true } });
-  await until(() => !fs.existsSync(anchorDir(dir)), 'the files removed');
-  assert.equal(again.runtime.unpairError, null);
 });
 
 test('a pairing ended with no watch armed says nothing of one', async (t) => {

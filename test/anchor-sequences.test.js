@@ -2,8 +2,8 @@
 
 /*
  * Runs the fix sequences in test/fixtures/anchor-sequences/ against the
- * anchor watch, second by second: in memory, on disk, and inside the
- * paired plugin, the fixes passing through Signal K's input handlers.
+ * anchor watch, second by second: on its own, and inside the paired
+ * plugin, the fixes passing through Signal K's input handlers.
  *
  * A file: { v: 1, stepMs: 1000, wall0, initial: { armed: { watch, lat, lon,
  * radiusM } } or {}, rows }. A row: { s, repeat?, restart?, wallStepMs?,
@@ -34,8 +34,6 @@ const fs = require('fs');
 const path = require('path');
 const { Clock } = require('../lib/clock');
 const { Watch } = require('../lib/anchor/watch');
-const { MemoryStateStore } = require('../lib/anchor/store');
-const { MemoryLog } = require('../lib/anchor/log');
 const { Runtime } = require('../lib/runtime');
 const { LinkFile, newLink, LINK_FILE } = require('../lib/pairing/link-file');
 const { fakeServer } = require('./helpers/fake-server');
@@ -119,16 +117,10 @@ function fixDelta(fix, timestamp) {
   return { context: SELF, updates: [{ $source: fix.src, timestamp, values }] };
 }
 
-/**
- * The watch, kept in memory or in files, rebuilt at each restart from what
- * it kept.
- */
-function watchEngine(t, { files }) {
+/** The watch on its own, rebuilt at each restart from its files. */
+function watchEngine(t) {
   const time = { mono: 0, wall: 0 };
-  const dir = files ? path.join(tmpdir(t), 'anchor-watch') : null;
-  const store = files ? null : new MemoryStateStore();
-  const watchLog = files ? null : new MemoryLog({ wall: () => engine.clock.wallNow() });
-  const abandoned = [];
+  const dir = path.join(tmpdir(t), 'anchor-watch');
   let ids = 0;
   const engine = {
     clock: null,
@@ -144,8 +136,6 @@ function watchEngine(t, { files }) {
         dir,
         autoTick: false,
         newId: () => `x${++ids}`,
-        store,
-        watchLog,
       });
       w.on('alarm', (a) => this.alarms.push([a.action, a.incident.id, a.incident.sounding]));
       this.watch = w;
@@ -156,8 +146,8 @@ function watchEngine(t, { files }) {
       time.wall = wall;
     },
     restart(kind, seqMs) {
-      if (kind === 'crash') abandoned.push(this.watch);
-      else this.watch.stop();
+      // A crash leaves the watch as it was, doing nothing more.
+      if (kind !== 'crash') this.watch.stop();
       this.run(seqMs);
     },
     deliver(delta) {
@@ -166,7 +156,6 @@ function watchEngine(t, { files }) {
     },
     finish() {
       this.watch.stop();
-      for (const w of abandoned) if (w.log) w.log.close();
     },
   };
   return engine;
@@ -225,7 +214,6 @@ async function pluginEngine(t) {
       if (kind === 'crash') {
         // The watch does and writes nothing more, its plugin stopping around it.
         this.watch._stopped = true;
-        if (this.watch.log) this.watch.log.close();
         await this.runtime.stop();
         app = new FakeApp({ dataDir: dir });
       } else {
@@ -266,7 +254,7 @@ async function runSequence(t, name, file, makeEngine) {
       id: 'initial',
       command: 'anchor.set',
       radius: armed.radiusM,
-      placement: { type: 'position', position: { lat: armed.lat, lon: armed.lon }, kind: 'coordinates' },
+      placement: { type: 'position', position: { lat: armed.lat, lon: armed.lon }, kind: 'chart' },
     }, { via: 'app' }, { deadline: engine.watch.clock.monoNow() + 60000 });
     assert.equal(result.status, 'applied', `${name}: the first drop`);
     watchId.set(armed.watch, result.watchId);
@@ -384,13 +372,12 @@ test('the runner fails on an event the file does not expect', async (t) => {
     rows: [{ s: 0, repeat: 61, expect: { state: 'acquiring', incidents: [], alarms: [] } }],
   };
   validate(file, 'unexpected');
-  await assert.rejects(runSequence(t, 'unexpected', file, (tt) => watchEngine(tt, { files: false })), /unexpected, 60 s/);
+  await assert.rejects(runSequence(t, 'unexpected', file, watchEngine), /unexpected, 60 s/);
 });
 
 for (const f of files) {
   const name = f.replace(/\.json$/, '');
   const file = JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8'));
-  test(`${name}, in memory`, (t) => runSequence(t, name, file, (tt) => watchEngine(tt, { files: false })));
-  test(`${name}, on disk`, (t) => runSequence(t, name, file, (tt) => watchEngine(tt, { files: true })));
+  test(`${name}, the watch alone`, (t) => runSequence(t, name, file, watchEngine));
   test(`${name}, in the plugin`, (t) => runSequence(t, name, file, pluginEngine));
 }

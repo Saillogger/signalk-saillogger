@@ -269,7 +269,7 @@ test('a data directory that cannot be written: samples kept in memory, and still
   app.push('navigation.position', { latitude: 48.4, longitude: 3.1 });
   assert.ok(runtime.parts.sampler.tick());
   await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.length > 0), 'the sample');
-  assert.match(app.statuses[app.statuses.length - 1], /cannot be written to disk \(ENOTDIR\)/);
+  assert.match(app.errors[app.errors.length - 1], /cannot be written to disk \(ENOTDIR\).* The anchor watch saved on this device could not be read/);
 });
 
 

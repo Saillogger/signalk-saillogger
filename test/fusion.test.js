@@ -943,7 +943,7 @@ test('zones the stereo leaves out of its volumes: left as they are, the stereo a
   assert.deepEqual(stereo.volumes, [6, 3, 0, 1]);
 });
 
-test('several stereos: none chosen unless named; the one named played on, its renderer paired by serial number', async (t) => {
+test('several stereos: the one at the lowest address unless one is named; the one named played on, its renderer paired by serial number', async (t) => {
   const sources = sourcesWith(
     { address: 43, serial: '1111111111', name: 'Galley' },
     { address: 45, serial: '2222222222', name: 'Flybridge' },
@@ -970,24 +970,61 @@ test('several stereos: none chosen unless named; the one named played on, its re
   });
 
   const first = either.sound({ file: sound });
-  await until(() => first.state === 'retrying', 'a failed attempt');
-  assert.equal(first.status().reason, 'several Fusion stereos on NMEA 2000, and none chosen');
-  assert.equal(galleyRenderer.actions.length + flybridgeRenderer.actions.length, 0);
-  assert.deepEqual([...new Set(app.commands().map(([id]) => id))], ['fusionRequestStatus'], 'only asked for their status');
-  assert.deepEqual([...new Set(app.sent.map((m) => m.dst))].sort(), [43, 45]);
+  await until(() => first.state === 'confirmed', 'the first alarm confirmed');
+  assert.deepEqual(first.status().stereo, { address: 43, name: 'Galley' });
+  assert.equal(either.udn, galleyRenderer.udn);
+  assert.equal(flybridgeRenderer.actions.length, 0);
+  assert.deepEqual([...new Set(app.sent.filter((m) => m.dst === 45).map((m) => m.id))], ['fusionRequestStatus'], 'the other only asked for its status');
   await first.stop();
   await either.close();
+  assert.deepEqual(galley.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 
   const mark = app.sent.length;
+  const galleyActions = galleyRenderer.actions.length;
   const alarm = named.sound({ file: sound });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
   assert.deepEqual(alarm.status().stereo, { address: 45, name: 'Flybridge' });
   assert.equal(named.udn, flybridgeRenderer.udn);
-  assert.equal(galleyRenderer.actions.length, 0);
+  assert.equal(galleyRenderer.actions.length, galleyActions);
   assert.equal(app.sent.filter((m) => m.dst === 52).length, 0, 'nothing to the controller');
   assert.deepEqual([...new Set(app.sent.slice(mark).filter((m) => m.id !== 'fusionRequestStatus').map((m) => m.dst))], [45]);
   await alarm.stop();
   assert.deepEqual(flybridge.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('a renderer paired with one stereo: not played on for another at a lower address that comes on later', async (t) => {
+  const app = new FusionApp({ sources: sourcesWith({ address: 43, serial: '1111111111', name: 'Galley' }) });
+  const galley = new FakeStereo(app, { address: 43, name: 'Galley' });
+  const ssdp = await new FakeSsdp().start();
+  const galleyRenderer = await new FakeRenderer({ stereo: galley, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000043', name: 'Galley', serial: '1111111111' }).start();
+  const fusion = new FusionAlarm(app, { upnp: ssdp.upnpOptions, timing: FAST });
+  const sound = soundIn(t);
+  let saloon = null;
+  let saloonRenderer = null;
+  t.after(async () => {
+    await fusion.close();
+    galley.close();
+    if (saloon) saloon.close();
+    await galleyRenderer.close();
+    if (saloonRenderer) await saloonRenderer.close();
+    await ssdp.close();
+  });
+  const first = fusion.sound({ file: sound });
+  await until(() => first.state === 'confirmed', 'the first alarm confirmed');
+  assert.deepEqual([fusion.udn, fusion.udnFor], [galleyRenderer.udn, 43]);
+  await first.stop();
+
+  app.sourcesTree = sourcesWith({ address: 43, serial: '1111111111', name: 'Galley' }, { address: 40, serial: '4444444444', name: 'Saloon' });
+  saloon = new FakeStereo(app, { address: 40, name: 'Saloon' });
+  saloonRenderer = await new FakeRenderer({ stereo: saloon, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000040', name: 'Saloon', serial: '4444444444' }).start();
+  const galleyActions = galleyRenderer.actions.length;
+  const second = fusion.sound({ file: sound });
+  await until(() => second.state === 'confirmed', 'the second alarm confirmed');
+  assert.deepEqual(second.status().stereo, { address: 40, name: 'Saloon' });
+  assert.equal(saloonRenderer.plays().length, 1);
+  assert.equal(galleyRenderer.actions.length, galleyActions, 'nothing sent to the galley stereo\'s renderer');
+  assert.deepEqual([fusion.udn, fusion.udnFor], [saloonRenderer.udn, 40]);
+  await second.stop();
 });
 
 test('two stereos in standby with the name configured, one answering later: neither chosen nor turned on', async (t) => {
@@ -1007,10 +1044,10 @@ test('two stereos in standby with the name configured, one answering later: neit
   assert.deepEqual([...new Set(app.commands().map(([id]) => id))], ['fusionRequestStatus']);
 });
 
-test('no stereo listed or heard before: all those reporting within findMs counted', async (t) => {
+test('no stereo listed or heard before: all those reporting within findMs counted, the one at the lowest address taken', async (t) => {
   const app = new FusionApp();
-  const one = new FakeStereo(app, { address: 43, announceMs: 30 });
-  const two = new FakeStereo(app, { address: 58, announceMs: 200 });
+  const one = new FakeStereo(app, { address: 58, announceMs: 30 });
+  const two = new FakeStereo(app, { address: 43, announceMs: 200 });
   const fusion = new FusionAlarm(app, { upnp: { addresses: () => [], target: { address: '127.0.0.1', port: 9 } }, timing: FAST });
   t.after(async () => {
     await fusion.close();
@@ -1019,8 +1056,29 @@ test('no stereo listed or heard before: all those reporting within findMs counte
   });
   const alarm = fusion.sound({ file: soundIn(t) });
   await until(() => alarm.state === 'retrying', 'a failed attempt');
-  assert.equal(alarm.status().reason, 'several Fusion stereos on NMEA 2000, and none chosen');
+  assert.equal(alarm.status().stereo.address, 43);
   await alarm.stop();
+});
+
+test('putBack: what an earlier alarm found set back once on the stereo at its address, what it does not know left as it is; no alarm meanwhile', async (t) => {
+  const { app, stereo, fusion } = await rig(t, { stereo: { source: UPNP, volumes: [12, 12, 12, 12] } });
+  const states = [];
+  const alarm = fusion.putBack({ address: 43, before: { power: false, mute: true, source: AUX, volumes: [6, null, 0, 1] } }, { onState: (s) => states.push(s.state) });
+  assert.throws(() => fusion.sound({ file: 'anchor' }), /already sounding/);
+  await alarm.finished;
+  assert.equal(alarm.status().restored, true);
+  assert.deepEqual(stereo.state, { power: false, mute: true, source: AUX, volumes: [6, 12, 0, 1] });
+  assert.deepEqual(app.commands().filter(([id]) => id !== 'fusionRequestStatus'), [
+    ['fusionSetZoneVolume', { zone: 0, volume: 6 }],
+    ['fusionSetZoneVolume', { zone: 2, volume: 0 }],
+    ['fusionSetZoneVolume', { zone: 3, volume: 1 }],
+    ['fusionSetSource', { sourceId: AUX }],
+    ['fusionSetMute', { command: 1 }],
+    ['fusionSetPower', { power: 2 }],
+  ]);
+  assert.deepEqual(states, ['stopped']);
+  assert.equal(fusion.alarm, null);
+  assert.equal(fusion.bus.attached, false);
 });
 
 test('a stereo heard during an earlier alarm and silent since: asked, then left out', async (t) => {
