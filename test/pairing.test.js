@@ -1,21 +1,24 @@
 'use strict';
 
 /*
- * Pairing with Saillogger: the answers the plugin reads, the pairing window
- * and the ack, with a fake client on the test's timers.
+ * Pairing with Saillogger: the answers the plugin reads, the pairing window,
+ * the ack and the device key's registration by Collector ID, with a fake
+ * client on the test's timers.
  */
 
 const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
 const contract = require('../lib/pairing/contract');
-const { PairingWindow, PairingAck, newSecret, secretHash, jitter } = require('../lib/pairing/window');
+const { PairingWindow, PairingAck, KeyRegistration, newSecret, secretHash, jitter } = require('../lib/pairing/window');
 
 const ID = 'TESTCOLLECTOR1234X';
 const OTHER_ID = 'OTHERCOLLECTOR5678Y';
 const INSTANCE = '0123456789abcdef0123456789abcdef';
 const VERSION = '6.0.0-test';
 const SERVER_TIME = 1765000000000;
+// The protocol's test vector's device key (device-key.test.js), as Saillogger registers it.
+const DEVICE_KEY = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEf8IrSBaAt3k7PaFm3p_euE4IPAMIaghweej6qljyYUVlj3TcfzR3e8ip4NtA2FPdvBJ1hTOkVpx4EFZdhDMcsQ';
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
@@ -26,6 +29,7 @@ const claimed = (fields = {}) => ({
   body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat', ...fields },
 });
 const acknowledged = { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME } };
+const keyRegistered = { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME, deviceKey: 'registered' } };
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -370,7 +374,7 @@ function pairingAck(t, answer, options = {}) {
   const lines = [];
   const ack = new PairingAck({
     client,
-    body: contract.ackBody({ instanceId: INSTANCE, agentVersion: VERSION }),
+    body: contract.deviceKeyBody({ deviceKey: DEVICE_KEY }),
     log: (line) => lines.push(line),
     now: () => Date.now(),
     random: () => 0.5,
@@ -380,15 +384,44 @@ function pairingAck(t, answer, options = {}) {
   return { ack, client, lines };
 }
 
-test('the ack goes once, with the installation and the version', async (t) => {
-  const { ack, client } = pairingAck(t, () => acknowledged);
+test('the ack goes once, with the device key', async (t) => {
+  const done = [];
+  const { ack, client, lines } = pairingAck(t, () => acknowledged, { onDone: (registered) => done.push(registered) });
   ack.start();
   await settle();
   assert.deepEqual(client.calls.map(({ method, path, body }) => ({ method, path, body })),
-    [{ method: 'POST', path: '/pairing/ack', body: { instanceId: INSTANCE, agentVersion: VERSION } }]);
+    [{ method: 'POST', path: '/pairing/ack', body: { kind: 'plugin', deviceKey: DEVICE_KEY } }]);
   assert.equal(ack.done, true);
   assert.equal(ack.running, false);
   assert.equal(client.closed, true);
+  assert.equal(ack.registered, false, 'an answer without deviceKey leaves the key to be registered by Collector ID');
+  assert.deepEqual(done, [false]);
+  assert.deepEqual(lines, ['pairing: acknowledged']);
+});
+
+test('an ack answered with "deviceKey": "registered" registered the key; any other value did not', async (t) => {
+  const done = [];
+  const { ack, lines } = pairingAck(t, () => keyRegistered, { onDone: (registered) => done.push(registered) });
+  ack.start();
+  await settle();
+  assert.equal(ack.registered, true);
+  assert.deepEqual(done, [true]);
+  assert.deepEqual(lines, ['pairing: acknowledged, and the device key registered']);
+  for (const deviceKey of ['Registered', true, null, { state: 'registered' }]) {
+    assert.equal(contract.ackRegistered({ state: 'acknowledged', serverTime: SERVER_TIME, deviceKey }), false, String(deviceKey));
+  }
+});
+
+test('an ack resumed after a restart is tried until its deadline, then given up', async (t) => {
+  const done = [];
+  const { ack, client, lines } = pairingAck(t, () => ({ status: 503 }), { until: 5 * MINUTE, onDone: (registered) => done.push(registered) });
+  ack.start();
+  await settle();
+  await advance(t, HOUR, SECOND);
+  assert.deepEqual(timesOf(client), [0, 10, 30, 70, 150].map((s) => s * SECOND), 'the next, at 310 s, would be past the deadline');
+  assert.equal(ack.running, false);
+  assert.deepEqual(done, [false]);
+  assert.match(lines.at(-1), /no more tries/);
 });
 
 test('an ack that fails is tried again with backoff for an hour, then given up', async (t) => {
@@ -404,6 +437,22 @@ test('an ack that fails is tried again with backoff for an hour, then given up',
   assert.equal(ack.running, false);
   assert.equal(ack.done, false);
   assert.match(lines.at(-1), /no more tries/);
+});
+
+test('a change of the system clock does not move the end of the ack\'s tries', async (t) => {
+  let mono = 0;
+  const { ack, client } = pairingAck(t, () => ({ status: 503 }), { until: SERVER_TIME + 5 * MINUTE, now: () => mono });
+  t.mock.timers.setTime(SERVER_TIME);
+  ack.start();
+  await settle();
+  t.mock.timers.setTime(SERVER_TIME + 24 * HOUR); // the system clock is set a day on
+  for (let done = 0; done < HOUR; done += SECOND) {
+    mono += SECOND;
+    t.mock.timers.tick(SECOND);
+    await settle();
+  }
+  assert.equal(client.calls.length, 5, 'at 0, 10, 30, 70 and 150 s, as without the change');
+  assert.equal(ack.running, false);
 });
 
 test('the ack honours Retry-After, and a 200 without the service\'s answer is tried again', async (t) => {
@@ -426,7 +475,7 @@ test('a Retry-After of nothing at all still waits the backoff', async (t) => {
   assert.equal(ack.done, true);
 });
 
-test('stopping the ack ends its tries', async (t) => {
+test('stopping the ack ends its tries, and it is never done', async (t) => {
   const { ack, client } = pairingAck(t, () => ({ status: 0 }));
   ack.start();
   await settle();
@@ -436,4 +485,82 @@ test('stopping the ack ends its tries', async (t) => {
   await advance(t, 10 * MINUTE, SECOND);
   assert.equal(client.calls.length, 2);
   assert.equal(ack.running, false);
+  assert.equal(ack.done, false);
+});
+
+/** A registration by Collector ID on the test's timers, its client answering with `answer`. */
+function keyRegistration(t, answer) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const client = fakeClients(answer).create(ID);
+  const lines = [];
+  const outcomes = [];
+  const registration = new KeyRegistration({
+    client,
+    body: contract.deviceKeyBody({ deviceKey: DEVICE_KEY }),
+    onDone: (outcome) => outcomes.push(outcome),
+    log: (line) => lines.push(line),
+    random: () => 0.5,
+  });
+  t.after(() => registration.stop());
+  return { registration, client, lines, outcomes };
+}
+
+const registered = { status: 200, body: { state: 'registered', keyId: 'ilw8v6wwvf67VvRcLS_eZkdmxHLv6_xiqExBJ9mlETs', serverTime: SERVER_TIME } };
+
+test('the device key is registered by Collector ID once, with its body', async (t) => {
+  const { registration, client, lines, outcomes } = keyRegistration(t, () => registered);
+  registration.start();
+  await settle();
+  assert.deepEqual(client.calls.map(({ method, path, body }) => ({ method, path, body })),
+    [{ method: 'POST', path: '/device-key', body: { kind: 'plugin', deviceKey: DEVICE_KEY } }]);
+  assert.deepEqual(outcomes, ['registered']);
+  assert.equal(registration.running, false);
+  assert.equal(client.closed, true);
+  assert.deepEqual(lines, ['device key: registered with Saillogger']);
+});
+
+test('any 409 refuses the key for good, pairing_required as much as key_registered', async (t) => {
+  const { registration, client, lines, outcomes } = keyRegistration(t, () => ({ status: 409, body: { error: 'pairing_required' } }));
+  registration.start();
+  await settle();
+  await advance(t, 10 * MINUTE, SECOND);
+  assert.deepEqual(timesOf(client), [0]);
+  assert.deepEqual(outcomes, ['refused']);
+  assert.equal(registration.running, false);
+  assert.deepEqual(lines, ['device key: Saillogger refused it (HTTP 409), so it is not offered again; pair the plugin again from the Anchor Alarm app']);
+});
+
+test('a 409 without Saillogger\'s error, such as a proxy\'s, is tried again', async (t) => {
+  const bodies = [null, '<html>Conflict</html>', { message: 'conflict' }];
+  const { registration, client, outcomes } = keyRegistration(t, () => (bodies.length > 0 ? { status: 409, body: bodies.shift() } : registered));
+  registration.start();
+  await settle();
+  await advance(t, 10 * MINUTE, SECOND);
+  assert.equal(timesOf(client).length, 4);
+  assert.deepEqual(outcomes, ['registered']);
+});
+
+test('a registration that fails is tried again with backoff, up to an hour apart, until it is answered', async (t) => {
+  let failing = true;
+  const { registration, client, outcomes } = keyRegistration(t, () => (failing ? { status: 503 } : registered));
+  registration.start();
+  await settle();
+  await advance(t, 5 * HOUR, 10 * SECOND);
+  assert.deepEqual(gapsOf(timesOf(client)).slice(0, 9), [30, 60, 120, 240, 480, 960, 1920, 3600, 3600].map((s) => s * SECOND));
+  assert.deepEqual(outcomes, []);
+  failing = false;
+  await advance(t, HOUR, 10 * SECOND);
+  assert.deepEqual(outcomes, ['registered']);
+});
+
+test('a registration honours Retry-After, and stopping it ends its tries', async (t) => {
+  const { registration, client, outcomes } = keyRegistration(t, () => ({ status: 429, headers: { 'retry-after': '300' } }));
+  registration.start();
+  await settle();
+  await advance(t, 6 * MINUTE, SECOND);
+  assert.deepEqual(timesOf(client), [0, 300].map((s) => s * SECOND));
+  registration.stop();
+  await advance(t, HOUR, 10 * SECOND);
+  assert.equal(client.calls.length, 2);
+  assert.deepEqual(outcomes, []);
 });

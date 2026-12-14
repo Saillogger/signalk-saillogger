@@ -6,9 +6,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Runtime } = require('../lib/runtime');
+const { keyIdOf } = require('../lib/pairing/device-key');
 const pluginFactory = require('../index');
 const { fakeServer } = require('./helpers/fake-server');
 const { FakeApp, sleep, testRuntime } = require('./helpers/fakes');
@@ -29,10 +31,14 @@ const telemetryAnswer = (body) => (body.samples.length === 0
   ? { status: 204 }
   : { status: 200, body: { accepted: body.samples.length, rejected: [], configVersion: 1, refreshMetadata: false, serverTime: SERVER_TIME } });
 
+/** The service's answer to a device key's registration: registered, under its id. */
+const keyRegistered = (body) => ({ status: 200, body: { state: 'registered', keyId: keyIdOf(crypto.createPublicKey({ key: Buffer.from(body.deviceKey, 'base64url'), format: 'der', type: 'spki' })), serverTime: SERVER_TIME } });
+
 const ROUTES = {
   'GET /configuration': configured(),
   'POST /metadata': { status: 200 },
   'POST /telemetry': telemetryAnswer,
+  'POST /device-key': keyRegistered,
 };
 
 async function until(predicate, what, ms = 4000) {
@@ -85,6 +91,9 @@ async function startRuntime(t, { dataDir, routes } = {}) {
 
 const sent = (mock, p) => mock.requests.filter((r) => r.path === p);
 
+/** What the session sent: every request but the device key's registration, which goes on its own. */
+const reported = (mock) => mock.requests.filter((r) => r.path !== '/device-key');
+
 /** Fails unless every request the fake server recorded carried the test's Collector ID. */
 function assertAuthorized(mock) {
   const without = mock.requests.filter((r) => r.authorization !== `Bearer ${ID}`).map((r) => `${r.method} ${r.path}`);
@@ -94,7 +103,7 @@ function assertAuthorized(mock) {
 test('start: configuration, then metadata naming the boat and the plugin, then the keepalive', async (t) => {
   const { mock } = await startRuntime(t);
   await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
-  assert.deepEqual(mock.requests.slice(0, 3).map((r) => `${r.method} ${r.path}`),
+  assert.deepEqual(reported(mock).slice(0, 3).map((r) => `${r.method} ${r.path}`),
     ['GET /configuration', 'POST /metadata', 'POST /telemetry']);
   const metadata = sent(mock, '/metadata')[0].body;
   assert.equal(metadata.integration, 'Signal K');
@@ -186,7 +195,7 @@ test('an unknown Collector ID shows an error, and nothing more is sent', async (
   await until(() => app.errors.length > 0, 'the error');
   assert.match(app.errors[app.errors.length - 1], /does not know the Collector ID \(HTTP 404\)/);
   await sleep(100);
-  assert.equal(mock.requests.length, 1);
+  assert.equal(reported(mock).length, 1);
 });
 
 test('stopping lets go of everything', async (t) => {

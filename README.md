@@ -19,12 +19,16 @@ The plugin's status line in the Signal K admin says whether it is paired and wha
 - The Anchor Alarm app pairs the plugin with your boat over the boat's network.
 - Until it is paired, the plugin contacts Saillogger only while a pairing is under way.
 - Once paired, it stays paired across restarts and upgrades.
-- If Saillogger ends the pairing, the plugin deletes it and the data it kept for the boat, and can be paired again from the app.
-- To unpair it yourself, tick **Unpair from Saillogger** in the plugin's configuration and save. The plugin deletes its pairing and the data it kept for the boat, and can be paired again. Your boat on saillogger.com is not affected. The plugin clears the box once done; if it still shows ticked, reload the page before you save the configuration again.
+- Paired, the plugin has a device key of its own, made when it is paired and kept with its pairing: the Anchor Alarm app trusts the plugin by it. The plugin registers it with Saillogger.
+- When the app asks you to, pair the plugin again from the app: it keeps its pairing and its device key, and only for the boat it is paired with. To move it to another boat, unpair it first.
+- If Saillogger ends the pairing, the plugin deletes it, its device key and the data it kept for the boat, and can be paired again from the app.
+- To unpair it yourself, tick **Unpair from Saillogger** in the plugin's configuration and save. The plugin deletes its pairing, its device key and the data it kept for the boat, and can be paired again. Your boat on saillogger.com is not affected. The plugin clears the box once done; if it still shows ticked, reload the page before you save the configuration again.
 
 ## Local API
 
 The plugin answers the Anchor Alarm app on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the app finds it; where it cannot, its status line says so, and the device's address can be entered in the app instead.
+
+While it is paired, the app opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the app which. Only the phones Saillogger lists for the boat can open a session.
 
 ## What it sends
 
@@ -53,12 +57,12 @@ The plugin only listens, so Signal K's own handling of DSC and any other DSC plu
 
 ## Upgrading from version 5
 
-Your settings carry over. The Collector ID moves from the plugin's configuration into its pairing, and the field is cleared. Samples that version 5.1 or later had not sent yet are sent first. Versions before 5.1 kept waiting samples in a cache that the upgrade removes without sending them, so let an older version finish sending before you upgrade.
+Your settings carry over. The Collector ID moves from the plugin's configuration into its pairing, and the field is cleared. A plugin paired before it had a device key makes one, and registers it with Saillogger, on its own. Samples that version 5.1 or later had not sent yet are sent first. Versions before 5.1 kept waiting samples in a cache that the upgrade removes without sending them, so let an older version finish sending before you upgrade.
 
 ## Troubleshooting
 
 - The status line in **Server › Plugin Config** says whether the plugin is paired and connected, how many samples are waiting, and what to do if Saillogger does not accept the Collector ID.
-- The pairing is kept in `link.json`, in the plugin's data directory. If that file cannot be read, the status line says so, and the plugin sends nothing until it can be read; it stays paired.
+- The pairing is kept in `link.json`, in the plugin's data directory, with the device key; only the plugin's own user can read it. If that file cannot be read, the status line says so, and the plugin sends nothing until it can be read; it stays paired. If the device key cannot be saved there, the status line says so too: the plugin logs as before, but the Anchor Alarm app cannot connect to it.
 - `GET /plugins/signalk-saillogger/status` on the Signal K server returns the plugin's state in detail (never the full Collector ID).
 - For the full picture, enable debug logging for `signalk-saillogger` in the Signal K server log.
 - [Support pages](https://saillogger.com/support/) and the [community forum](https://community.saillogger.com/).

@@ -36,7 +36,7 @@ function brief(r) {
 
 const PTR = '_saillogger._tcp.local PTR 4500 Saillogger on Test Boat._saillogger._tcp.local';
 const SRV = 'Saillogger on Test Boat._saillogger._tcp.local SRV 120 flush 27853 saillogger-0a1b2c3d.local';
-const TXT = (paired = 0) => `Saillogger on Test Boat._saillogger._tcp.local TXT 4500 flush txtvers=1 id=${ID} paired=${paired}`;
+const TXT = (paired = 0, watch = '') => `Saillogger on Test Boat._saillogger._tcp.local TXT 4500 flush txtvers=1 id=${ID} paired=${paired} dev=plugin${watch}`;
 const A = (address = ETH0.address) => `saillogger-0a1b2c3d.local A 120 flush ${address}`;
 const HOST_NSEC = 'saillogger-0a1b2c3d.local NSEC 120 flush A';
 
@@ -56,7 +56,7 @@ const probeFor = (id) => query([{ name: INSTANCE, type: TYPE.ANY }], {
  * lines, changes, setInterfaces }. `sockets` are handed out in turn.
  */
 function responder(t, {
-  interfaces = [ETH0], vesselName = 'Test Boat', paired = false, sockets = [new FakeSocket()], createSocket,
+  interfaces = [ETH0], vesselName = 'Test Boat', paired = false, watch = null, sockets = [new FakeSocket()], createSocket,
   random = () => 0, platform = 'linux', timing,
 } = {}) {
   const clock = new FakeClock();
@@ -68,6 +68,7 @@ function responder(t, {
     instanceId: ID,
     vesselName,
     paired,
+    watch,
     port: 27853,
     createSocket: createSocket || (() => {
       const socket = sockets[Math.min(made, sockets.length - 1)];
@@ -416,9 +417,9 @@ test('at most 16 messages wait to be sent: past that, the oldest are dropped', a
 test('when the pairing changes, the TXT record is announced again, twice, and answers carry it', async (t) => {
   const h = responder(t, { interfaces: [ETH0, WLAN0] });
   await announce(h);
-  h.mdns.setPaired(false);
+  h.mdns.setPairing({ paired: false });
   assert.deepEqual(await step(h, 1000), []);
-  h.mdns.setPaired(true);
+  h.mdns.setPairing({ paired: true });
   assert.deepEqual((await step(h, 0)).map((s) => [s.iface, s.message.answers.map(brief)]),
     [[ETH0.address, [TXT(1)]], [WLAN0.address, [TXT(1)]]]);
   assert.deepEqual(await step(h, 999), []);
@@ -434,10 +435,55 @@ test('a change of pairing puts the new TXT record in an answer that is waiting',
   await announce(h);
   await step(h, 1000);
   h.socket.deliver(ask(SERVICE, TYPE.PTR), { address: PEER });
-  h.mdns.setPaired(true);
+  h.mdns.setPairing({ paired: true });
   const sent = await step(h, 200);
   assert.deepEqual(sent.map((s) => s.message.answers.map(brief)), [[TXT(1)], [PTR]]);
   assert.deepEqual(sent[1].message.additionals.map(brief), [SRV, TXT(1), A(), HOST_NSEC]);
+});
+
+test('the TXT record names the device\'s kind, and while paired with the watch port open, its port, protocols and key', async (t) => {
+  const FP = 'ilw8v6wwvf67VvRcLS_eZkdmxHLv6_xiqExBJ9mlETs';
+  const h = responder(t, { paired: true, watch: { port: 3858, protocols: [1], fp: FP } });
+  const announced = await announce(h);
+  assert.deepEqual(announced[announced.length - 1].message.answers.map(brief)[2], TXT(1, ` watch=3858 v=1 fp=${FP}`));
+  assert.deepEqual(h.mdns.status.watch, { port: 3858, protocols: [1], fp: FP });
+  await step(h, 1000);
+  h.mdns.setPairing({ paired: true, watch: { port: 3858, protocols: [1], fp: FP } });
+  assert.deepEqual(await step(h, 2000), [], 'nothing changed, nothing announced');
+  h.mdns.setPairing({ paired: true, watch: { port: 41234, protocols: [1], fp: FP } });
+  assert.deepEqual((await step(h, 0)).map((s) => s.message.answers.map(brief)), [[TXT(1, ` watch=41234 v=1 fp=${FP}`)]]);
+  await step(h, 2000);
+  h.mdns.setPairing({ paired: true, watch: null });
+  assert.deepEqual((await step(h, 0)).map((s) => s.message.answers.map(brief)), [[TXT(1)]], 'the port closed');
+  await step(h, 2000);
+  h.mdns.setPairing({ paired: true, watch: { port: 3858, protocols: [1], fp: FP } });
+  await step(h, 2000);
+  h.mdns.setPairing({ paired: false });
+  assert.deepEqual((await step(h, 0)).map((s) => s.message.answers.map(brief)), [[TXT(0)]], 'unpaired: no watch, no fp');
+  assert.equal(h.mdns.status.watch, null);
+});
+
+test('a new vessel name: the old instance is said goodbye to, and the new one probed and announced', async (t) => {
+  const h = responder(t);
+  await announce(h);
+  await step(h, 1000);
+  h.mdns.setVesselName('Test Boat');
+  assert.deepEqual(await step(h, 1000), [], 'the same name changes nothing');
+  h.mdns.setVesselName(null);
+  const sent = await step(h, 2000);
+  assert.deepEqual(sent[0].message.answers.map(brief), [PTR, SRV, TXT()].map((r) => r.replace(/ (120|4500) /, ' 0 ')), 'goodbye');
+  const named = '_saillogger._tcp.local PTR 4500 Saillogger._saillogger._tcp.local';
+  assert.ok(sent.some((s) => s.message.answers.map(brief).includes(named)), 'announced as Saillogger');
+  assert.equal(h.mdns.status.instance, 'Saillogger._saillogger._tcp.local');
+  assert.ok(h.lines.includes('mDNS: the vessel\'s name changed: now Saillogger._saillogger._tcp.local'));
+});
+
+test('a vessel name set before it starts is the one it probes', async (t) => {
+  const h = responder(t);
+  h.mdns.setVesselName('Sea Breeze');
+  const announced = await announce(h);
+  assert.equal(h.mdns.status.instance, 'Saillogger on Sea Breeze._saillogger._tcp.local');
+  assert.ok(announced.every((s) => s.message.answers.every((r) => r.ttl > 0)), 'no goodbye for a name never announced');
 });
 
 test('another device\'s answer for the instance name while probing renames it, and the new name is probed', async (t) => {
@@ -492,7 +538,7 @@ test('records that agree, goodbyes, answers before the first probe and answers f
     flags: 0x8400,
     answers: [
       { name: INSTANCE, type: TYPE.SRV, ttl: 120, flush: true, data: { priority: 0, weight: 0, port: 27853, target: HOST } },
-      { name: INSTANCE, type: TYPE.TXT, ttl: 4500, flush: true, data: ['txtvers=1', `id=${ID}`, 'paired=0'] },
+      { name: INSTANCE, type: TYPE.TXT, ttl: 4500, flush: true, data: ['txtvers=1', `id=${ID}`, 'paired=0', 'dev=plugin'] },
       { name: HOST, type: TYPE.A, ttl: 120, flush: true, data: ETH0.address },
     ],
   };

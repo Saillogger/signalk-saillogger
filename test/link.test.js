@@ -48,6 +48,32 @@ test('link.json is written whole, readable by its owner only, and read back', (t
   links.remove();
 });
 
+test('the device key and the ack owed are kept with the pairing; either is left out when it cannot be used', (t) => {
+  const dir = tmpdir(t);
+  const file = path.join(dir, LINK_FILE);
+  const links = new LinkFile(file);
+  const device = { key: '-----BEGIN PRIVATE KEY-----\n…', cert: '-----BEGIN CERTIFICATE-----\n…' };
+  const ack = { secret: 'the pairing secret', until: 1765003600000 };
+  const link = newLink({ source: 'app', collectorId: ID, pairedAt: PAIRED_AT, device, ack });
+  links.write(link);
+  assert.deepEqual(links.read(), { link });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).device, device);
+  links.write({ ...link, device: { ...device, refused: true } });
+  assert.equal(links.read().link.device.refused, true);
+  const { device: noDevice, ack: noAck, ...pairing } = link;
+  for (const [what, fields, kept] of [
+    ['a key that is not text', { device: { ...device, key: 5 } }, { ack }],
+    ['no certificate', { device: { key: device.key } }, { ack }],
+    ['refused, not a boolean', { device: { ...device, refused: 'yes' } }, { ack }],
+    ['an ack without a secret', { ack: { ...ack, secret: '' } }, { device }],
+    ['an ack whose end is not a time', { ack: { ...ack, until: '1765003600000' } }, { device }],
+    ['neither an object', { device: [device], ack: 'secret' }, {}],
+  ]) {
+    fs.writeFileSync(file, JSON.stringify({ ...link, ...fields }));
+    assert.deepEqual(links.read(), { link: { ...pairing, ...kept } }, what);
+  }
+});
+
 test('a link.json that cannot be read is an error, not the absence of a pairing', (t) => {
   const dir = tmpdir(t);
   const file = path.join(dir, LINK_FILE);

@@ -3,8 +3,10 @@
 /*
  * The plugin paired from the app, whole: unpaired, pairing
  * through the local API, paired, anchor-only, and unpaired by Saillogger or
- * from the plugin's settings.
- * The local API listens on loopback, and Saillogger is a fake server.
+ * from the plugin's settings; its device key, registered with Saillogger,
+ * and the watch port her phones open sessions on.
+ * The local API and the watch port listen on loopback, and Saillogger is a
+ * fake server.
  */
 
 const test = require('node:test');
@@ -14,13 +16,15 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const constants = require('../lib/constants');
-const { Runtime } = require('../lib/runtime');
+const { Runtime, saveErrorCode } = require('../lib/runtime');
 const { LinkFile, newLink, LINK_FILE } = require('../lib/pairing/link-file');
+const { makeDeviceKey, loadDeviceKey, keyIdOf } = require('../lib/pairing/device-key');
 const { ownerTag, readTag, OWNER_FILE } = require('../lib/store/owner');
 const { ConfigurationStore, parseConfiguration } = require('../lib/uplink/config');
 const { Journal } = require('../lib/store/journal');
 const { fakeServer } = require('./helpers/fake-server');
-const { FakeApp, sleep, testRuntime, localGet } = require('./helpers/fakes');
+const { FakeApp, controlledClock, sleep, testRuntime, localGet } = require('./helpers/fakes');
+const { phone, connect, handshake } = require('./helpers/phone');
 const { tmpdir } = require('./helpers/tmp');
 const { nmea } = require('./helpers/nmea');
 const { FakeSocket } = require('./helpers/mdns');
@@ -43,6 +47,12 @@ const claimed = (fields = {}) => ({
   body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat', ...fields },
 });
 const acknowledged = { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME } };
+const keyAcknowledged = { status: 200, body: { state: 'acknowledged', serverTime: SERVER_TIME, deviceKey: 'registered' } };
+/** The answer to a device key's registration by Collector ID: registered, under its id. */
+const keyRegistered = (body) => ({
+  status: 200,
+  body: { state: 'registered', keyId: keyIdOf(crypto.createPublicKey({ key: Buffer.from(body.deviceKey, 'base64url'), format: 'der', type: 'spki' })), serverTime: SERVER_TIME },
+});
 const configured = (fields = {}) => ({ status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, ...fields } });
 const UNLINKED = { status: 410, body: { error: 'unlinked' } };
 const telemetryAnswer = (body) => (body.samples.length === 0
@@ -56,14 +66,21 @@ const ROUTES = {
   'POST /metadata': { status: 200 },
   'POST /telemetry': telemetryAnswer,
   'POST /events': (body) => ({ status: 200, body: { accepted: body.events.length, rejected: [], serverTime: SERVER_TIME } }),
+  'POST /device-key': keyRegistered,
 };
 
 const sent = (mock, p) => mock.requests.filter((r) => r.path === p);
 const readLink = (dir) => JSON.parse(fs.readFileSync(path.join(dir, LINK_FILE), 'utf8'));
+
+/** The pairing in link.json, without the device key and the ack owed that are kept with it. */
+function pairingIn(dir) {
+  const { device, ack, ...pairing } = readLink(dir);
+  return pairing;
+}
 const status = (app) => app.line.status || '';
 
-function writeLink(dir, { source = 'app', collectorId = ID, anchorOnly = false, label = 'Test Boat' } = {}) {
-  new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source, collectorId, anchorOnly, label }));
+function writeLink(dir, { source = 'app', collectorId = ID, anchorOnly = false, label = 'Test Boat', device, ack } = {}) {
+  new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source, collectorId, anchorOnly, label, device, ack }));
 }
 
 /** A journal in `dir` holding `samples`, tagged for `collectorId`, or untagged. */
@@ -110,7 +127,7 @@ async function saillogger(t, routes = {}) {
  * { app, runtime, port }.
  */
 async function startPlugin(t, {
-  mock, dir, app = boat(dir), options = {}, pairing = {}, localApi = {}, mdns = {}, linkRetryMs, waitForApi = true,
+  mock, dir, app = boat(dir), options = {}, pairing = {}, localApi = {}, mdns = {}, linkRetryMs, waitForApi = true, clock, makeKey,
 }) {
   const runtime = new Runtime(app, options, testRuntime({
     env: { SAILLOGGER_API_URL: mock.url },
@@ -118,6 +135,8 @@ async function startPlugin(t, {
     localApi,
     mdns,
     ...(linkRetryMs ? { linkRetryMs } : {}),
+    ...(clock ? { clock } : {}),
+    ...(makeKey ? { makeKey } : {}),
   }));
   assert.equal(runtime.start(), true);
   t.after(() => runtime.stop());
@@ -136,7 +155,7 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
   assert.equal(info.status, 200);
   assert.equal(info.headers['cache-control'], 'no-store');
   assert.deepEqual(info.body, {
-    v: 1, instanceId: runtime.instanceId, paired: false, name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform,
+    v: 1, instanceId: runtime.instanceId, dev: 'plugin', paired: false, name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform,
   });
   assert.match(runtime.instanceId, /^[0-9a-f]{32}$/);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'instance.json'), 'utf8')), { v: 1, instanceId: runtime.instanceId });
@@ -150,11 +169,13 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
 
 test('pairing from the app: reading the request opens a window, and the claim pairs the plugin', async (t) => {
   let polls = 0;
+  let answered = false;
   const mock = await saillogger(t, {
     'POST /pairing': () => {
       polls += 1;
       return polls < 3 ? pending : claimed();
     },
+    'POST /pairing/ack': () => (answered ? keyAcknowledged : { status: 503 }),
   });
   const dir = tmpdir(t);
   const { app, runtime, port } = await startPlugin(t, { mock, dir });
@@ -170,9 +191,17 @@ test('pairing from the app: reading the request opens a window, and the claim pa
   assert.match(status(app), /^Pairing with Saillogger…/);
 
   await until(() => fs.existsSync(path.join(dir, LINK_FILE)), 'link.json');
-  assert.deepEqual({ ...readLink(dir), pairedAt: null },
-    { v: 1, source: 'app', collectorId: ID, anchorOnly: false, boat: { label: 'Test Boat' }, pairedAt: null });
+  const saved = readLink(dir);
+  assert.deepEqual({ ...saved, pairedAt: null, device: null, ack: null },
+    { v: 1, source: 'app', collectorId: ID, anchorOnly: false, boat: { label: 'Test Boat' }, pairedAt: null, device: null, ack: null });
   assert.equal(fs.statSync(path.join(dir, LINK_FILE)).mode & 0o777, 0o600);
+  // The device key and its certificate are saved with the pairing, and so is the ack owed.
+  assert.deepEqual(Object.keys(saved.device).sort(), ['cert', 'key']);
+  const deviceKey = loadDeviceKey(saved.device);
+  assert.ok(deviceKey);
+  assert.equal(runtime.deviceKey.id, deviceKey.id);
+  assert.deepEqual(Object.keys(saved.ack).sort(), ['secret', 'until']);
+  assert.ok(saved.ack.until > Date.now() && saved.ack.until <= Date.now() + TIMING.ackForMs);
 
   // The polls presented the secret the request's hash is of.
   const asked = sent(mock, '/pairing');
@@ -181,24 +210,31 @@ test('pairing from the app: reading the request opens a window, and the claim pa
   assert.match(secret, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(crypto.createHash('sha256').update(secret, 'utf8').digest('base64url'), request.secretHash);
   assert.ok(asked.every((r) => r.method === 'POST' && r.authorization === `Bearer ${secret}` && r.body === null), 'POSTs without a body');
+  assert.equal(saved.ack.secret, secret);
 
-  // Then the ack, and the boat reported under her Collector ID.
-  await until(() => sent(mock, '/pairing/ack').length === 1 && sent(mock, '/telemetry').length > 0, 'the ack and the keepalive');
-  const [ack] = sent(mock, '/pairing/ack');
-  assert.equal(ack.authorization, `Bearer ${secret}`);
-  assert.deepEqual(ack.body, { instanceId: runtime.instanceId, agentVersion: constants.VERSION });
+  // Then the ack, with the device key, tried until it is answered: then its secret goes, and the key stays.
+  await until(() => sent(mock, '/pairing/ack').length >= 2, 'the ack, tried again');
+  answered = true;
+  await until(() => !('ack' in readLink(dir)) && sent(mock, '/telemetry').length > 0, 'the ack answered, and the keepalive');
+  for (const ack of sent(mock, '/pairing/ack')) {
+    assert.equal(ack.authorization, `Bearer ${secret}`);
+    assert.deepEqual(ack.body, { kind: 'plugin', deviceKey: deviceKey.deviceKey });
+  }
+  assert.deepEqual(readLink(dir).device, saved.device);
+  assert.deepEqual(sent(mock, '/device-key'), [], 'the ack registered the key');
+  assert.ok(app.debugLines.includes('pairing: acknowledged, and the device key registered'));
   const reporting = mock.requests.filter((r) => !r.path.startsWith('/pairing'));
   assert.deepEqual(reporting.slice(0, 3).map((r) => `${r.method} ${r.path}`), ['GET /configuration', 'POST /metadata', 'POST /telemetry']);
   assert.ok(reporting.every((r) => r.authorization === `Bearer ${ID}`));
   assert.ok(mock.requests.every((r) => r.installation === runtime.instanceId), 'every request names the installation');
 
+  await until(() => runtime.parts.watchPort.port !== null, 'the watch port');
   const info = await localGet(port, INFO);
   assert.deepEqual(info.body, {
-    v: 1, instanceId: runtime.instanceId, paired: true, anchorOnly: false, boat: { label: 'Test Boat' },
+    v: 1, instanceId: runtime.instanceId, dev: 'plugin', paired: true, anchorOnly: false, boat: { label: 'Test Boat' },
     name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform,
+    watch: { port: runtime.parts.watchPort.port, protocols: [1], fp: deviceKey.id },
   });
-  const again = await localGet(port, PAIRING);
-  assert.deepEqual([again.status, again.body], [409, { error: 'paired' }]);
   await until(() => /^Paired with Saillogger: Test Boat · logging\./.test(status(app)), 'the paired status');
   await sleep(100);
   assert.equal(sent(mock, '/pairing').length, 3, 'nothing more is asked once claimed');
@@ -434,7 +470,7 @@ test('unpairing waits for Signal K to save the settings: until then nothing runs
 
   // Saved: unpaired, then the Collector ID from the settings is the pairing, even in place of one from the app.
   app.heldSaves[0].answer();
-  assert.deepEqual({ ...readLink(dir), pairedAt: null },
+  assert.deepEqual({ ...pairingIn(dir), pairedAt: null },
     { v: 1, source: 'legacy', collectorId: ID, anchorOnly: false, boat: { label: null }, pairedAt: null });
   assert.ok(app.debugLines.includes('unpaired from the settings: Collector ID …678Y'));
   assert.equal(runtime.parts.journal.count, 0, 'the old pairing\'s samples are gone');
@@ -511,7 +547,7 @@ test('settings that cannot be saved, with a Collector ID entered: the pairing th
   const app = boat(dir);
   app.saveError = refused();
   await startPlugin(t, { mock, dir, app, options: { uuid: ID, unpair: true, source: 'gps.1' } });
-  assert.deepEqual(readLink(dir), pairingA);
+  assert.deepEqual(pairingIn(dir), pairingA);
   assert.deepEqual(app.savedOptions, [], 'nothing saved: the ID stays in the settings');
   await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.some((s) => s.t === BEFORE)), 'the sample kept');
   assert.equal(readTag(path.join(dir, 'journal')), ownerTag(OTHER_ID));
@@ -541,7 +577,7 @@ test('data that cannot all be removed: link.json stays, a Collector ID entered w
   fs.mkdirSync(path.join(dir, 'saillogger_buffer.ndjson')); // cannot be removed as a file
   const { app, port } = await startPlugin(t, { mock, dir, options: { uuid: ID, unpair: true, source: 'gps.1' } });
   assert.deepEqual(app.savedOptions, [{ uuid: ID, source: 'gps.1' }], 'the box is cleared, the ID kept');
-  assert.deepEqual(readLink(dir), pairingA, 'link.json stays');
+  assert.deepEqual(pairingIn(dir), pairingA, 'link.json stays');
   assert.ok(app.debugLines.includes('could not remove all the data of the ended pairing: 5.x files (EISDIR)'));
   assert.ok(app.debugLines.includes('could not unpair: the data could not all be removed (EISDIR)'));
   await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
@@ -847,8 +883,9 @@ test('the Collector ID option: stored as a pairing, cleared from the options, an
   writeJournal(dir, null, [{ t: before, position: { lat: 30.1, lon: -40.1 } }]);
   new ConfigurationStore(path.join(dir, 'configuration.json')).save(parseConfiguration({ configVersion: 5, serverTime: 1, monitoring: {} }));
   const { app, runtime } = await startPlugin(t, { mock, dir, options: { uuid: ` ${ID} `, source: 'gps.1' }, waitForApi: false });
-  assert.deepEqual({ ...readLink(dir), pairedAt: null },
+  assert.deepEqual({ ...pairingIn(dir), pairedAt: null },
     { v: 1, source: 'legacy', collectorId: ID, anchorOnly: false, boat: { label: null }, pairedAt: null });
+  assert.ok(loadDeviceKey(readLink(dir).device), 'its device key is made with the pairing');
   assert.deepEqual(app.savedOptions, [{ source: 'gps.1' }]);
   assert.equal(runtime.parts.settings.current.configVersion, 5, 'the cached configuration is used');
   await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.some((s) => s.t === before)), 'the sample kept from before');
@@ -869,7 +906,7 @@ test('another Collector ID in the settings replaces a pairing made from them, an
   fs.writeFileSync(path.join(dir, 'events', 'left-over'), 'x');
   fs.writeFileSync(path.join(dir, 'saillogger_buffer.ndjson'), `${JSON.stringify({ ts: before - 1000, latitude: 30.1, longitude: -40.1 })}\n`);
   const { app, runtime } = await startPlugin(t, { mock, dir, options: { uuid: ID, source: 'gps.1' }, waitForApi: false });
-  assert.deepEqual({ ...readLink(dir), pairedAt: null },
+  assert.deepEqual({ ...pairingIn(dir), pairedAt: null },
     { v: 1, source: 'legacy', collectorId: ID, anchorOnly: false, boat: { label: null }, pairedAt: null });
   assert.deepEqual(app.savedOptions, [{ source: 'gps.1' }]);
   assert.equal(runtime.parts.settings.current.configVersion, -1, 'not the old pairing\'s configuration');
@@ -1031,7 +1068,8 @@ test('a claim that cannot be written to disk does not pair: no session, no ack, 
   assert.equal(runtime.link, null);
   assert.equal(runtime.parts, null, 'no session');
   assert.equal(fs.existsSync(path.join(dir, LINK_FILE)), false);
-  assert.equal((await localGet(port, INFO)).body.paired, false);
+  const info = (await localGet(port, INFO)).body;
+  assert.deepEqual([info.paired, info.saveError, info.watchError], [false, 'save_failed', undefined]);
   assert.deepEqual(app.savedOptions, [], 'the settings are left alone');
   await sleep(200);
   assert.ok(mock.requests.every((r) => r.path === '/pairing'), 'nothing but the polls: no ack');
@@ -1043,6 +1081,7 @@ test('a claim that cannot be written to disk does not pair: no session, no ack, 
   assert.equal((await localGet(port, PAIRING)).status, 200);
   await until(() => /^Pairing with Saillogger…/.test(status(app)), 'the pairing status');
   assert.equal(runtime.unsavedClaim, null);
+  assert.equal((await localGet(port, INFO)).body.saveError, undefined);
 });
 
 test('stopping closes the local API and ends the window', async (t) => {
@@ -1074,12 +1113,14 @@ test('the plugin announces itself on the boat\'s network, paired=0 until it is p
   assert.deepEqual(first.message.answers.map((r) => r.type), [TYPE.PTR, TYPE.SRV, TYPE.TXT, TYPE.A]);
   assert.deepEqual(first.message.answers[0].data, ['Saillogger on Test Boat', '_saillogger', '_tcp', 'local']);
   assert.deepEqual(first.message.answers[1].data.target, [`saillogger-${runtime.instanceId.slice(0, 8)}`, 'local']);
-  assert.deepEqual(announcedTxt(socket)[0], `txtvers=1 id=${runtime.instanceId} paired=0`);
+  assert.deepEqual(announcedTxt(socket)[0], `txtvers=1 id=${runtime.instanceId} paired=0 dev=plugin`);
   assert.deepEqual(runtime.snapshot().mdns.instance, 'Saillogger on Test Boat._saillogger._tcp.local');
   assert.equal(runtime.snapshot().mdns.running, true);
 
   await localGet(port, PAIRING);
-  await until(() => announcedTxt(socket).some((txt) => txt.endsWith('paired=1')), 'the TXT record of a paired plugin');
+  await until(() => runtime.parts && runtime.parts.watchPort.port !== null, 'the watch port');
+  const watch = `watch=${runtime.parts.watchPort.port} v=1 fp=${runtime.deviceKey.id}`;
+  await until(() => announcedTxt(socket).includes(`txtvers=1 id=${runtime.instanceId} paired=1 dev=plugin ${watch}`), 'the TXT record of a paired plugin, with its watch port');
   await until(() => /^Paired with Saillogger: Test Boat/.test(status(app)), 'the paired status');
   assert.ok(!status(app).includes('announce'));
 
@@ -1109,4 +1150,421 @@ test('an unpaired plugin that cannot announce itself says so on its status line;
   await until(() => /^Paired with Saillogger: Test Boat · logging\./.test(status(paired.app)), 'the paired status');
   assert.ok(!status(paired.app).includes('announce'));
   assert.equal(paired.runtime.snapshot().mdns.error, 'EADDRINUSE');
+});
+
+/** The watch port of `runtime`'s session, once it listens: its port. */
+async function watchPortOf(runtime) {
+  await until(() => runtime.parts && runtime.parts.watchPort && runtime.parts.watchPort.port !== null, 'the watch port');
+  return runtime.parts.watchPort.port;
+}
+
+test('a plugin paired before the device key makes one at start, registers it by Collector ID, and keeps it across restarts', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const before = readLink(dir);
+  const first = await startPlugin(t, { mock, dir });
+  const saved = readLink(dir);
+  assert.deepEqual(pairingIn(dir), before, 'the pairing is kept as it was');
+  assert.deepEqual(Object.keys(saved.device).sort(), ['cert', 'key']);
+  assert.equal(fs.statSync(path.join(dir, LINK_FILE)).mode & 0o777, 0o600);
+  const deviceKey = loadDeviceKey(saved.device);
+  assert.ok(deviceKey);
+  await until(() => first.app.debugLines.includes('device key: registered with Saillogger'), 'the registration');
+  const [registration] = sent(mock, '/device-key');
+  assert.equal(registration.authorization, `Bearer ${ID}`);
+  assert.equal(registration.installation, first.runtime.instanceId);
+  assert.deepEqual(registration.body, { kind: 'plugin', deviceKey: deviceKey.deviceKey });
+  assert.ok(first.app.debugLines.includes(`device key: made, ${deviceKey.id}`));
+  const port = await watchPortOf(first.runtime);
+  const info = (await localGet(first.port, INFO)).body;
+  assert.deepEqual([info.paired, info.watch, info.watchError], [true, { port, protocols: [1], fp: deviceKey.id }, undefined]);
+  await until(() => /^Paired with Saillogger: Test Boat · logging\./.test(status(first.app)), 'the paired status');
+  assert.deepEqual(first.app.errors, []);
+  await first.runtime.stop();
+
+  const second = await startPlugin(t, { mock, dir });
+  await until(() => sent(mock, '/telemetry').length > 1, 'the keepalive');
+  assert.deepEqual(readLink(dir).device, saved.device, 'the same key');
+  assert.equal(second.runtime.deviceKey.id, deviceKey.id);
+  assert.equal(sent(mock, '/device-key').length, 1, 'registered once');
+});
+
+test('a configuration naming no device key of the plugin\'s has it registered; once Saillogger refuses it, never again', async (t) => {
+  let deviceKeys = { plugin: 'ilw8v6wwvf67VvRcLS_eZkdmxHLv6_xiqExBJ9mlETs' };
+  let registration = keyRegistered;
+  const mock = await saillogger(t, {
+    'GET /configuration': () => configured({ deviceKeys }),
+    'POST /device-key': (body) => registration(body),
+  });
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const run = async () => {
+    const plugin = await startPlugin(t, { mock, dir });
+    await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+    await sleep(100);
+    await plugin.runtime.stop();
+    mock.requests.length = 0;
+    return plugin;
+  };
+
+  await run();
+  assert.deepEqual(sent(mock, '/device-key'), [], 'it names one: nothing to do');
+
+  deviceKeys = {};
+  let plugin = await startPlugin(t, { mock, dir });
+  await until(() => plugin.app.debugLines.includes('device key: registered with Saillogger'), 'the registration');
+  assert.deepEqual(sent(mock, '/device-key')[0].body, { kind: 'plugin', deviceKey: plugin.runtime.deviceKey.deviceKey });
+  assert.equal(readLink(dir).device.refused, undefined);
+  await plugin.runtime.stop();
+  mock.requests.length = 0;
+
+  registration = () => ({ status: 409, body: { error: 'key_registered' } });
+  plugin = await startPlugin(t, { mock, dir });
+  await until(() => readLink(dir).device.refused === true, 'the key refused, saved');
+  assert.equal(sent(mock, '/device-key').length, 1);
+  assert.ok(plugin.app.debugLines.includes('device key: Saillogger refused it (HTTP 409), so it is not offered again; pair the plugin again from the Anchor Alarm app'));
+  assert.deepEqual(plugin.runtime.snapshot().pairing.deviceKey, { id: plugin.runtime.deviceKey.id, refused: true, acknowledging: false, registering: false });
+  await plugin.runtime.stop();
+  mock.requests.length = 0;
+
+  await run();
+  assert.deepEqual(sent(mock, '/device-key'), [], 'refused: never offered by Collector ID again');
+});
+
+test('the ack owed is kept with the pairing, and resumed after a restart with its secret and the same key; once answered, its secret goes', async (t) => {
+  let answered = false;
+  const mock = await saillogger(t, {
+    'POST /pairing': claimed(),
+    'POST /pairing/ack': () => (answered ? keyAcknowledged : { status: 503 }),
+  });
+  const dir = tmpdir(t);
+  const first = await startPlugin(t, { mock, dir });
+  await localGet(first.port, PAIRING);
+  await until(() => sent(mock, '/pairing/ack').length > 0, 'the ack');
+  const owed = readLink(dir);
+  assert.ok(owed.ack && owed.device);
+  await first.runtime.stop();
+  const count = sent(mock, '/pairing/ack').length;
+
+  answered = true;
+  const second = await startPlugin(t, { mock, dir });
+  await until(() => !('ack' in readLink(dir)), 'the ack answered');
+  const resumed = sent(mock, '/pairing/ack').slice(count);
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].authorization, `Bearer ${owed.ack.secret}`);
+  assert.deepEqual(resumed[0].body, { kind: 'plugin', deviceKey: loadDeviceKey(owed.device).deviceKey });
+  assert.deepEqual(readLink(dir).device, owed.device);
+  assert.ok(second.app.debugLines.includes('pairing: acknowledged, and the device key registered'));
+  assert.deepEqual(sent(mock, '/device-key'), []);
+});
+
+test('an ack owed past its hour is dropped at start, and an ack answered without registering the key leaves it to the Collector ID', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey(), ack: { secret: 'the secret of a pairing an hour ago', until: Date.now() - 1000 } });
+  const late = await startPlugin(t, { mock, dir });
+  assert.equal('ack' in readLink(dir), false, 'its secret is deleted');
+  await until(() => late.app.debugLines.includes('device key: registered with Saillogger'), 'the registration by Collector ID');
+  assert.deepEqual(sent(mock, '/pairing/ack'), []);
+  assert.equal(sent(mock, '/device-key')[0].authorization, `Bearer ${ID}`);
+
+  const other = await saillogger(t, { 'POST /pairing': claimed() });
+  const later = tmpdir(t);
+  const { app, port } = await startPlugin(t, { mock: other, dir: later });
+  await localGet(port, PAIRING);
+  await until(() => app.debugLines.includes('device key: registered with Saillogger'), 'the registration by Collector ID');
+  assert.equal(sent(other, '/pairing/ack').length, 1);
+  assert.ok(app.debugLines.includes('pairing: acknowledged'));
+  assert.deepEqual(sent(other, '/device-key').map((r) => r.authorization), [`Bearer ${ID}`]);
+  assert.equal('ack' in readLink(later), false);
+});
+
+test('pairing again: a paired plugin opens a window, and a claim for its own Collector ID keeps the pairing and its key, which the ack carries', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed(), 'POST /pairing/ack': keyAcknowledged });
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const before = readLink(dir);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir });
+  await watchPortOf(runtime);
+  const session = runtime.session;
+  const read = await localGet(port, PAIRING);
+  assert.equal(read.status, 200);
+  assert.equal(read.body.request.instanceId, runtime.instanceId);
+  await until(() => sent(mock, '/pairing/ack').length === 1 && !('ack' in readLink(dir)), 'the ack, answered');
+  assert.deepEqual(sent(mock, '/pairing/ack')[0].body, { kind: 'plugin', deviceKey: loadDeviceKey(before.device).deviceKey });
+  assert.deepEqual(readLink(dir), before, 'the pairing and its key, as they were');
+  assert.equal(runtime.session, session, 'the session runs on');
+  assert.ok(app.debugLines.includes('paired again with Saillogger: Collector ID …234X, with the same device key'));
+  assert.deepEqual(sent(mock, '/device-key'), []);
+  assert.equal((await localGet(port, INFO)).body.watch.fp, loadDeviceKey(before.device).id);
+});
+
+test('pairing again: a key Saillogger refused is no longer held refused, and the boat takes the claim\'s name; the rest of the pairing stays', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed({ boatName: 'New Name' }), 'POST /pairing/ack': keyAcknowledged });
+  const dir = tmpdir(t);
+  writeLink(dir, { label: 'Old Name', device: { ...makeDeviceKey(), refused: true } });
+  const { device, ...before } = readLink(dir);
+  const { runtime, port } = await startPlugin(t, { mock, dir });
+  assert.equal(runtime.snapshot().pairing.deviceKey.refused, true);
+  await localGet(port, PAIRING);
+  await until(() => sent(mock, '/pairing/ack').length === 1 && !('ack' in readLink(dir)), 'the ack, answered');
+  assert.deepEqual(readLink(dir), { ...before, boat: { label: 'New Name' }, device: { key: device.key, cert: device.cert } });
+  assert.equal(runtime.snapshot().pairing.deviceKey.refused, false);
+  assert.equal(runtime.snapshot().pairing.boat.label, 'New Name');
+});
+
+test('pairing again applies the boat\'s mode at once: her configuration is fetched again, and says it', async (t) => {
+  const mock = await saillogger(t, {
+    'GET /configuration': configured({ anchorOnly: true }),
+    'POST /pairing': claimed({ anchorOnly: false }),
+    'POST /pairing/ack': keyAcknowledged,
+  });
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true, device: makeDeviceKey() });
+  const { time, clock } = controlledClock();
+  const { runtime, port } = await startPlugin(t, { mock, dir, clock });
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.equal(runtime.parts.sampler.running, false);
+  mock.routes['GET /configuration'] = configured({ configVersion: 2, anchorOnly: false });
+  time.advance(61 * 1000); // a minute after the last configuration
+  await localGet(port, PAIRING);
+  await until(() => runtime.parts.sampler.running, 'logging again');
+  assert.equal(sent(mock, '/configuration').length, 2);
+  assert.equal(runtime.snapshot().pairing.anchorOnly, false);
+  assert.equal(readLink(dir).anchorOnly, false);
+});
+
+test('pairing again: a claim for another boat is not kept, nor acknowledged', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed({ collectorId: OTHER_ID }) });
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const before = readLink(dir);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir });
+  await localGet(port, PAIRING);
+  await until(() => runtime.window.isOpen === false, 'the claim');
+  await sleep(100);
+  assert.ok(app.debugLines.includes('a pairing for Collector ID …678Y is not kept: the plugin is paired with …234X, and is unpaired first to pair with another boat'));
+  assert.deepEqual(readLink(dir), before);
+  assert.deepEqual(sent(mock, '/pairing/ack'), []);
+  assert.ok(mock.requests.filter((r) => r.path !== '/pairing').every((r) => r.authorization === `Bearer ${ID}`));
+});
+
+test('her phones from the configuration open sessions, also after a restart with Saillogger out of reach; stopping tells them why', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  let configuration = configured({ anchorAlarm: { phones: [owner.entry] } });
+  const mock = await saillogger(t, { 'GET /configuration': () => configuration });
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const first = await startPlugin(t, { mock, dir });
+  const port = await watchPortOf(first.runtime);
+  await until(() => first.runtime.parts.settings.current.anchorAlarm.phones.length === 1, 'her phones');
+  const c = await connect(port);
+  assert.equal(c.socket.getProtocol(), 'TLSv1.3');
+  assert.equal(keyIdOf(c.socket.getPeerX509Certificate().publicKey), first.runtime.deviceKey.id, 'the device key\'s certificate');
+  const { hello, answer } = await handshake(c, owner, { deviceKeyId: first.runtime.deviceKey.id });
+  assert.equal(hello.kind, 'plugin');
+  assert.deepEqual(answer, { type: 'welcome', member: '7', role: 'owner', commands: [] });
+  await first.runtime.stop();
+  assert.deepEqual(await c.next(), { type: 'stopping', reason: 'restart' });
+  await c.waitClosed();
+
+  configuration = { status: 503 };
+  const second = await startPlugin(t, { mock, dir });
+  const again = await connect(await watchPortOf(second.runtime));
+  assert.equal((await handshake(again, owner, { deviceKeyId: second.runtime.deviceKey.id })).answer.type, 'welcome', 'the list kept');
+});
+
+test('a phone her list does not have is refused, and has her configuration fetched again, at most once a minute; a newer list without a phone closes its session', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  const crew = phone({ member: '4821' });
+  let phones = [owner.entry];
+  const mock = await saillogger(t, { 'GET /configuration': () => configured({ anchorAlarm: { phones } }) });
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const { time, clock } = controlledClock();
+  const { runtime } = await startPlugin(t, { mock, dir, clock });
+  const port = await watchPortOf(runtime);
+  await until(() => sent(mock, '/configuration').length === 1 && sent(mock, '/telemetry').length > 0, 'the first configuration');
+  const deviceKeyId = runtime.deviceKey.id;
+  const tryAs = async (who) => (await handshake(await connect(port), who, { deviceKeyId })).answer;
+
+  // Signed in a moment ago: Saillogger lists the phone, the plugin does not know it yet.
+  phones = [owner.entry, crew.entry];
+  assert.deepEqual(await tryAs(crew), { type: 'refused', reason: 'unauthorized' });
+  await sleep(100);
+  assert.equal(sent(mock, '/configuration').length, 1, 'not within a minute of the last');
+  time.advance(61 * 1000);
+  assert.deepEqual(await tryAs(crew), { type: 'refused', reason: 'unauthorized' });
+  await until(() => runtime.parts.settings.current.anchorAlarm.phones.length === 2, 'her configuration, fetched again');
+  assert.equal(sent(mock, '/configuration').length, 2);
+  assert.deepEqual(await tryAs(crew), { type: 'welcome', member: '4821', role: 'crew', commands: [] });
+
+  // The owner's phone is removed: its session closes with the next configuration.
+  const c = await connect(port);
+  assert.equal((await handshake(c, owner, { deviceKeyId })).answer.type, 'welcome');
+  phones = [crew.entry];
+  time.advance(61 * 1000);
+  assert.deepEqual(await tryAs(phone()), { type: 'refused', reason: 'unauthorized' });
+  await c.waitClosed();
+  assert.deepEqual(c.lines.at(-1), { type: 'refused', reason: 'unauthorized' });
+});
+
+test('a configuration without a list of her phones keeps those in hand, and their sessions; an empty list removes them', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  let fields = { configVersion: 1, anchorAlarm: { phones: [owner.entry] } };
+  const mock = await saillogger(t, { 'GET /configuration': () => configured(fields) });
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const { time, clock } = controlledClock();
+  const { runtime } = await startPlugin(t, { mock, dir, clock });
+  const port = await watchPortOf(runtime);
+  await until(() => runtime.parts.settings.current.anchorAlarm.phones.length === 1, 'her phones');
+  const deviceKeyId = runtime.deviceKey.id;
+  const tryAs = async (who) => (await handshake(await connect(port), who, { deviceKeyId })).answer;
+  const c = await connect(port);
+  assert.equal((await handshake(c, owner, { deviceKeyId })).answer.type, 'welcome');
+
+  // A phone the list does not have asks for the configuration again: a newer one, saying nothing of her phones.
+  fields = { configVersion: 2 };
+  time.advance(61 * 1000);
+  assert.deepEqual(await tryAs(phone()), { type: 'refused', reason: 'unauthorized' });
+  await until(() => runtime.parts.settings.current.configVersion === 2, 'the newer configuration');
+  assert.deepEqual(runtime.parts.settings.current.anchorAlarm.phones, [owner.entry]);
+  assert.deepEqual(runtime.parts.watchPort.sessions.map((s) => s.member), ['7'], 'her session stays open');
+  assert.equal(c.closed, false);
+
+  fields = { configVersion: 3, anchorAlarm: { phones: [] } };
+  time.advance(61 * 1000);
+  assert.deepEqual(await tryAs(phone()), { type: 'refused', reason: 'unauthorized' });
+  await c.waitClosed();
+  assert.deepEqual(runtime.parts.settings.current.anchorAlarm.phones, []);
+});
+
+test('unpaired by Saillogger: her phones hear why, the watch port closes, the device key goes with the pairing, and the plugin is announced unpaired', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  let unlinked = false;
+  const mock = await saillogger(t, {
+    'GET /configuration': configured({ anchorAlarm: { phones: [owner.entry] } }),
+    'POST /telemetry': (body) => (unlinked ? UNLINKED : telemetryAnswer(body)),
+  });
+  const socket = new FakeSocket();
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, mdns: { createSocket: () => socket } });
+  const watchPort = await watchPortOf(runtime);
+  await until(() => runtime.parts.settings.current.anchorAlarm.phones.length === 1 && sent(mock, '/telemetry').length > 0, 'her phones');
+  const fp = runtime.deviceKey.id;
+  await until(() => announcedTxt(socket).includes(`txtvers=1 id=${runtime.instanceId} paired=1 dev=plugin watch=${watchPort} v=1 fp=${fp}`), 'the watch port announced');
+  const c = await connect(watchPort);
+  assert.equal((await handshake(c, owner, { deviceKeyId: fp })).answer.type, 'welcome');
+
+  unlinked = true;
+  app.push('navigation.position', { latitude: 30.2, longitude: -40.4 });
+  assert.ok(runtime.parts.sampler.tick(), 'a sample, to be sent');
+  await c.waitClosed();
+  assert.deepEqual(c.lines.at(-1), { type: 'stopping', reason: 'unpaired' });
+  assert.equal(fs.existsSync(path.join(dir, LINK_FILE)), false, 'the pairing, with the key');
+  assert.equal(runtime.deviceKey, null);
+  await until(() => announcedTxt(socket).at(-1) === `txtvers=1 id=${runtime.instanceId} paired=0 dev=plugin`, 'announced unpaired');
+  const info = (await localGet(port, INFO)).body;
+  assert.deepEqual([info.paired, info.watch, info.watchError], [false, undefined, undefined]);
+  const late = await connect(watchPort);
+  assert.equal(late.closed, true, 'the port is closed');
+  assert.ok(app.debugLines.some((line) => /ended the pairing \(HTTP 410\)/.test(line)));
+});
+
+test('a device key that cannot be saved: the plugin reports on without the watch port, and says why; pairing again from the app saves one', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed(), 'POST /pairing/ack': keyAcknowledged });
+  const socket = new FakeSocket();
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const blocked = path.join(dir, `${LINK_FILE}.tmp`);
+  fs.mkdirSync(blocked); // link.json cannot be written
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, mdns: { createSocket: () => socket } });
+  assert.equal(runtime.deviceKey, null);
+  assert.ok(app.debugLines.includes('the device key could not be saved (EISDIR): no watch port until it can be'));
+  assert.equal('device' in readLink(dir), false);
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.equal(runtime.parts.watchPort, null);
+  const info = (await localGet(port, INFO)).body;
+  assert.deepEqual([info.paired, info.watch, info.watchError], [true, undefined, 'save_failed']);
+  await until(() => status(app).endsWith(' The device key could not be saved (EISDIR), so the Anchor Alarm app cannot connect to this device.'), 'the note');
+  await until(() => announcedTxt(socket).length > 0, 'the announcement');
+  assert.ok(announcedTxt(socket).every((txt) => txt.endsWith('paired=1 dev=plugin')), 'no watch port announced');
+  assert.deepEqual(sent(mock, '/device-key'), []);
+
+  fs.rmdirSync(blocked);
+  await localGet(port, PAIRING);
+  const watchPort = await watchPortOf(runtime);
+  const saved = loadDeviceKey(readLink(dir).device);
+  assert.equal(saved.id, runtime.deviceKey.id);
+  await until(() => sent(mock, '/pairing/ack').length === 1, 'the ack, with the new key');
+  assert.deepEqual(sent(mock, '/pairing/ack')[0].body, { kind: 'plugin', deviceKey: saved.deviceKey });
+  assert.deepEqual((await localGet(port, INFO)).body.watch, { port: watchPort, protocols: [1], fp: saved.id });
+  await until(() => !status(app).includes('device key'), 'the note gone');
+});
+
+test('a device key that cannot be made does not stop the plugin: the pairing runs on without the watch port, and a claim is not kept', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed(), 'POST /pairing/ack': keyAcknowledged });
+  const dir = tmpdir(t);
+  writeLink(dir); // paired before the device key
+  const before = readLink(dir);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, makeKey: () => { throw new Error('no key here'); } });
+  assert.equal(runtime.deviceKey, null);
+  assert.ok(app.debugLines.includes('the device key could not be saved (no key here): no watch port until it can be'));
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  assert.equal(runtime.parts.watchPort, null);
+  assert.equal((await localGet(port, INFO)).body.watchError, 'save_failed');
+
+  await localGet(port, PAIRING);
+  await until(() => runtime.window.isOpen === false && runtime.unsavedClaim !== null, 'the claim');
+  assert.ok(app.debugLines.includes('the pairing from the app could not be written to disk (no key here): paired as before'));
+  assert.deepEqual(readLink(dir), before);
+  await sleep(100);
+  assert.deepEqual(sent(mock, '/pairing/ack'), []);
+  assert.notEqual(runtime.session, null, 'the session runs on');
+});
+
+test('a device key that cannot be made for a first pairing: the claim is not kept, nor acknowledged', async (t) => {
+  const mock = await saillogger(t, { 'POST /pairing': claimed() });
+  const dir = tmpdir(t);
+  const { app, runtime, port } = await startPlugin(t, { mock, dir, makeKey: () => { throw new Error('no key here'); } });
+  await localGet(port, PAIRING);
+  await until(() => runtime.window.isOpen === false && app.line.error, 'the claim');
+  assert.match(app.line.error, /^The pairing from the Anchor Alarm app could not be written to disk \(no key here\), so the plugin is not paired\./);
+  assert.equal(runtime.link, null);
+  assert.equal(runtime.parts, null, 'no session');
+  assert.equal(fs.existsSync(path.join(dir, LINK_FILE)), false);
+  await sleep(100);
+  assert.ok(mock.requests.every((r) => r.path === '/pairing'), 'nothing but the polls: no ack');
+});
+
+test('her name is never shown with her Collector ID in it, paired or once unpaired', async (t) => {
+  let unlinked = false;
+  const mock = await saillogger(t, { 'POST /telemetry': (body) => (unlinked ? UNLINKED : telemetryAnswer(body)) });
+  const socket = new FakeSocket();
+  const dir = tmpdir(t);
+  writeLink(dir, { device: makeDeviceKey() });
+  const app = boat(dir);
+  app.selfTree.name = `Boat ${ID.toLowerCase()}`;
+  const { runtime, port } = await startPlugin(t, { mock, dir, app, mdns: { createSocket: () => socket } });
+  assert.equal((await localGet(port, INFO)).body.name, undefined);
+  await until(() => announcedTxt(socket).length > 0, 'the announcement');
+  assert.equal(runtime.snapshot().mdns.instance, 'Saillogger._saillogger._tcp.local');
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  unlinked = true;
+  app.push('navigation.position', { latitude: 30.2, longitude: -40.4 });
+  assert.ok(runtime.parts.sampler.tick(), 'a sample, to be sent');
+  await until(() => runtime.link === null, 'unpaired');
+  assert.equal((await localGet(port, INFO)).body.name, undefined);
+  assert.equal(runtime.snapshot().mdns.instance, 'Saillogger._saillogger._tcp.local');
+  const named = socket.sent.flatMap((s) => [...s.message.answers, ...(s.message.authorities || [])]).map((r) => JSON.stringify(r.name));
+  assert.equal(named.some((name) => name.toLowerCase().includes(ID.toLowerCase())), false);
+});
+
+test('why a file could not be saved, as /info says it', () => {
+  const failed = (code) => saveErrorCode(Object.assign(new Error('failed'), { code }));
+  assert.deepEqual(['ENOSPC', 'EDQUOT', 'EROFS', 'EACCES', 'EPERM', 'EISDIR', undefined].map(failed),
+    ['storage_full', 'storage_full', 'read_only', 'no_permission', 'no_permission', 'save_failed', 'save_failed']);
 });

@@ -2,10 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const crypto = require('crypto');
 const path = require('path');
 const {
   parseConfiguration, sampledKeys, configurationFromV1, defaultConfiguration, ConfigurationStore, DEFAULT_MONITORING,
 } = require('../lib/uplink/config');
+const { keyIdOf } = require('../lib/pairing/device-key');
 const { tmpdir } = require('./helpers/tmp');
 
 const SERVED = {
@@ -72,4 +74,39 @@ test('the cache survives a restart', (t) => {
   assert.equal(store.load(), null);
   store.save(parseConfiguration(SERVED));
   assert.equal(store.load().configVersion, 3);
+});
+
+/** A phone as her phones list has it. */
+function listedPhone(role = 'crew', member = '4821') {
+  const { kty, crv, x, y } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'jwk' });
+  const key = { kty, crv, x, y };
+  return { keyId: keyIdOf(key), key, role, member };
+}
+
+test('her phones and her registered device keys are read from every configuration, and kept with the cache', (t) => {
+  const owner = listedPhone('owner', '7');
+  const crew = listedPhone();
+  const c = parseConfiguration({
+    ...SERVED,
+    anchorAlarm: { phones: [owner, { ...crew, role: 'guest' }, crew], futureField: 1 },
+    deviceKeys: { plugin: 'ilw8v6wwvf67VvRcLS_eZkdmxHLv6_xiqExBJ9mlETs', link: 42 },
+  });
+  assert.deepEqual(c.anchorAlarm, { phones: [owner, crew] }, 'an entry that is not right is left out');
+  assert.deepEqual(c.deviceKeys, { plugin: 'ilw8v6wwvf67VvRcLS_eZkdmxHLv6_xiqExBJ9mlETs' });
+  const store = new ConfigurationStore(path.join(tmpdir(t), 'configuration.json'), { owner: 'tag' });
+  store.save(c);
+  assert.deepEqual(store.load().anchorAlarm, { phones: [owner, crew] });
+  assert.deepEqual(store.load().deviceKeys, c.deviceKeys);
+
+  const none = parseConfiguration(SERVED);
+  assert.deepEqual(none.anchorAlarm, { phones: [] }, 'no list: no phones');
+  assert.equal(none.deviceKeys, null, 'not said');
+  assert.deepEqual(parseConfiguration({ ...SERVED, deviceKeys: {} }).deviceKeys, {}, 'she has no key');
+  assert.deepEqual(parseConfiguration({ ...SERVED, anchorAlarm: { phones: 'all' }, deviceKeys: ['x'] }).anchorAlarm, { phones: [] });
+  assert.deepEqual(parseConfiguration(SERVED, [owner]).anchorAlarm, { phones: [owner] }, 'no list: the phones in hand stay');
+  assert.deepEqual(parseConfiguration({ ...SERVED, anchorAlarm: { phones: null } }, [owner]).anchorAlarm, { phones: [owner] });
+  assert.deepEqual(parseConfiguration({ ...SERVED, anchorAlarm: { phones: [] } }, [owner]).anchorAlarm, { phones: [] }, 'an empty list: none');
+  assert.deepEqual(defaultConfiguration().anchorAlarm, { phones: [] });
+  assert.equal(defaultConfiguration().deviceKeys, null);
+  assert.deepEqual(configurationFromV1({ version: 8 }).anchorAlarm, { phones: [] });
 });
