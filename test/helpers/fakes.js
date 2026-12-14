@@ -168,14 +168,16 @@ const LOOPBACK = Object.freeze({ name: 'test0', address: '127.0.0.1', family: 'I
 const MDNS_TIMING = Object.freeze({ probeWaitMs: 0, probeIntervalMs: 5, announceIntervalMs: 5, closeWaitMs: 100 });
 
 /**
- * Runtime options for a test: the local API on loopback, on a port of its
- * own, and the mDNS responder on a fake socket.
+ * Runtime options for a test: the local API and the watch port on
+ * loopback, each on a port of its own, and the mDNS responder on a fake
+ * socket.
  */
-function testRuntime({ env = {}, localApi = {}, mdns = {}, ...rest } = {}) {
+function testRuntime({ env = {}, localApi = {}, mdns = {}, watchPort = {}, ...rest } = {}) {
   return {
     env,
     localApi: { port: 0, addresses: () => [LOOPBACK], hostName: 'testhost', ...localApi },
     mdns: { createSocket: () => new FakeSocket(), addresses: () => [LOOPBACK], timing: MDNS_TIMING, ...mdns },
+    watchPort: { port: 0, addresses: () => [LOOPBACK], ...watchPort },
     ...rest,
   };
 }

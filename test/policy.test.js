@@ -294,3 +294,35 @@ test('nextWakeMs is the earliest thing due', () => {
   p.telemetryResult(404, 0, false, MIN, MID);
   assert.equal(p.nextWakeMs(MIN, 1), 61 * MIN);
 });
+
+test('a configuration wanted at once is fetched at once, a minute after the last at the soonest, and never before a retry\'s deadline, until one arrives', () => {
+  const p = started();
+  p.setIntervals(3600, 86400);
+  p.metadataResult(200, 1, 0, MID);
+  p.telemetryResult(204, 0, false, 0, MID);
+  assert.equal(p.configDue(30 * S), false);
+  p.configWanted();
+  assert.equal(p.configDue(59 * S), false, 'a minute after the last');
+  assert.equal(p.nextWakeMs(30 * S, 1), MIN, 'the loop wakes for it');
+  assert.equal(p.configDue(MIN), true);
+  p.configResult(200, 1, MIN, MID);
+  assert.equal(p.configDue(2 * MIN), false, 'once');
+  assert.equal(p.configDue(60 * MIN), false, 'then hourly again');
+  assert.equal(p.configDue(61 * MIN), true);
+
+  p.configWanted();
+  assert.equal(p.configDue(2 * MIN), true);
+  p.configResult(0, -1, 2 * MIN, MID); // no answer: a retry, in 30 s
+  assert.equal(p.configDue(2 * MIN + 59 * S), false, 'a minute after the last');
+  assert.equal(p.configDue(3 * MIN), true, 'still wanted');
+  p.configResult(200, 2, 3 * MIN, MID);
+  assert.equal(p.configDue(5 * MIN), false, 'no longer wanted once one arrived');
+});
+
+test('a configuration wanted while the Collector ID is refused waits for the hourly check', () => {
+  const p = started();
+  p.telemetryResult(401, 0, false, 0, MID);
+  p.configWanted();
+  assert.equal(p.configDue(10 * MIN), false);
+  assert.equal(p.configDue(60 * MIN), true);
+});

@@ -3,8 +3,9 @@
 /*
  * The anchor watch inside the whole plugin: started with the pairing,
  * fed by the delta input handler, resumed after a restart, ended with the
- * pairing, its alarm on the stereo. Saillogger is a fake server, and the
- * stereo, its renderer and SSDP stand-ins, all on loopback.
+ * pairing, its alarm on the stereo, its last check in the watch port's
+ * pings. Saillogger is a fake server, and the stereo, its renderer and
+ * SSDP stand-ins, all on loopback.
  */
 
 const test = require('node:test');
@@ -20,6 +21,7 @@ const { FakeApp, controlledClock, sleep, testRuntime, localGet } = require('./he
 const { loopbackOnly, FakeStereo, FakeSsdp, FakeRenderer, sourcesWith } = require('./helpers/fusion');
 const { tmpdir } = require('./helpers/tmp');
 const { EQUATOR, at, n2kFix } = require('./helpers/anchor');
+const { phone, connect, handshake } = require('./helpers/phone');
 
 loopbackOnly();
 
@@ -69,13 +71,16 @@ function writeLink(dir, { anchorOnly = false } = {}) {
 }
 
 /** The plugin on `dir`, the watch ticked by the test on `time`: { app, runtime, watch(), second(position) }. */
-function startPlugin(t, { mock, dir, app = new FakeApp({ dataDir: dir }), options = {}, time = controlledClock(), stereo = {} } = {}) {
+function startPlugin(t, {
+  mock, dir, app = new FakeApp({ dataDir: dir }), options = {}, time = controlledClock(), stereo = {}, watchPort = {},
+} = {}) {
   const runtime = new Runtime(app, options, testRuntime({
     env: { SAILLOGGER_API_URL: mock.url },
     pairing: { timing: { fastMs: 20, slowMs: 40, fastForMs: 200, windowMs: 3000, backoffMaxMs: 100, ackFirstMs: 20, ackMaxMs: 100, ackForMs: 2000 } },
     clock: time.clock,
     anchor: { autoTick: false },
     stereo,
+    watchPort,
   }));
   assert.equal(runtime.start(), true);
   t.after(() => runtime.stop());
@@ -371,4 +376,64 @@ test('a telemetry 403 while armed: the watch keeps judging', async (t) => {
   for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
   assert.equal(watch().judge.state(), 'dragging');
   await until(() => /Anchor watch: dragging\./.test(app.line.status || ''), 'the line');
+});
+
+test('the watch port\'s pings carry the time, and while a watch is on, its last check; unpaired, the watch ends before her phones are told', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  const mock = await saillogger(t, {
+    'GET /configuration': { status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, anchorAlarm: { phones: [owner.entry] } } },
+  });
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { runtime, watch, second } = startPlugin(t, { mock, dir, watchPort: { timing: { pingMs: 40 } } });
+  await until(() => runtime.parts.watchPort.port !== null && runtime.parts.settings.current.anchorAlarm.phones.length === 1, 'the watch port, and her phones');
+  const c = await connect(runtime.parts.watchPort.port);
+  assert.equal((await handshake(c, owner, { deviceKeyId: runtime.deviceKey.id })).answer.type, 'welcome');
+  const ping = async () => {
+    for (let line = await c.next(); line; line = await c.next()) {
+      if (line.type === 'ping') return line;
+    }
+    return null;
+  };
+  second(EQUATOR);
+  await ping(); // one may have been on its way
+  assert.deepEqual(await ping(), { type: 'ping', t: watch().clock.wallNow() }, 'no watch on');
+
+  fromApp(watch(), DROP);
+  second(EQUATOR);
+  const checkedAt = watch().toWall(watch().checkedMono);
+  assert.equal(typeof checkedAt, 'number');
+  await ping();
+  assert.deepEqual(await ping(), { type: 'ping', t: watch().clock.wallNow(), checkedAt });
+
+  const port = runtime.parts.watchPort;
+  let sessionsWhenEnded = null;
+  watch().on('stopping', () => { sessionsWhenEnded = port.sessions.length; });
+  runtime.session.onUnlinked(runtime.session);
+  await c.waitClosed();
+  assert.deepEqual(c.lines.at(-1), { type: 'stopping', reason: 'unpaired' });
+  assert.equal(sessionsWhenEnded, 1, 'the watch ended while the session was still open');
+});
+
+test('on a clock it does not trust, the watch port\'s pings still carry the watch\'s last check, counted on the same clock as their time', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  const mock = await saillogger(t, {
+    'GET /configuration': { status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, anchorAlarm: { phones: [owner.entry] } } },
+  });
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const time = controlledClock(Date.UTC(2020, 0, 1)); // before any time the plugin trusts, and no GNSS time
+  const { runtime, watch, second } = startPlugin(t, { mock, dir, time, watchPort: { timing: { pingMs: 40 } } });
+  await until(() => runtime.parts.watchPort.port !== null && runtime.parts.settings.current.anchorAlarm.phones.length === 1, 'the watch port, and her phones');
+  assert.equal(watch().clock.wallNow(), null, 'no time to trust');
+  const c = await connect(runtime.parts.watchPort.port);
+  assert.equal((await handshake(c, owner, { deviceKeyId: runtime.deviceKey.id })).answer.type, 'welcome');
+  fromApp(watch(), DROP);
+  second(EQUATOR);
+  time.time.advance(5000); // the last check, 5 s ago
+  const pings = c.lines.length;
+  await until(() => c.lines.slice(pings).filter((line) => line.type === 'ping').length >= 2, 'pings');
+  const ping = c.lines.slice(pings).filter((line) => line.type === 'ping')[1];
+  assert.ok(Math.abs(ping.t - Date.now()) < 5000, 'the system\'s time');
+  assert.equal(ping.t - ping.checkedAt, 5000);
 });
