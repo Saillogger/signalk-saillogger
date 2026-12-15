@@ -1,0 +1,355 @@
+'use strict';
+
+/*
+ * What goes over the watch port's sessions, through real sessions with the
+ * paired plugin: the state, the alarms, the commands and their results.
+ * The watch is ticked by the test, its stereo one that records what it is
+ * told; Saillogger is a fake server.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { Runtime } = require('../lib/runtime');
+const { LinkFile, newLink, LINK_FILE } = require('../lib/pairing/link-file');
+const { fakeServer } = require('./helpers/fake-server');
+const { FakeApp, controlledClock, sleep, testRuntime } = require('./helpers/fakes');
+const { tmpdir } = require('./helpers/tmp');
+const { EQUATOR, at, n2kFix, recordingStereo } = require('./helpers/anchor');
+const { phone, connect, handshake } = require('./helpers/phone');
+
+const SERVER_TIME = 1765000000000;
+const A = 'can0.receiver-a';
+const COMMANDS = ['drop', 'adjust', 'weigh', 'silence', 'settings', 'test'];
+const OWNER = phone({ role: 'owner', member: '7' });
+const CREW = phone({ member: '4821' });
+const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
+
+async function until(predicate, what, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (predicate()) return;
+    await sleep(5);
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+/**
+ * The paired plugin, her phones OWNER and CREW, its watch ticked by the
+ * test on a controlled clock, with a recording stereo: { app, runtime,
+ * stereo, watch(), second(position), open(who, options) }.
+ */
+async function startPlugin(t, { watchPort = {} } = {}) {
+  const mock = fakeServer({
+    'GET /configuration': {
+      status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, anchorAlarm: { phones: [OWNER.entry, CREW.entry] } },
+    },
+    'POST /metadata': { status: 200 },
+    'POST /telemetry': { status: 204 },
+  });
+  const url = await mock.listen();
+  t.after(() => mock.close());
+  const dir = tmpdir(t);
+  new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source: 'app', collectorId: 'TESTCOLLECTOR1234X', anchorOnly: true, label: 'Test Boat' }));
+  const app = new FakeApp({ dataDir: dir });
+  const time = controlledClock();
+  const stereo = recordingStereo();
+  const runtime = new Runtime(app, {}, testRuntime({
+    env: { SAILLOGGER_API_URL: url }, clock: time.clock, anchor: { autoTick: false, stereo }, watchPort,
+  }));
+  assert.equal(runtime.start(), true);
+  t.after(() => runtime.stop());
+  await until(() => runtime.parts.watchPort && runtime.parts.watchPort.port !== null &&
+    runtime.parts.settings.current.anchorAlarm.phones.length === 2, 'the watch port, and her phones');
+  const watch = () => runtime.parts.watch;
+  const second = (position = null) => {
+    time.time.advance(1000);
+    if (position) app.pushDelta(n2kFix(A, position));
+    watch().tick();
+  };
+  /** A session of `who`'s, once welcomed: the connection, with its welcome. */
+  const open = async (who, { extension = false } = {}) => {
+    const c = await connect(runtime.parts.watchPort.port);
+    const { answer } = await handshake(c, who, { deviceKeyId: runtime.deviceKey.id, extension });
+    assert.equal(answer.type, 'welcome', JSON.stringify(answer));
+    c.welcome = answer;
+    return c;
+  };
+  return { app, runtime, stereo, watch, second, open };
+}
+
+let syncs = 0;
+/** Sends `c` a command refused as invalid, a weigh naming no watch, and waits for its result: everything sent before it has been taken. */
+async function sync(c) {
+  const id = `sync${++syncs}`;
+  c.send({ type: 'weigh', id });
+  await until(() => c.lines.some((line) => line.id === id), 'in step');
+  c.read = c.lines.length;
+}
+
+/** The result of command `id` on `c`, once it comes. */
+async function resultOf(c, id) {
+  await until(() => c.lines.some((line) => line.type === 'result' && line.id === id), `the result of ${id}`);
+  return c.lines.find((line) => line.type === 'result' && line.id === id);
+}
+
+/** Sends `message` on `c`: its result. */
+async function ask(c, message) {
+  const from = c.lines.length;
+  c.send(message);
+  await until(() => c.lines.slice(from).some((line) => line.type === 'result'), `an answer to ${JSON.stringify(message)}`);
+  return c.lines.slice(from).find((line) => line.type === 'result');
+}
+
+const brief = (line) => [line.type, line.action || line.status || null];
+
+/** An app session of `who`'s, its first state taken. */
+async function openApp(plugin, who) {
+  const c = await plugin.open(who);
+  assert.equal((await c.next()).type, 'state');
+  return c;
+}
+
+/** Drops at EQUATOR, and drags 45 m out until a drag sounds: its incident. */
+function dragging({ watch, second }) {
+  watch().execute({ id: 'd1', ...DROP });
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  assert.equal(watch().judge.state(), 'dragging');
+  return watch().state().anchor.incidents[0];
+}
+
+test('an app session: welcome with the six commands, then the state; an extension: no commands, and no state', async (t) => {
+  const { open, watch } = await startPlugin(t);
+  const app = await open(OWNER);
+  assert.deepEqual(app.welcome, { type: 'welcome', member: '7', role: 'owner', commands: COMMANDS });
+  const state = await app.next();
+  assert.deepEqual(state, {
+    type: 'state', anchor: null, channels: { stereo: 'ready', phones: 0 }, boat: {}, settings: { stereo: { on: true, volume: 14 } },
+  });
+  assert.deepEqual(state, watch().state());
+  const crew = await open(CREW);
+  assert.deepEqual(crew.welcome.commands, COMMANDS, 'every member may send them all');
+  const extension = await open(OWNER, { extension: true });
+  assert.deepEqual(extension.welcome, { type: 'welcome', member: '7', role: 'owner', commands: [] });
+  await sleep(100);
+  assert.deepEqual(extension.lines.slice(2), []);
+});
+
+test('the state again when it changes, looked at each tick, on every app session; the phones counted from extensions with alerts on', async (t) => {
+  const { open, second, runtime } = await startPlugin(t);
+  const owner = await open(OWNER);
+  const crew = await open(CREW);
+  const both = async (check) => {
+    for (const c of [owner, crew]) check(await c.next());
+  };
+  await both((state) => assert.equal(state.type, 'state'));
+  second();
+  await sleep(100);
+  assert.deepEqual([owner.lines.length, crew.lines.length], [owner.read, crew.read], 'nothing changed: nothing sent');
+  second(EQUATOR);
+  await both((state) => assert.deepEqual(state.boat, { position: EQUATOR }));
+  const ownerExtension = await open(OWNER, { extension: true });
+  second();
+  await both((state) => assert.deepEqual(state.channels, { stereo: 'ready', phones: 1 }));
+  const crewExtension = await open(CREW, { extension: true });
+  second();
+  await both((state) => assert.equal(state.channels.phones, 2));
+  crewExtension.send({ type: 'phone', phone: 'Tom\'s iPhone', alerts: false });
+  const crewSession = () => runtime.parts.watchPort.sessions.find((s) => s.kind === 'extension' && s.keyId === CREW.entry.keyId);
+  await until(() => crewSession().alerts === false, 'alerts off');
+  second();
+  await both((state) => assert.equal(state.channels.phones, 1, 'alerts off'));
+  ownerExtension.socket.destroy();
+  await until(() => runtime.parts.watchPort.sessions.length === 3, 'the extension gone');
+  second();
+  await both((state) => assert.equal(state.channels.phones, 0));
+  assert.ok([...ownerExtension.lines, ...crewExtension.lines].every((line) => line.type !== 'state'), 'never on an extension');
+});
+
+test('a command applied: its alarms, then the state on every app session, then its result; refused: its result alone', async (t) => {
+  const plugin = await startPlugin(t);
+  const { open, second } = plugin;
+  const owner = await open(OWNER);
+  const crew = await open(CREW);
+  const extension = await open(OWNER, { extension: true });
+  assert.deepEqual(await ask(owner, { id: 'c0', ...DROP, radius: 5 }), { type: 'result', id: 'c0', status: 'refused', reason: 'out_of_range' });
+  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['result', 'refused']], 'refused: no state');
+
+  second(EQUATOR);
+  await sync(owner);
+  assert.deepEqual(await ask(owner, { type: 'drop', id: 'c1', radius: 30 }), { type: 'result', id: 'c1', status: 'applied' });
+  const [state, result] = owner.lines.slice(-2);
+  assert.deepEqual([state.type, state.anchor.state, state.anchor.revision, result.id], ['state', 'acquiring', 1, 'c1']);
+  await until(() => crew.lines.some((line) => line.type === 'state' && line.anchor), 'the state on the crew\'s session');
+  assert.deepEqual(crew.lines.at(-1), state);
+
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  const incident = plugin.watch().state().anchor.incidents[0];
+  await sync(owner);
+  assert.deepEqual(await ask(owner, { type: 'silence', id: 'c2', incidents: [{ id: incident.id, sounding: 1 }] }),
+    { type: 'result', id: 'c2', status: 'applied' });
+  const lines = owner.lines.slice(-3);
+  assert.deepEqual(lines.map(brief), [['alarm', 'silenced'], ['state', null], ['result', 'applied']]);
+  assert.deepEqual(lines[0], {
+    type: 'alarm', action: 'silenced', incident: { id: incident.id, kind: 'drag', sounding: 1, silence: { left: 300, member: '7', name: 'Ayşe\'s iPhone' } },
+    range: 45, radius: 30,
+  });
+  assert.deepEqual([lines[1].anchor.silenced, lines[1].anchor.silenceLeft], [true, 300]);
+  await until(() => crew.lines.at(-1).type === 'state' && crew.lines.at(-2).action === 'silenced', 'the alarm and the state on the crew\'s session');
+  assert.deepEqual(crew.lines.slice(-2), lines.slice(0, 2));
+  await until(() => extension.lines.at(-1).action === 'silenced', 'the alarm on the extension');
+  assert.ok(extension.lines.every((line) => line.type !== 'state' && line.type !== 'result'));
+
+  assert.deepEqual(await ask(owner, { type: 'silence', id: 'c3', incidents: [{ id: incident.id, sounding: 2 }] }),
+    { type: 'result', id: 'c3', status: 'refused', reason: 'alarm_changed' });
+  assert.deepEqual(owner.lines.slice(-2).map(brief), [['result', 'applied'], ['result', 'refused']]);
+});
+
+test('an id sent again: the same answer, refusals too, nothing run twice; an id that is not an Id: invalid, with id null; a type it does not know: no answer', async (t) => {
+  const { open, watch, second } = await startPlugin(t);
+  const owner = await open(OWNER);
+  const refused = (id, reason) => ({ type: 'result', id, status: 'refused', reason });
+  assert.deepEqual(await ask(owner, { ...DROP, id: 'c1', radius: 5 }), refused('c1', 'out_of_range'));
+  assert.deepEqual(await ask(owner, { ...DROP, id: 'c1' }), refused('c1', 'out_of_range'), 'the same id: the same answer');
+  for (const id of [undefined, null, '', 'x'.repeat(65), 'é', 7, { id: 'c2' }]) {
+    assert.deepEqual(await ask(owner, { ...DROP, id }), refused(null, 'invalid'), JSON.stringify(id));
+  }
+  const from = owner.lines.length;
+  for (const type of ['anchor.set', 'hello', 'auth', 'state', 'result', 'ping', 'Drop', undefined]) owner.send({ ...DROP, type, id: `u-${type}` });
+  owner.send({ type: 'hint' });
+  assert.deepEqual(await ask(owner, { ...DROP, id: 'c1' }), refused('c1', 'out_of_range'), 'the next answer is to a command');
+  assert.deepEqual(owner.lines.slice(from).filter((line) => line.type === 'result' && line.id !== 'c1'), [], 'none to the others');
+  assert.equal(watch().armed, false, 'nothing ran');
+  assert.deepEqual(await ask(owner, { ...DROP, id: 'c2' }), { type: 'result', id: 'c2', status: 'applied' });
+  const { watchId } = watch().record;
+  second();
+  assert.deepEqual(await ask(owner, { ...DROP, id: 'c2' }), { type: 'result', id: 'c2', status: 'applied' }, 'sent again');
+  assert.equal(watch().record.watchId, watchId, 'not dropped again');
+  assert.deepEqual(await ask(owner, { ...DROP, id: 'c3' }), refused('c3', 'already_armed'));
+  const again = await open(OWNER);
+  assert.deepEqual(await ask(again, { ...DROP, id: 'c3' }), refused('c3', 'already_armed'), 'on a session of its own');
+});
+
+test('an extension, after welcome: the latest alarm of each incident that sounds, the oldest first, before any ping; its commands not taken', async (t) => {
+  const plugin = await startPlugin(t, { watchPort: { timing: { pingMs: 60 } } });
+  const { open, second, watch } = plugin;
+  const drag = dragging(plugin);
+  watch().execute({ id: 'c1', type: 'silence', incidents: [{ id: drag.id, sounding: 1 }] }, {});
+  for (let i = 0; i < 60; i++) second();
+  const lost = watch().state().anchor.incidents[1];
+  assert.equal(lost.kind, 'position_lost');
+  /** What an extension gets between its welcome and its first ping. */
+  const replay = async () => {
+    const c = await open(OWNER, { extension: true });
+    await until(() => c.lines.some((line) => line.type === 'ping'), 'a ping');
+    return c.lines.slice(2, c.lines.findIndex((line) => line.type === 'ping'));
+  };
+  const lostRaised = { type: 'alarm', action: 'raised', incident: { id: lost.id, kind: 'position_lost', sounding: 1 }, radius: 30 };
+  assert.deepEqual(await replay(), [lostRaised], 'the drag silenced: left out');
+
+  for (let i = 0; i < 240; i++) second();
+  const dragResounded = { type: 'alarm', action: 'resounded', incident: { id: drag.id, kind: 'drag', sounding: 2 }, radius: 30 };
+  assert.deepEqual(await replay(), [dragResounded, lostRaised], 'its silence over: the drag first, raised first');
+
+  const extension = await open(OWNER, { extension: true });
+  extension.send({ type: 'weigh', id: 'e1', watchId: watch().record.watchId });
+  extension.send({ type: 'nothing' });
+  await sleep(150);
+  assert.equal(watch().armed, true, 'not weighed');
+  assert.ok(extension.lines.every((line) => line.type !== 'result'), 'not answered');
+
+  watch().execute({ id: 'c2', type: 'weigh', watchId: watch().record.watchId });
+  assert.deepEqual(await replay(), [], 'ended: forgotten');
+});
+
+test('a test of the phone: a test alarm on this phone\'s sessions only, then the state and its result; not_listening, and nothing sent, without its extension', async (t) => {
+  const { open } = await startPlugin(t);
+  const owner = await open(OWNER);
+  const ownerExtension = await open(OWNER, { extension: true });
+  const crew = await open(CREW);
+  assert.deepEqual(await ask(crew, { type: 'test', id: 'p1', channel: 'phone' }), { type: 'result', id: 'p1', status: 'refused', reason: 'not_listening' });
+  assert.deepEqual(await ask(owner, { type: 'test', id: 'p2', channel: 'phone' }), { type: 'result', id: 'p2', status: 'applied' });
+  assert.deepEqual(owner.lines.slice(-3).map(brief), [['alarm', 'test'], ['state', null], ['result', 'applied']]);
+  assert.deepEqual(owner.lines.at(-3), { type: 'alarm', action: 'test' });
+  await until(() => ownerExtension.lines.length === 3, 'the test on the extension');
+  assert.deepEqual(ownerExtension.lines[2], { type: 'alarm', action: 'test' });
+  await sync(crew);
+  await sleep(100);
+  assert.ok(crew.lines.every((line) => line.type !== 'alarm'), 'not on another phone');
+  assert.equal(ownerExtension.lines.length, 3);
+  assert.deepEqual(await ask(owner, { type: 'test', id: 'p3', channel: 'plotter' }), { type: 'result', id: 'p3', status: 'refused', reason: 'invalid' });
+});
+
+test('a test of the stereo: answered once it confirms, on every open session that sent its id, run once', async (t) => {
+  const { open, second, stereo } = await startPlugin(t);
+  const first = await open(OWNER);
+  const crew = await open(CREW);
+  first.send({ type: 'test', id: 't1', channel: 'stereo' });
+  await sync(first);
+  assert.deepEqual(stereo.calls, [['take', { on: true, volume: 14 }]]);
+  crew.send({ type: 'test', id: 't1', channel: 'stereo' });
+  await sync(crew);
+  const again = await open(OWNER); // the first session replaced, as when the phone comes back
+  again.send({ type: 'test', id: 't1', channel: 'stereo' });
+  await sync(again);
+  assert.deepEqual(await ask(crew, { type: 'test', id: 't2', channel: 'stereo' }), { type: 'result', id: 't2', status: 'refused', reason: 'busy' });
+  second();
+  await sleep(100);
+  assert.ok([first, crew, again].every((c) => !c.lines.some((line) => line.id === 't1')), 'not confirmed yet');
+
+  stereo.playing = 'sounding';
+  second();
+  for (const c of [crew, again]) {
+    assert.deepEqual(await resultOf(c, 't1'), { type: 'result', id: 't1', status: 'applied' });
+    const [state, result] = c.lines.slice(-2);
+    assert.deepEqual([state.type, state.channels.stereo, result.id], ['state', 'sounding', 't1']);
+  }
+  assert.equal(stereo.calls.length, 1, 'run once');
+  assert.deepEqual(first.lines.at(-1), { type: 'refused', reason: 'replaced' });
+  assert.ok(!first.lines.some((line) => line.id === 't1'), 'the session replaced: nothing');
+  assert.deepEqual(await ask(again, { type: 'test', id: 't1', channel: 'stereo' }), { type: 'result', id: 't1', status: 'applied' }, 'the answer kept');
+});
+
+test('a stop while a test of the stereo waits: no answer, only stopping', async (t) => {
+  const { open, runtime } = await startPlugin(t);
+  const owner = await open(OWNER);
+  owner.send({ type: 'test', id: 't1', channel: 'stereo' });
+  await sync(owner);
+  await runtime.stop();
+  await owner.waitClosed();
+  assert.deepEqual(owner.lines.at(-1), { type: 'stopping', reason: 'restart' });
+  assert.ok(!owner.lines.some((line) => line.id === 't1'));
+});
+
+test('stopping: what sounds ends, on every session, before stopping: restart, or unpaired when Saillogger ended the pairing', async (t) => {
+  for (const reason of ['restart', 'unpaired']) {
+    const plugin = await startPlugin(t);
+    const drag = dragging(plugin);
+    const app = await openApp(plugin, OWNER);
+    const extension = await plugin.open(OWNER, { extension: true });
+    const stopped = reason === 'restart' ? plugin.runtime.stop() : plugin.runtime.session.onUnlinked(plugin.runtime.session);
+    await app.waitClosed();
+    await extension.waitClosed();
+    await stopped;
+    const ended = { type: 'alarm', action: 'ended', incident: { id: drag.id, kind: 'drag', sounding: 1 }, reason, range: 45, radius: 30 };
+    for (const c of [app, extension]) assert.deepEqual(c.lines.slice(-2), [ended, { type: 'stopping', reason }], reason);
+  }
+});
+
+test('the watch never puts anything into Signal K: not as it drops, drags, is silenced, set, tested or weighed', async (t) => {
+  const plugin = await startPlugin(t);
+  const { app, open, second, watch } = plugin;
+  const owner = await open(OWNER);
+  await open(OWNER, { extension: true });
+  second(EQUATOR);
+  assert.equal((await ask(owner, { type: 'drop', id: 'c1', radius: 30 })).status, 'applied');
+  for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
+  const [incident] = watch().state().anchor.incidents;
+  assert.equal((await ask(owner, { type: 'silence', id: 'c2', incidents: [{ id: incident.id, sounding: 1 }] })).status, 'applied');
+  assert.equal((await ask(owner, { type: 'settings', id: 'c3', stereo: { volume: 18 } })).status, 'applied');
+  assert.equal((await ask(owner, { type: 'adjust', id: 'c4', watchId: watch().record.watchId, revision: 1, radius: 60 })).status, 'applied');
+  assert.equal((await ask(owner, { type: 'test', id: 'c5', channel: 'phone' })).status, 'applied');
+  for (let i = 0; i < 60; i++) second();
+  assert.equal((await ask(owner, { type: 'weigh', id: 'c6', watchId: watch().record.watchId })).status, 'applied');
+  assert.deepEqual(app.handled, []);
+});

@@ -1364,10 +1364,11 @@ test('her phones from the configuration open sessions, also after a restart with
   assert.equal(keyIdOf(c.socket.getPeerX509Certificate().publicKey), first.runtime.deviceKey.id, 'the device key\'s certificate');
   const { hello, answer } = await handshake(c, owner, { deviceKeyId: first.runtime.deviceKey.id });
   assert.equal(hello.kind, 'plugin');
-  assert.deepEqual(answer, { type: 'welcome', member: '7', role: 'owner', commands: [] });
+  assert.deepEqual(answer, { type: 'welcome', member: '7', role: 'owner', commands: ['drop', 'adjust', 'weigh', 'silence', 'settings', 'test'] });
+  assert.equal((await c.next()).type, 'state', 'then the state');
   await first.runtime.stop();
-  assert.deepEqual(await c.next(), { type: 'stopping', reason: 'restart' });
   await c.waitClosed();
+  assert.deepEqual(c.lines.at(-1), { type: 'stopping', reason: 'restart' });
 
   configuration = { status: 503 };
   const second = await startPlugin(t, { mock, dir });
@@ -1398,7 +1399,7 @@ test('a phone her list does not have is refused, and has her configuration fetch
   assert.deepEqual(await tryAs(crew), { type: 'refused', reason: 'unauthorized' });
   await until(() => runtime.parts.settings.current.anchorAlarm.phones.length === 2, 'her configuration, fetched again');
   assert.equal(sent(mock, '/configuration').length, 2);
-  assert.deepEqual(await tryAs(crew), { type: 'welcome', member: '4821', role: 'crew', commands: [] });
+  assert.deepEqual(await tryAs(crew), { type: 'welcome', member: '4821', role: 'crew', commands: ['drop', 'adjust', 'weigh', 'silence', 'settings', 'test'] });
 
   // The owner's phone is removed: its session closes with the next configuration.
   const c = await connect(port);

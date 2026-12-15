@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const geo = require('../lib/anchor/geo');
-const { Judge, insideBy } = require('../lib/anchor/judge');
+const { Judge, insideBy, randomId } = require('../lib/anchor/judge');
 const { EQUATOR, at } = require('./helpers/anchor');
 
 /** A judge with a watch at EQUATOR, and a tick with a sample `meters` east of the anchor (or none). */
@@ -35,7 +35,6 @@ test('a drop: acquiring until the first median, then holding', () => {
   tick(3000, 20);
   assert.equal(judge.state(), 'holding');
   assert.ok(Math.abs(judge.distance() - 20) < 1e-6);
-  assert.ok(Math.abs(judge.newest().distance - 20) < 1e-6);
 });
 
 test('a median exactly at the radius is not outside', () => {
@@ -128,13 +127,13 @@ test('a move or a new radius during the dwell starts it again; a move starts the
 
   const move = setup({ radius: 30 });
   move.run(1, 8, 50);
-  assert.ok(move.judge.furthest.distance > 49);
+  assert.ok(move.judge.furthest > 49);
   move.judge.adjust(8000, { anchor: at(EQUATOR, 5) });
   assert.equal(move.judge.furthest, null);
   assert.equal(move.judge.state(), 'holding');
   assert.ok(Math.abs(move.judge.distance() - 45) < 1e-6, 'the last median measured from the new anchor');
   assert.deepEqual(brief(move.run(9, 19, 50)), [[19, 'raised', 'I1', 1]]);
-  assert.ok(Math.abs(move.judge.furthest.distance - 45) < 1e-6);
+  assert.ok(Math.abs(move.judge.furthest - 45) < 1e-6);
 });
 
 test('the furthest is the largest median, kept through a new radius', () => {
@@ -142,16 +141,15 @@ test('the furthest is the largest median, kept through a new radius', () => {
   run(1, 3, 20);
   tick(4000, 99); // one spike: the median stays 20
   tick(5000, 21);
-  assert.ok(Math.abs(judge.furthest.distance - 21) < 1e-6);
-  assert.equal(judge.furthest.t, 5000);
+  assert.ok(Math.abs(judge.furthest - 21) < 1e-6);
   judge.adjust(6000, { radius: 50 });
-  assert.ok(Math.abs(judge.furthest.distance - 21) < 1e-6);
+  assert.ok(Math.abs(judge.furthest - 21) < 1e-6);
 });
 
 test('a move during a silence: the early resound is measured from the baseline as it is from the new anchor', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 13, 50); // raised at 13
-  const [silenced] = judge.silence(13000, 'all', { via: 'app' });
+  const [silenced] = judge.silence(13000, [{ id: 'I1' }], { member: 'M' });
   assert.equal(silenced.action, 'silenced');
   // The baseline is 50 m out; the margin is 20 m. The anchor moves 10 m out: the baseline is 40 m away.
   judge.adjust(14000, { anchor: at(EQUATOR, 10) });
@@ -180,26 +178,25 @@ test('silencing an incident whose condition has cleared ends it, keeping who', (
   run(1, 13, 50);
   assert.deepEqual(brief(run(14, 35, 10)), [[35, 'cleared', 'I1', 1]], 'inside from the median at 15 s');
   assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 1 }]), { ok: true });
-  const [ended] = judge.silence(36000, [{ id: 'I1', sounding: 1 }], { via: 'app', member: 'M' });
-  assert.equal(ended.action, 'ended');
-  assert.equal(ended.reason, 'silenced');
-  assert.deepEqual(ended.by, { via: 'app', member: 'M' });
-  assert.deepEqual(ended.cleared, { at: 35000, after: 22000 });
-  assert.equal(ended.id, 'I1.3');
+  const events = judge.silence(36000, [{ id: 'I1', sounding: 1 }], { member: 'M', name: 'P' });
+  assert.deepEqual(events, [{
+    action: 'ended', incident: 'I1', kind: 'drag', sounding: 1, at: 36000, reason: 'silenced', by: { member: 'M', name: 'P' },
+  }]);
   assert.deepEqual(judge.incidents(36000), []);
+  assert.equal(judge.sounding(), false);
   assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 1 }]), { ok: true }, 'ended at that count: done');
   assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 2 }]), { ok: false, reason: 'alarm_changed' });
-  assert.deepEqual(judge.checkSilence('all'), { ok: false, reason: 'not_sounding' });
 });
 
 test('a condition that clears while silenced ends the incident, once', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 13, 50);
-  judge.silence(13000, 'all', null);
+  judge.silence(13000, [{ id: 'I1' }], { member: 'M' });
   const events = run(14, 40, 10);
   assert.deepEqual(brief(events), [[35, 'ended', 'I1', 1]]);
   assert.equal(events[0].reason, 'cleared');
-  assert.deepEqual(events[0].cleared, { at: 35000, after: 22000 });
+  assert.equal(events[0].by, undefined, 'nobody ended it');
+  assert.deepEqual(events[0].silenced, { until: 313000, by: { member: 'M' } }, 'as it was when it ended');
 });
 
 test('GPS lost silenced: it sounds again only when the silence runs out', () => {
@@ -218,7 +215,7 @@ test('recovery exactly when the silence runs out: the incident ends without soun
   const { run, tick, judge } = setup({ radius: 30 });
   run(1, 3, 20);
   run(4, 63, null);
-  judge.silence(63000, 'all', null);
+  judge.silence(63000, [{ id: 'I1' }], null);
   run(64, 360, null);
   tick(361000, 20);
   const events = tick(362000, 20).map((e) => ({ s: 362, ...e }));
@@ -235,19 +232,24 @@ test('the silence guard: each named incident must sound, or be silenced or ended
   assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 1 }, { id: 'I2', sounding: 1 }]), { ok: true });
   assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 2 }]), { ok: false, reason: 'alarm_changed' });
   assert.deepEqual(judge.checkSilence([{ id: 'nope', sounding: 1 }]), { ok: false, reason: 'alarm_changed' });
-  const events = judge.silence(73000, [{ id: 'I2', sounding: 1 }], { via: 'app' });
+  const events = judge.silence(73000, [{ id: 'I2', sounding: 1 }], { member: 'M' });
   assert.deepEqual(events.map((e) => [e.action, e.incident]), [['silenced', 'I2']]);
+  assert.equal(judge.sounding(), true, 'I1 still sounds');
   assert.deepEqual(judge.checkSilence([{ id: 'I2', sounding: 1 }, { id: 'I1', sounding: 1 }]), { ok: true }, 'done and match');
   assert.deepEqual(judge.silence(73000, [{ id: 'I2', sounding: 1 }], null), [], 'done: nothing to do');
-  const all = judge.silence(73000, 'all', { via: 'plotter' });
-  assert.deepEqual(all.map((e) => [e.action, e.incident]), [['silenced', 'I1']]);
-  assert.deepEqual(judge.checkSilence('all'), { ok: false, reason: 'not_sounding' });
+  const again = judge.silence(74000, [{ id: 'I2', sounding: 1 }, { id: 'I1', sounding: 1 }], { member: 'N' });
+  assert.deepEqual(again.map((e) => [e.action, e.incident]), [['silenced', 'I1']], 'a second silence changes nothing');
+  assert.deepEqual(judge.incidents(74000).map((i) => [i.id, i.silenced]), [
+    ['I1', { left: 300, by: { member: 'N' } }],
+    ['I2', { left: 299, by: { member: 'M' } }],
+  ]);
+  assert.equal(judge.sounding(), false);
 });
 
 test('a new incident sounds at once, through another\'s silence', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 13, 50);
-  judge.silence(13000, 'all', null);
+  judge.silence(13000, [{ id: 'I1' }], null);
   assert.deepEqual(brief(run(14, 73, null)), [[73, 'raised', 'I2', 1]]);
   assert.deepEqual(judge.incidents(73000).map((i) => [i.id, i.audible]), [['I1', false], ['I2', true]]);
 });
@@ -256,27 +258,46 @@ test('weighing ends every incident and disarms; a disarmed judge does nothing', 
   const { run, judge, tick } = setup({ radius: 30 });
   run(1, 13, 50);
   run(14, 73, null);
-  const events = judge.weigh(74000, { via: 'app' });
-  assert.deepEqual(events.map((e) => [e.action, e.incident, e.reason]), [['ended', 'I1', 'weighed'], ['ended', 'I2', 'weighed']]);
+  const events = judge.weigh(74000, { member: 'M' });
+  assert.deepEqual(events.map((e) => [e.action, e.incident, e.reason, e.by]), [['ended', 'I1', 'weighed', { member: 'M' }], ['ended', 'I2', 'weighed', { member: 'M' }]]);
   assert.equal(judge.state(), 'disarmed');
   assert.deepEqual(tick(200000, null), []);
   assert.equal(judge.distance(), null);
   assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 1 }]), { ok: true }, 'ended at that count');
 });
 
-test('event ids count each incident\'s transitions', () => {
+test('an incident\'s events: what happened, to which, at what count, and its silence while it has one', () => {
   const { run, judge } = setup({ radius: 30 });
   const raised = run(1, 13, 50);
-  const silenced = judge.silence(13000, 'all', null);
+  const silenced = judge.silence(13000, [{ id: 'I1' }], { member: 'M' });
   const resounded = run(14, 313, 50);
-  assert.deepEqual([...raised, ...silenced, ...resounded].map((e) => e.id), ['I1.1', 'I1.2', 'I1.3']);
+  const strip = ({ s, ...e }) => e;
+  assert.deepEqual([...raised, ...silenced, ...resounded].map(strip), [
+    { action: 'raised', incident: 'I1', kind: 'drag', sounding: 1, at: 13000 },
+    { action: 'silenced', incident: 'I1', kind: 'drag', sounding: 1, at: 13000, by: { member: 'M' }, silenced: { until: 313000, by: { member: 'M' } } },
+    { action: 'resounded', incident: 'I1', kind: 'drag', sounding: 2, at: 313000 },
+  ]);
+});
+
+test('ids: 16 random bytes, in base64url', () => {
+  const ids = new Set(Array.from({ length: 100 }, () => randomId()));
+  assert.equal(ids.size, 100);
+  for (const id of ids) {
+    assert.match(id, /^[A-Za-z0-9_-]{22}$/);
+    assert.equal(Buffer.from(id, 'base64url').length, 16);
+  }
+  const judge = new Judge();
+  judge.drop(0, { anchor: EQUATOR, radius: 30 });
+  let raised = [];
+  for (let s = 1; s <= 60 && !raised.length; s++) raised = judge.tick(s * 1000, null);
+  assert.match(raised[0].incident, /^[A-Za-z0-9_-]{22}$/, 'an incident\'s, by default');
 });
 
 test('a resume keeps the circle and the furthest, acquiring with 60 s to find a median', () => {
   const judge = new Judge({ newId: () => 'R1' });
-  judge.resume(5000, { anchor: EQUATOR, radius: 30, furthest: { distance: 25, t: null, at: 1000 } });
+  judge.resume(5000, { anchor: EQUATOR, radius: 30, furthest: 25 });
   assert.equal(judge.state(), 'acquiring');
-  assert.equal(judge.furthest.distance, 25);
+  assert.equal(judge.furthest, 25);
   assert.deepEqual(judge.incidents(5000), []);
   assert.deepEqual(judge.tick(64999, null), []);
   assert.deepEqual(judge.tick(65000, null).map((e) => [e.action, e.kind]), [['raised', 'position_lost']]);

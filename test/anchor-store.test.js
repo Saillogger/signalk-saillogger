@@ -10,19 +10,15 @@ const { tmpdir } = require('./helpers/tmp');
 const { EQUATOR } = require('./helpers/anchor');
 
 const WATCH = {
-  watchId: 'W1',
+  watchId: 'MKiJMmCVB4jDANAO7c6JP_',
   revision: 2,
   anchor: { ...EQUATOR },
-  placed: 'bow',
   radius: 40,
-  droppedAt: 1000,
-  changedAt: 2000,
-  by: { via: 'app', member: 'M' },
-  furthest: { distance: 31.5, at: 1500 },
+  furthest: 31.5,
 };
 
 function data(extra = {}) {
-  return { watch: WATCH, settings: { stereo: { on: false, high: 20 } }, ...extra };
+  return { watch: WATCH, settings: { stereo: { on: false, volume: 20 } }, ...extra };
 }
 
 function write(store, value) {
@@ -88,9 +84,10 @@ test('what is read back is checked field by field', (t) => {
     ...['', '../W1', 'W1/x', 'W 1', 'x'.repeat(65), 7].map((watchId) => ({ watchId })),
   ];
   for (const fields of bad) assert.throws(() => loads({ ...WATCH, ...fields }), Error, JSON.stringify(fields));
-  const odd = loads({ ...WATCH, placed: 'sideways', furthest: { distance: 'far' }, by: 'someone' });
-  assert.equal(odd.watch.placed, 'chart');
-  assert.equal(odd.watch.furthest, null);
-  assert.equal(odd.watch.by, null);
+  for (const furthest of [-1, 'far', { distance: 31.5 }, undefined]) {
+    assert.equal(loads({ ...WATCH, furthest }).watch.furthest, null, JSON.stringify(furthest));
+  }
+  const odd = loads({ ...WATCH, placed: 'bow', by: 'someone' });
+  assert.deepEqual(odd.watch, WATCH, 'what a watch does not have is left out');
   assert.deepEqual(odd.settings, defaults());
 });

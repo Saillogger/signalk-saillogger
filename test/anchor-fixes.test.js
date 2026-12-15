@@ -236,7 +236,7 @@ test('at most 16 receivers; the stalest is forgotten after 10 minutes, never the
   assert.deepEqual([...fixes._sources.keys()], ['r00']);
 });
 
-test('readings: replayed values have no age, null takes a value away, and a drop here at the bow needs a fresh heading', () => {
+test('readings: replayed values have no age, null takes a value away, and a drop here at the bow needs a fresh heading, the boat one under a minute old', () => {
   const clock = manualClock();
   const readings = new Readings({ now: clock.now });
   const put = (path, value, replay = false) => readings.handleDelta(
@@ -254,10 +254,15 @@ test('readings: replayed values have no age, null takes a value away, and a drop
   assert.equal(readings.heading(), null, 'never magnetic alone');
   put('navigation.magneticVariation', -0.1, true);
   assert.deepEqual(readings.heading(), { value: 0.4, type: 'magnetic', age: 0 }, 'variation of any age');
+  assert.deepEqual(readings.heading(60000), { value: 1.2, type: 'true', age: 3001 }, 'true first, while it is young enough');
   put('navigation.headingMagnetic', null);
   assert.equal(readings.get('navigation.headingMagnetic'), null);
   assert.equal(readings.heading(), null);
-  assert.equal(readings.latestHeading().type, 'true');
+  assert.deepEqual(readings.heading(60000), { value: 1.2, type: 'true', age: 3001 });
+  clock.advance(56999);
+  assert.equal(readings.heading(60000).age, 60000);
+  clock.advance(1);
+  assert.equal(readings.heading(60000), null, 'over a minute');
 });
 
 test('the antenna\'s offsets: sensors.gps.fromBow, with fromCenter or else 0; none without fromBow', () => {

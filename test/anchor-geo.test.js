@@ -18,6 +18,15 @@ function near(actual, expected, tolerance, message) {
   assert.ok(Math.abs(actual - expected) <= tolerance, `${message || ''} ${actual} is not within ${tolerance} of ${expected}`);
 }
 
+/** The initial bearing from `a` to `b`, to check where a point moved to. */
+function bearing(a, b) {
+  const rad = Math.PI / 180;
+  const dl = (b.lon - a.lon) * rad;
+  const y = Math.sin(dl) * Math.cos(b.lat * rad);
+  const x = Math.cos(a.lat * rad) * Math.sin(b.lat * rad) - Math.sin(a.lat * rad) * Math.cos(b.lat * rad) * Math.cos(dl);
+  return geo.wrapAngle(Math.atan2(y, x));
+}
+
 test('distances along the equator are the arc on a sphere of 6371.0088 km', () => {
   near(geo.distance(EQUATOR, { lat: 0, lon: -139 }), DEGREE_M, 1e-6);
   near(geo.distance(EQUATOR, { lat: 0, lon: -140 + 30 / DEGREE_M }), 30, 1e-6);
@@ -25,21 +34,14 @@ test('distances along the equator are the arc on a sphere of 6371.0088 km', () =
   assert.equal(geo.distance(EQUATOR, EQUATOR), 0);
 });
 
-test('bearings: east, north, south-west, and across the antimeridian', () => {
-  near(geo.bearing(EQUATOR, { lat: 0, lon: -139.999 }), Math.PI / 2, 1e-9);
-  near(geo.bearing(EQUATOR, { lat: 0.001, lon: -140 }), 0, 1e-9);
-  near(geo.bearing(EQUATOR, { lat: -0.001, lon: -140.001 }), (5 * Math.PI) / 4, 1e-6);
-  near(geo.bearing(ANTIMERIDIAN, { lat: -17, lon: -179.9997 }), Math.PI / 2, 1e-4);
-});
-
 test('a point moved along a heading is at the distance and bearing asked, at 70° N and across the antimeridian', () => {
   for (const from of [EQUATOR, NORTH, ANTIMERIDIAN]) {
-    for (const bearing of [0, 0.7854, 2, Math.PI, 4.5, 6]) {
+    for (const heading of [0, 0.7854, 2, Math.PI, 4.5, 6]) {
       for (const meters of [0.5, 30, 100]) {
-        const to = geo.offset(from, bearing, meters, 0);
+        const to = geo.offset(from, heading, meters, 0);
         assert.ok(to.lon >= -180 && to.lon < 180);
         near(geo.distance(from, to), meters, 0.01, `distance from ${from.lat},${from.lon}`);
-        if (meters > 1) near(angleBetween(geo.bearing(from, to), bearing), 0, 1e-3, 'bearing');
+        if (meters > 1) near(angleBetween(bearing(from, to), heading), 0, 1e-3, 'bearing');
       }
     }
   }
@@ -53,7 +55,7 @@ test('the bow is ahead of the antenna along the heading, and to port of a starbo
   near(east.lat * DEGREE_M, 1, 0.001, 'north, to port');
   const north = geo.bowFrom(NORTH, 0, { fromBow: 9.5, fromCenter: -0.6 });
   near(geo.distance(NORTH, north), Math.hypot(9.5, 0.6), 0.001);
-  near(geo.bearing(NORTH, north), Math.atan2(0.6, 9.5), 1e-4, 'to starboard of a port antenna');
+  near(bearing(NORTH, north), Math.atan2(0.6, 9.5), 1e-4, 'to starboard of a port antenna');
 });
 
 test('positions: 0,0 and out of range are none', () => {

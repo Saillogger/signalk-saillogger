@@ -16,7 +16,7 @@ const { loopbackOnly, FusionApp, FakeStereo, FakeSsdp, FakeRenderer, sourcesWith
 loopbackOnly();
 
 const { StereoController, RESTORE_FILE } = require('../lib/anchor/stereo');
-const { Watch } = require('../lib/anchor/watch');
+const { Watch, TEST_PLAY_MS } = require('../lib/anchor/watch');
 const { SILENCE_MS } = require('../lib/anchor/judge');
 const { controlledClock, sleep } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
@@ -24,8 +24,8 @@ const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
 
 const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
 const A = 'can0.receiver-a';
-const DROP = { command: 'anchor.set', radius: 30, placement: { type: 'position', position: { ...EQUATOR }, kind: 'chart' } };
-const APP = { via: 'app', member: 'M', phone: 'P' };
+const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
+const WHO = { member: 'M', name: 'P' };
 // The stand-in stereo as it starts.
 const BEFORE = { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] };
 
@@ -63,7 +63,6 @@ async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
     dir: path.join(dataDir, 'anchor-watch'),
     autoTick: false,
     newId: () => `id${++n}`,
-    runId: 'run',
     stereo: controller,
   });
   t.after(async () => {
@@ -83,15 +82,15 @@ async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
     }
   };
   let sent = 0;
-  /** `command` as the app's transport gives it to the watch: with an id, and a drop's deadline a minute on. */
-  const fromApp = (command) => w.execute({ id: `app${++sent}`, ...command }, APP, { deadline: clock.monoNow() + 60000 });
-  /** A silence from the app of every incident, each named at the count it shows. */
-  const silenceAll = () => fromApp({ command: 'anchor.silence', incidents: w.state().incidents.map((i) => ({ id: i.id, sounding: i.sounding })) });
+  /** `command` from a phone, with an id. */
+  const fromApp = (command, options) => w.execute({ id: `app${++sent}`, ...command }, WHO, options);
+  /** A silence from a phone of every incident, each named at the count it shows. */
+  const silenceAll = () => fromApp({ type: 'silence', incidents: w.state().anchor.incidents.map((i) => ({ id: i.id, sounding: i.sounding })) });
   const drag = () => {
-    const { watchId } = fromApp(DROP);
+    fromApp(DROP);
     seconds(13, at(EQUATOR, 45));
     assert.equal(w.judge.state(), 'dragging');
-    return watchId;
+    return w.record.watchId;
   };
   const phase = () => controller.status().phase;
   const audible = () => w.judge.incidents(w.clock.monoNow()).filter((i) => i.audible).length;
@@ -114,12 +113,13 @@ test('an alarm sounding: the stereo, in standby, kept as it was before it is tur
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [14, 14, 14, 14]]);
   assert.equal(renderer.plays()[0].title, 'Anchor Alarm');
-  assert.deepEqual(w.state().channels.stereo, { canSound: true, phase: 'audible' });
+  assert.equal(w.state().channels.stereo, 'sounding');
 
   assert.equal(silenceAll().status, 'applied');
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, { ...BEFORE, power: false });
   assert.equal(fs.existsSync(file), false);
+  assert.equal(w.state().channels.stereo, 'ready');
 });
 
 test('the stereo put in standby while an alarm sounds: taken again at once, nothing silenced; the weigh puts it back as it was before the alarm', async (t) => {
@@ -132,10 +132,10 @@ test('the stereo put in standby while an alarm sounds: taken again at once, noth
   await until(() => phase() === 'audible', 'audible again', 10000);
   assert.deepEqual([stereo.power, stereo.volumes], [true, [14, 14, 14, 14]]);
   assert.equal(audible(), 1, 'nothing silenced');
-  assert.equal(w.state().incidents[0].silenced, undefined);
+  assert.equal(w.state().anchor.incidents[0].silence, undefined);
   assert.equal(fs.readFileSync(file, 'utf8'), kept, 'what it was before the alarm');
 
-  fromApp({ command: 'anchor.raise', watchId });
+  fromApp({ type: 'weigh', watchId });
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, BEFORE, 'on, as it was');
   assert.deepEqual(powerSent(app), ['on']);
@@ -155,7 +155,7 @@ test('a stereo turned down or muted while an alarm sounds: set up again as the a
   await until(() => renderer.plays().length > played, 'played again');
   await until(() => phase() === 'audible' && stereo.mute === false && stereo.volumes.every((v) => v === 14), 'set up again');
   assert.equal(audible(), 1, 'nothing silenced');
-  assert.equal(w.state().incidents[0].silenced, undefined);
+  assert.equal(w.state().anchor.incidents[0].silence, undefined);
 });
 
 test('the volume changed while an alarm sounds: set as the alarm plays again, what the stereo was before the alarm kept as it was', async (t) => {
@@ -163,7 +163,7 @@ test('the volume changed while an alarm sounds: set as the alarm plays again, wh
   drag();
   await until(() => phase() === 'audible', 'the alarm audible');
   const kept = fs.readFileSync(file, 'utf8');
-  assert.equal(fromApp({ command: 'boat.settings', settings: { stereo: { high: 20 } } }).status, 'applied');
+  assert.equal(fromApp({ type: 'settings', stereo: { volume: 20 } }).status, 'applied');
   const played = renderer.plays().length;
   await until(() => renderer.plays().length > played && stereo.volumes.every((v) => v === 20), 'the new volume');
   assert.equal(fs.readFileSync(file, 'utf8'), kept);
@@ -176,9 +176,9 @@ test('incidents that overlap: the stereo taken once, while one is silenced and a
   const kept = fs.readFileSync(file, 'utf8');
   const mark = app.sent.length;
   seconds(61);
-  const [dragging, lost] = w.state().incidents;
+  const [dragging, lost] = w.state().anchor.incidents;
   assert.deepEqual([dragging.kind, lost.kind], ['drag', 'position_lost']);
-  fromApp({ command: 'anchor.silence', incidents: [{ id: dragging.id, sounding: dragging.sounding }] });
+  fromApp({ type: 'silence', incidents: [{ id: dragging.id, sounding: dragging.sounding }] });
   await sleep(300);
   assert.equal(phase(), 'audible', 'the position lost still sounds');
   assert.equal(fs.readFileSync(file, 'utf8'), kept);
@@ -199,10 +199,10 @@ test('a silence that runs out: the stereo taken again, and kept as it is then', 
   stereo.takeOver(AUX, { zone1: 9 });
   const then = stereo.state;
   seconds(SILENCE_MS / 1000, at(EQUATOR, 45));
-  assert.equal(w.state().incidents[0].sounding, 2, 'sounding again');
+  assert.equal(w.state().anchor.incidents[0].sounding, 2, 'sounding again');
   await until(() => phase() === 'audible', 'taken again');
   assert.deepEqual(readKept(file).before, then);
-  fromApp({ command: 'anchor.raise', watchId });
+  fromApp({ type: 'weigh', watchId });
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, then);
 });
@@ -211,12 +211,12 @@ test('the stereo alarm turned off in the settings while it sounds: the stereo pu
   const { stereo, w, drag, phase, audible, fromApp } = await rig(t);
   drag();
   await until(() => phase() === 'audible', 'the alarm audible');
-  assert.equal(fromApp({ command: 'boat.settings', settings: { stereo: { on: false } } }).status, 'applied');
+  assert.equal(fromApp({ type: 'settings', stereo: { on: false } }).status, 'applied');
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, BEFORE);
-  assert.deepEqual(w.state().channels.stereo, { canSound: false, why: 'alarm_off', phase: 'idle' });
+  assert.equal(w.state().channels.stereo, 'off');
   assert.equal(audible(), 1, 'nothing silenced');
-  fromApp({ command: 'boat.settings', settings: { stereo: { on: true, high: 20 } } });
+  fromApp({ type: 'settings', stereo: { on: true, volume: 20 } });
   await until(() => phase() === 'audible', 'taken again');
   assert.deepEqual(stereo.volumes, [20, 20, 20, 20]);
 });
@@ -253,6 +253,48 @@ test('fusion-restore.json at start that cannot be used, or for a stereo not ther
 test('the stereo in the state: missing while Signal K lists none and none is heard, off as the settings have it', async (t) => {
   const controller = new StereoController({ app: new FusionApp(), dataDir: tmpdir(t) });
   assert.deepEqual(controller.status(), { canSound: false, why: 'stereo_missing', phase: 'idle' });
-  assert.deepEqual(controller.status({ on: false, high: 14 }), { canSound: false, why: 'alarm_off', phase: 'idle' });
+  assert.deepEqual(controller.status({ on: false, volume: 14 }), { canSound: false, why: 'off', phase: 'idle' });
+  assert.equal(controller.word(), 'stereo_missing');
+  assert.equal(controller.word({ on: false, volume: 14 }), 'off');
   await controller.stop();
+});
+
+test('the stereo\'s word: starting until it confirms, then sounding; ready once put back; a failure\'s code while it tries again', (t) => {
+  const controller = new StereoController({ app: new FusionApp({ sources: sourcesWith({}) }), dataDir: tmpdir(t) });
+  const alarm = { state: 'starting', failures: 0, stereo: null };
+  controller._fusionAlarm = () => ({ bus: { stereos: [] } });
+  const word = (status) => {
+    Object.assign(alarm, status);
+    controller._alarm = status ? { status: () => alarm } : null;
+    return controller.word();
+  };
+  assert.equal(word(null), 'ready');
+  assert.equal(word({ state: 'starting' }), 'starting');
+  assert.equal(word({ state: 'playing' }), 'starting');
+  assert.equal(word({ state: 'confirmed' }), 'sounding');
+  assert.equal(word({ state: 'retrying', failures: 1, stereo: 43 }), 'play_unconfirmed');
+  assert.equal(word({ state: 'playing', failures: 2, stereo: null }), 'stereo_missing');
+  assert.equal(word({ state: 'retrying', failures: 0 }), 'starting');
+  assert.equal(word({ state: 'stopping' }), 'ready', 'putting it back');
+  assert.equal(word({ state: 'stopped' }), 'ready');
+});
+
+test('a test of the stereo: answered once the stereo plays the alarm, at the volume set; put back as it was about 10 s later', async (t) => {
+  const { stereo, renderer, w, seconds, phase, file, fromApp } = await rig(t);
+  const answers = [];
+  assert.equal(fromApp({ type: 'test', channel: 'stereo' }, { later: (a) => answers.push(a) }), null);
+  assert.equal(w.state().channels.stereo, 'starting');
+  await until(() => phase() === 'audible', 'the test audible');
+  assert.deepEqual(answers, []);
+  seconds(1);
+  assert.deepEqual(answers, [{ status: 'applied' }]);
+  assert.equal(w.state().channels.stereo, 'sounding');
+  assert.deepEqual([stereo.source, stereo.volumes], [UPNP, [14, 14, 14, 14]]);
+  assert.equal(renderer.plays()[0].title, 'Anchor Alarm');
+  assert.ok(fs.existsSync(file));
+  seconds(TEST_PLAY_MS / 1000);
+  await until(() => phase() === 'idle', 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(w.state().channels.stereo, 'ready');
 });
