@@ -122,11 +122,13 @@ test('it binds the mDNS group\'s port and joins the group on each LAN interface,
   assert.deepEqual(h.changes, []);
 });
 
-test('on Windows it binds the port on every address', async (t) => {
-  const h = responder(t, { platform: 'win32' });
-  h.mdns.start();
-  await settle();
-  assert.deepEqual(h.socket.boundTo, { port: 5353, address: '0.0.0.0' });
+test('on Windows and macOS it binds the port on every address', async (t) => {
+  for (const platform of ['win32', 'darwin']) {
+    const h = responder(t, { platform });
+    h.mdns.start();
+    await settle();
+    assert.deepEqual(h.socket.boundTo, { port: 5353, address: '0.0.0.0' }, platform);
+  }
 });
 
 test('it probes its names three times, 250 ms apart, with QM questions and its records as authority', async (t) => {
