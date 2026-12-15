@@ -95,17 +95,142 @@ test('a position without a method qualifies within 10 s of a qualified fix from 
   fixes.onDelta(positionOnly(A, HERE));
   assert.equal(fixes.latest().usable, true, 'at 5 s');
   fixes.onDelta(positionOnly(B, HERE));
-  assert.equal(fixes.latest().usable, true, 'still A');
+  assert.equal(fixes.latest().source, A, 'still A');
+  assert.equal(fixes.latest().usable, true);
   clock.advance(5000);
   fixes.onDelta(positionOnly(A, HERE));
   assert.equal(fixes.latest().usable, true, 'at 10 s');
   clock.advance(1);
   fixes.onDelta(positionOnly(A, HERE));
   assert.equal(fixes.latest().usable, false, 'at 10.001 s: the positions in between did not extend it');
+});
 
-  const other = setup();
-  other.fixes.onDelta(positionOnly(B, HERE));
-  assert.equal(other.fixes.current, null, 'no qualified fix before it');
+test('a receiver that never reports a method, such as an AIS transponder\'s own position, counts once it has sent positions for 10 s', () => {
+  const { fixes, clock } = setup();
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.current, null, 'not at its first position');
+  clock.advance(9999);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.current, null, 'not before 10 s');
+  clock.advance(1);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.current, B, 'followed at 10 s');
+  assert.equal(fixes.hereFix().source, B, 'a drop here can start from it');
+  clock.advance(60000);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, true, 'a minute on');
+  fixes.onDelta(positionOnly(B, null));
+  assert.equal(fixes.latest().usable, false, 'a null position is no fix');
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, true, 'the next position is');
+  fixes.onDelta(fixDelta(B, undefined, { satellites: 2 }));
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, false, 'not while it reports too few satellites');
+  clock.advance(10001);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, true, 'once that report is older than 10 s');
+
+  fixes.onDelta(fixDelta(B, undefined, { method: 'no GPS' }));
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, false, 'once it reports a method, held to it');
+  clock.advance(60000);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, false, 'still, a minute on');
+});
+
+test('a receiver that never reports a method is only a fallback, once one that does has given no usable fix for 60 s', () => {
+  const { fixes, clock, switches } = setup();
+  const second = (gps, quality = {}) => {
+    clock.advance(1000);
+    if (gps) fixes.onDelta(n2kFix(A, HERE, quality));
+    fixes.onDelta(positionOnly(B, HERE));
+    return fixes.takeSample();
+  };
+  for (let s = 0; s < 120; s += 1) assert.equal(second(true).source, A, `second ${s}, the GPS working`);
+  for (let cycle = 0; cycle < 20; cycle += 1) {
+    for (let s = 0; s < 12; s += 1) second(true, { hdop: 9 });
+    for (let s = 0; s < 16; s += 1) second(true);
+  }
+  for (let s = 0; s < 240; s += 1) second(s % 12 === 0);
+  for (let s = 0; s < 5; s += 1) second(true);
+  assert.deepEqual(switches, [[null, A, switches[0][2]]], 'a GPS that comes and goes is never switched from');
+
+  for (let s = 0; s < 59; s += 1) second(false);
+  assert.equal(fixes.current, A, 'the GPS gone 59 s: not yet');
+  second(false);
+  assert.equal(fixes.current, B, 'gone 60 s: the fallback');
+  assert.equal(second(false).source, B);
+  assert.equal(second(true).source, A, 'the GPS back: followed again at its first usable fix');
+  assert.deepEqual(switches.slice(1).map(([from, to]) => [from, to]), [[A, B], [B, A]]);
+});
+
+test('with a GPS that has no fix yet, the fallback is followed, and hands back at the GPS\'s first usable fix', () => {
+  const { fixes, clock } = setup();
+  for (let s = 0; s < 12; s += 1) {
+    clock.advance(1000);
+    fixes.onDelta(fixDelta(A, HERE, { method: 'no GPS' }));
+    fixes.onDelta(positionOnly(B, HERE));
+    fixes.takeSample();
+  }
+  assert.equal(fixes.current, B);
+  clock.advance(1000);
+  fixes.onDelta(n2kFix(A, HERE));
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.takeSample().source, A);
+  assert.equal(fixes.hereFix().source, A, 'a drop here starts from the GPS');
+});
+
+test('a fallback hands back only to a receiver that reports a method, not to another fallback', () => {
+  const { fixes, clock } = setup();
+  const other = 'can0.ais'; // before A, were their fixes to tie
+  for (let s = 0; s < 12; s += 1) {
+    clock.advance(1000);
+    fixes.onDelta(positionOnly(B, HERE));
+    fixes.onDelta(positionOnly(other, HERE));
+    fixes.takeSample();
+  }
+  assert.equal(fixes.current, B);
+  clock.advance(1000);
+  fixes.onDelta(positionOnly(other, HERE));
+  fixes.onDelta(n2kFix(A, HERE));
+  assert.equal(fixes.takeSample().source, A);
+});
+
+test('a fallback\'s 10 s start at its first position, not at its other reports or a null one', () => {
+  const { fixes, clock } = setup();
+  fixes.onDelta(fixDelta(B, undefined, { satellites: 8 }));
+  fixes.onDelta(positionOnly(B, null));
+  clock.advance(11000);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, false, 'at its first position');
+  clock.advance(10000);
+  fixes.onDelta(positionOnly(B, HERE));
+  assert.equal(fixes.latest().usable, true, '10 s on');
+});
+
+test('a receiver that has reported a method is held to it, even once forgotten', () => {
+  const { fixes, clock } = setup();
+  fixes.onDelta(n2kFix(C, HERE));
+  fixes.onDelta(fixDelta(A, undefined, { method: 'no GPS' }));
+  clock.advance(10 * 60 * 1000);
+  fixes.maintain();
+  for (let s = 0; s < 70; s += 1) {
+    clock.advance(1000);
+    fixes.onDelta(positionOnly(A, HERE));
+    fixes.takeSample();
+  }
+  assert.equal(fixes.current, C, 'its positions alone never count');
+});
+
+test('a GPS\'s positions before its first method report never count, even if that report rules it out', () => {
+  const { fixes, clock } = setup();
+  fixes.onDelta(positionOnly(A, HERE));
+  clock.advance(200);
+  fixes.onDelta(fixDelta(A, HERE, { method: 'Estimated (DR) mode', satellites: 2 }));
+  clock.advance(800);
+  assert.equal(fixes.takeSample(), null);
+  assert.equal(fixes.latestUsable(), null);
+  assert.equal(fixes.hereFix(), null);
 });
 
 test('a null position or a disqualifying method ends the qualification at once', () => {
