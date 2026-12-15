@@ -1107,7 +1107,8 @@ test('the plugin announces itself on the boat\'s network, paired=0 until it is p
   const mock = await saillogger(t, { 'POST /pairing': claimed() });
   const socket = new FakeSocket();
   const { app, runtime, port } = await startPlugin(t, { mock, dir: tmpdir(t), mdns: { createSocket: () => socket } });
-  assert.deepEqual(socket.boundTo, { port: 5353, address: '224.0.0.251' });
+  const bound = process.platform === 'win32' || process.platform === 'darwin' ? '0.0.0.0' : '224.0.0.251';
+  assert.deepEqual(socket.boundTo, { port: 5353, address: bound });
   await until(() => announcedTxt(socket).length > 0, 'the announcement');
   const [first] = socket.sent.filter((s) => s.message.response);
   assert.deepEqual(first.message.answers.map((r) => r.type), [TYPE.PTR, TYPE.SRV, TYPE.TXT, TYPE.A]);
@@ -1134,7 +1135,7 @@ test('the plugin announces itself on the boat\'s network, paired=0 until it is p
 
 test('an unpaired plugin that cannot announce itself says so on its status line; a paired one goes on without a note', async (t) => {
   const mock = await saillogger(t);
-  const note = 'The plugin cannot announce itself on the network: enter this device\'s address in the Anchor Alarm app.';
+  const note = 'The plugin cannot announce itself on the network, so the Anchor Alarm app cannot find it.';
   const unpaired = await startPlugin(t, { mock, dir: tmpdir(t), mdns: { createSocket: () => new FakeSocket({ bindError: 'EADDRINUSE' }) } });
   await until(() => status(unpaired.app).includes(note), 'the note');
   assert.match(status(unpaired.app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\. The plugin cannot/);

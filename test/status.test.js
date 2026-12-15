@@ -108,7 +108,7 @@ test('"Unpair from Saillogger" not done is an error while unpaired, and a note w
 });
 
 test('a plugin that cannot announce itself on the network says so while unpaired or pairing, and not once paired', () => {
-  const note = ' The plugin cannot announce itself on the network: enter this device\'s address in the Anchor Alarm app.';
+  const note = ' The plugin cannot announce itself on the network, so the Anchor Alarm app cannot find it.';
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true }),
     { status: `Not paired with Saillogger. Pair it from the Anchor Alarm app on the boat's network.${note}` });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, unannounced: true, testServer: '127.0.0.1:8080' }),
