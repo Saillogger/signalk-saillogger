@@ -23,7 +23,8 @@ function controlledClock(start = BASE) {
  * Enough of a Signal K server for the plugin: the self tree for
  * getSelfPath, a subscription manager that records rows and lets the test
  * push deltas, the delta input handlers, the delta cache's source names,
- * the sources, the events, and the status calls.
+ * the sources, the events, the status calls, and what the plugin would
+ * put into Signal K's data.
  */
 class FakeApp extends EventEmitter {
   constructor({ dataDir, self = {}, vessels = {}, version = '2.37.0', selfContext = SELF_CONTEXT, sources = null } = {}) {
@@ -38,6 +39,7 @@ class FakeApp extends EventEmitter {
     this.deltaCache = { canonicaliseSourceRef: (ref) => ref };
     this.statuses = [];
     this.errors = [];
+    this.handled = []; // what the plugin put into Signal K's data: [id, delta]
     this.shown = []; // { status } or { error }, in the order the plugin set them
     this.debugLines = [];
     this.savedOptions = []; // what the plugin saved as its options
@@ -113,6 +115,10 @@ class FakeApp extends EventEmitter {
 
   registerDeltaInputHandler(handler) {
     this.inputHandlers.push(handler);
+  }
+
+  handleMessage(id, delta) {
+    this.handled.push([id, delta]);
   }
 
   /**

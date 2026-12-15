@@ -68,6 +68,8 @@ test('on-link sources: the subnet of the address reached, or link-local', () => 
   assert.equal(isOnLink('fe80::1', lan4), false, 'an IPv6 source on an IPv4 address');
   assert.equal(isOnLink(undefined, lan4), false);
   assert.equal(isOnLink('not an address', lan4), false);
+  assert.equal(isOnLink('127.0.0.1', lan4), false, 'loopback, on a LAN address');
+  assert.equal(isOnLink('127.0.0.1', { address: '127.0.0.1', family: 'IPv4', prefix: 8 }), true, 'on loopback, as tests and the dev script listen');
 
   const ula = { address: 'fd12:3456:789a:1::5', family: 'IPv6', prefix: 64 };
   assert.equal(isOnLink('fd12:3456:789a:1:abcd::9', ula), true);

@@ -250,14 +250,9 @@ async function runSequence(t, name, file, makeEngine) {
   engine.run(first);
   const armed = file.initial && file.initial.armed;
   if (armed) {
-    const result = engine.watch.execute({
-      id: 'initial',
-      command: 'anchor.set',
-      radius: armed.radiusM,
-      placement: { type: 'position', position: { lat: armed.lat, lon: armed.lon }, kind: 'chart' },
-    }, { via: 'app' }, { deadline: engine.watch.clock.monoNow() + 60000 });
+    const result = engine.watch.execute({ id: 'initial', type: 'drop', radius: armed.radiusM, position: { lat: armed.lat, lon: armed.lon } });
     assert.equal(result.status, 'applied', `${name}: the first drop`);
-    watchId.set(armed.watch, result.watchId);
+    watchId.set(armed.watch, engine.watch.record.watchId);
   }
 
   for (const row of file.rows) {
@@ -283,8 +278,8 @@ async function runSequence(t, name, file, makeEngine) {
         const body = JSON.parse(JSON.stringify(command.body));
         if (body.watchId !== undefined) body.watchId = watchId.get(body.watchId);
         if (Array.isArray(body.incidents)) body.incidents = body.incidents.map((i) => ({ ...i, id: incidentId.get(i.id) }));
-        const result = engine.watch.execute(body, command.actor || {}, { deadline: engine.watch.clock.monoNow() + 60000 });
-        if (command.watch !== undefined && result.watchId) watchId.set(command.watch, result.watchId);
+        const result = engine.watch.execute(body, command.actor || {});
+        if (command.watch !== undefined && result.status === 'applied') watchId.set(command.watch, engine.watch.record.watchId);
         results.push(result);
       }
 
@@ -316,7 +311,7 @@ async function runSequence(t, name, file, makeEngine) {
         wanted.median = expect.median;
       }
       if ('furthest' in expect) {
-        actual.furthest = round2(engine.watch.judge.furthest && engine.watch.judge.furthest.distance);
+        actual.furthest = round2(engine.watch.judge.furthest);
         wanted.furthest = expect.furthest;
       }
       if ('result' in expect) {
@@ -359,7 +354,7 @@ test('the runner refuses a file with missing seconds, overlapping rows or an ali
   undefinedIncident.rows[1].expect.incidents = [['D1', 'drag', 'active', true, 1, 0]];
   assert.throws(() => validate(undefinedIncident, 'alias'), /incident D1 not defined/);
   const undefinedWatch = base();
-  undefinedWatch.rows[1].commands = [{ body: { command: 'anchor.raise', watchId: 'W2' } }];
+  undefinedWatch.rows[1].commands = [{ body: { type: 'weigh', watchId: 'W2' } }];
   assert.throws(() => validate(undefinedWatch, 'watch'), /watch W2 not defined/);
 });
 

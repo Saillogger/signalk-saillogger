@@ -28,12 +28,12 @@ loopbackOnly();
 const ID = 'TESTCOLLECTOR1234X';
 const SERVER_TIME = 1765000000000;
 const A = 'can0.receiver-a';
-const DROP = { command: 'anchor.set', radius: 30, placement: { type: 'position', position: { ...EQUATOR }, kind: 'chart' } };
+const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
 
 let sent = 0;
-/** `command` as the app's transport gives it to the watch: with an id, and a drop's deadline a minute on. */
+/** `command` from a phone, with an id. */
 function fromApp(watch, command) {
-  return watch.execute({ id: `app${++sent}`, ...command }, { via: 'app' }, { deadline: watch.clock.monoNow() + 60000 });
+  return watch.execute({ id: `app${++sent}`, ...command }, { member: '7', name: 'P' });
 }
 const PAIRING = '/saillogger/v1/pairing';
 const UNLINKED = { status: 410, body: { error: 'unlinked' } };
@@ -177,20 +177,20 @@ test('a restart resumes the watch: the same watch, acquiring again; a drop sent 
   writeLink(dir);
   const app = new FakeApp({ dataDir: dir });
   const first = startPlugin(t, { mock, dir, app });
-  const dropped = fromApp(first.watch(), { id: 'c1', ...DROP });
-  assert.equal(dropped.status, 'applied');
+  assert.deepEqual(fromApp(first.watch(), { id: 'c1', ...DROP }), { status: 'applied' });
+  const { watchId } = first.watch().record;
   for (let i = 0; i < 3; i++) first.second(at(EQUATOR, 10));
-  assert.equal(first.watch().state().watch.state, 'holding');
+  assert.equal(first.watch().state().anchor.state, 'holding');
   await first.runtime.stop();
 
   const second = startPlugin(t, { mock, dir, app });
-  const state = second.watch().state();
-  assert.equal(state.watch.watchId, dropped.watchId);
-  assert.equal(state.watch.state, 'acquiring');
+  const { anchor } = second.watch().state();
+  assert.equal(anchor.watchId, watchId);
+  assert.equal(anchor.state, 'acquiring');
   assert.equal(app.inputHandlers.length, 2, 'one handler a start');
   for (let i = 0; i < 3; i++) second.second(at(EQUATOR, 10));
-  assert.equal(second.watch().state().watch.state, 'holding', 'fixes reach the new watch only');
-  assert.deepEqual(fromApp(second.watch(), { id: 'c1', ...DROP }), { id: 'c1', status: 'failed', reason: 'already_armed', watchId: dropped.watchId, revision: 1 }, 'sent again: refused, the result not kept over a restart');
+  assert.equal(second.watch().state().anchor.state, 'holding', 'fixes reach the new watch only');
+  assert.deepEqual(fromApp(second.watch(), { id: 'c1', ...DROP }), { status: 'refused', reason: 'already_armed' }, 'sent again: refused, the answer not kept over a restart');
 });
 
 test('a 410 while armed: the watch ends at once, its files go in the same tick, and the line says so until paired again', async (t) => {
@@ -268,9 +268,10 @@ test('paired again while the stereo is put back: the same stereo, and an alarm i
   await pairAgain(mock, runtime);
   renderer.delays = {};
   assert.equal(runtime.stereo, controller, 'the same stereo');
-  assert.equal(watch().state().channels.stereo.phase, 'stopping', 'still being put back');
+  assert.equal(runtime.stereo.status().phase, 'stopping', 'still being put back');
   assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
-  const { watchId } = fromApp(watch(), DROP);
+  fromApp(watch(), DROP);
+  const { watchId } = watch().record;
   for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
   assert.equal(watch().judge.state(), 'dragging');
 
@@ -279,7 +280,7 @@ test('paired again while the stereo is put back: the same stereo, and an alarm i
   const back = stereo.received.findIndex((c) => c.id === 'fusionSetSource');
   assert.ok(stereo.received.slice(back).some((c) => c.id === 'fusionSetZoneVolume' && c.volume === 14), 'sounded after');
   assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
-  fromApp(watch(), { command: 'anchor.raise', watchId });
+  fromApp(watch(), { type: 'weigh', watchId });
   await until(() => runtime.stereo.status().phase === 'idle', 'put back again');
   assert.deepEqual(stereo.state, was, 'as before the first alarm');
 });
@@ -401,7 +402,8 @@ test('the watch port\'s pings carry the time, and while a watch is on, its last 
 
   fromApp(watch(), DROP);
   second(EQUATOR);
-  const checkedAt = watch().toWall(watch().checkedMono);
+  const { clock } = watch();
+  const checkedAt = clock.wallNow() - (clock.monoNow() - watch().checkedMono);
   assert.equal(typeof checkedAt, 'number');
   await ping();
   assert.deepEqual(await ping(), { type: 'ping', t: watch().clock.wallNow(), checkedAt });

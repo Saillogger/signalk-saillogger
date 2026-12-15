@@ -302,18 +302,16 @@ test('a newer phones list that no longer has a session\'s key closes it, refused
   assert.deepEqual((await handshake(again, CREW)).answer, { type: 'refused', reason: 'unauthorized' });
 });
 
-test('stopping says why on every session, the extension\'s included, then closes them and the port', async (t) => {
+test('stopping says why on every session, the extension\'s included, then closes them and the port, resolving once they have closed', async (t) => {
   for (const reason of ['restart', 'unpaired']) {
     const { wp, seen } = await startPort(t);
     const port = wp.port;
     const app = await session(port, OWNER);
     const extension = await session(port, OWNER, { extension: true });
     const waiting = await connect(port);
-    wp.stop(reason);
-    for (const c of [app, extension]) {
-      assert.deepEqual(await c.next(), { type: 'stopping', reason });
-      await c.waitClosed();
-    }
+    await wp.stop(reason);
+    assert.ok(app.closed && extension.closed, 'resolved once the sessions have closed');
+    for (const c of [app, extension]) assert.deepEqual(await c.next(), { type: 'stopping', reason });
     await waiting.waitClosed();
     assert.equal(wp.port, null);
     assert.equal(seen.changes.at(-1), null, 'onChange says so');

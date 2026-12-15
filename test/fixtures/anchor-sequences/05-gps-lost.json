@@ -15,7 +15,7 @@
     {"s":131,"repeat":29,"expect":{"state":"position_lost","incidents":[["L1","position_lost","active",true,1,0]],"alarms":[]}},
     {"s":160,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix","offsetMs":-1}],"expect":{"state":"holding","incidents":[["L1","position_lost","cleared",true,1,0]],"alarms":[["cleared","L1",1]],"median":20}},
     {"s":161,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"repeat":10,"expect":{"state":"holding","incidents":[["L1","position_lost","cleared",true,1,0]],"alarms":[],"median":20}},
-    {"s":171,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"commands":[{"actor":{"via":"app","member":"M","phone":"P"},"body":{"id":"c1","command":"anchor.silence","incidents":[{"id":"L1","sounding":1}]}}],"expect":{"state":"holding","incidents":[],"alarms":[["ended","L1",1]],"result":{"status":"applied"}}},
+    {"s":171,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"commands":[{"actor":{"member":"M","name":"P"},"body":{"id":"c1","type":"silence","incidents":[{"id":"L1","sounding":1}]}}],"expect":{"state":"holding","incidents":[],"alarms":[["ended","L1",1]],"result":{"status":"applied"}}},
     {"s":172,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"holding","incidents":[],"alarms":[],"median":20}},
     {"s":173,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":10,"expect":{"state":"holding","incidents":[],"alarms":[],"median":40}},
     {"s":183,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"dragging","incidents":[["D1","drag","active",true,1,0]],"alarms":[["raised","D1",1]]}},

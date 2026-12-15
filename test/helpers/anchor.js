@@ -51,6 +51,31 @@ function positionOnly(source, position) {
   return fixDelta(source, position);
 }
 
+/**
+ * A stereo for the watch that records what it is told, [['take', settings]
+ * or ['putBack']], and says `playing` while taken (starting until the test
+ * sets sounding), off as the settings have it, else ready.
+ */
+function recordingStereo() {
+  return {
+    calls: [],
+    playing: 'starting',
+    taken: false,
+    take(settings) {
+      this.calls.push(['take', settings]);
+      this.taken = settings.on;
+    },
+    putBack() {
+      this.calls.push(['putBack']);
+      this.taken = false;
+    },
+    word(settings) {
+      if (!settings.on) return 'off';
+      return this.taken ? this.playing : 'ready';
+    },
+  };
+}
+
 /** A clock for the fixes and readings: { now(), advance(ms) }. */
 function manualClock(start = 1000) {
   const clock = { t: start };
@@ -61,4 +86,4 @@ function manualClock(start = 1000) {
   return clock;
 }
 
-module.exports = { SELF, EQUATOR, NORTH, ANTIMERIDIAN, at, fixDelta, n2kFix, ggaFix, positionOnly, manualClock };
+module.exports = { SELF, EQUATOR, NORTH, ANTIMERIDIAN, at, fixDelta, n2kFix, ggaFix, positionOnly, recordingStereo, manualClock };

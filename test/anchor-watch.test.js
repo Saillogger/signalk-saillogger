@@ -4,19 +4,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { Watch } = require('../lib/anchor/watch');
+const { Watch, TEST_CONFIRM_MS, TEST_PLAY_MS } = require('../lib/anchor/watch');
 const { GNSS_CURRENT_MS } = require('../lib/clock');
 const { controlledClock, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
-const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
+const { SELF, EQUATOR, at, n2kFix, recordingStereo } = require('./helpers/anchor');
 
 const A = 'can0.receiver-a';
 const B = 'can0.receiver-b';
-const DROP = { command: 'anchor.set', radius: 30, placement: { type: 'position', position: { ...EQUATOR }, kind: 'chart' } };
-const APP = { via: 'app', member: 'M', phone: 'P' };
-const STEREO = { on: true, high: 14 };
-/** A drop's deadline as the app's transport gives it: a minute on. */
-const soon = (w) => ({ deadline: w.clock.monoNow() + 60000 });
+const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
+const WHO = { member: 'M', name: 'P' };
+const STEREO = { on: true, volume: 14 };
+const APPLIED = { status: 'applied' };
+const refused = (reason) => ({ status: 'refused', reason });
 
 /**
  * A watch on a controlled clock, with its files in `dir` (a new temporary
@@ -35,7 +35,6 @@ function newWatch(t, options = {}) {
     dir: path.join(dir, 'anchor-watch'),
     autoTick: false,
     newId: () => `${prefix}${++n}`,
-    runId: 'run',
     stereo: options.stereo || null,
     log: (line) => debug.push(line),
   });
@@ -65,48 +64,163 @@ function newWatch(t, options = {}) {
 const stateFile = (dir) => path.join(dir, 'anchor-watch', 'state.json');
 const readState = (dir) => JSON.parse(fs.readFileSync(stateFile(dir), 'utf8'));
 
-/** A stereo that records what it is told. */
-function recordingStereo() {
-  return {
-    calls: [],
-    take(settings) { this.calls.push(['take', settings]); },
-    putBack() { this.calls.push(['putBack']); },
-    status() { return { canSound: true, phase: 'idle' }; },
-  };
-}
-
-test('a drop, a drag raised and silenced, then a weigh: the results, the state and what is saved', (t) => {
+test('a drop, a drag raised and silenced, then a weigh: the answers, the state and what is saved', (t) => {
   const { w, dir, until, seconds, alarms } = newWatch(t);
-  assert.deepEqual(w.state().watch, { state: 'disarmed' });
-  const dropped = w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  assert.deepEqual(dropped, { id: 'c1', status: 'applied', watchId: 'id1', revision: 1 });
-  assert.equal(readState(dir).watch.watchId, 'id1');
-  assert.equal(w.state().watch.state, 'acquiring');
+  assert.equal(w.state().anchor, null);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  assert.deepEqual(readState(dir).watch, { watchId: 'id1', revision: 1, anchor: EQUATOR, radius: 30, furthest: null });
+  assert.deepEqual(w.state().anchor, { position: EQUATOR, radius: 30, state: 'acquiring', silenced: false, watchId: 'id1', revision: 1 });
   assert.equal(until('holding', at(EQUATOR, 20)), 3);
   assert.equal(until('dragging', at(EQUATOR, 45)), 12);
-  assert.deepEqual(alarms.map((a) => [a.action, a.incident.id, a.incident.kind, a.incident.sounding]), [['raised', 'id2', 'drag', 1]]);
-  assert.equal(alarms[0].radius, 30);
-  assert.ok(Math.abs(alarms[0].distance - 45) < 0.01);
+  assert.deepEqual(alarms, [{ type: 'alarm', action: 'raised', incident: { id: 'id2', kind: 'drag', sounding: 1 }, range: 45, radius: 30 }]);
 
-  const silence = { id: 'c2', command: 'anchor.silence', incidents: [{ id: 'id2', sounding: 1 }] };
-  assert.deepEqual(w.execute(silence, APP), { id: 'c2', status: 'applied', watchId: 'id1', revision: 1 });
-  assert.equal(w.state().incidents[0].silenced.left, 300);
-  assert.deepEqual(w.state().incidents[0].silenced.by, APP);
-  assert.deepEqual(w.execute(silence, APP), { id: 'c2', status: 'applied', watchId: 'id1', revision: 1 }, 'sent again: the same answer');
+  const silence = { id: 'c2', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] };
+  assert.deepEqual(w.execute(silence, WHO), APPLIED);
+  assert.deepEqual(w.state().anchor.incidents, [{ id: 'id2', kind: 'drag', sounding: 1, silence: { left: 300, member: 'M', name: 'P' } }]);
+  assert.deepEqual(w.execute(silence, WHO), APPLIED, 'sent again: the same answer');
   seconds(5, at(EQUATOR, 45));
-  assert.equal(w.state().incidents[0].silenced.left, 295);
+  assert.equal(w.state().anchor.silenceLeft, 295);
 
-  assert.deepEqual(w.execute({ id: 'c3', command: 'anchor.raise', watchId: 'id1' }, APP), { id: 'c3', status: 'applied' });
-  assert.deepEqual(w.state().watch, { state: 'disarmed' });
-  assert.deepEqual(w.state().incidents, []);
-  assert.deepEqual(alarms.map((a) => [a.action, a.reason || null, a.radius]), [['raised', null, 30], ['silenced', null, 30], ['ended', 'weighed', 30]]);
+  assert.deepEqual(w.execute({ id: 'c3', type: 'weigh', watchId: 'id1' }, { member: 'N', name: 'Q' }), APPLIED);
+  assert.equal(w.state().anchor, null);
+  assert.deepEqual(alarms.slice(1), [
+    {
+      type: 'alarm', action: 'silenced', incident: { id: 'id2', kind: 'drag', sounding: 1, silence: { left: 300, member: 'M', name: 'P' } },
+      range: 45, radius: 30,
+    },
+    {
+      type: 'alarm', action: 'ended', incident: { id: 'id2', kind: 'drag', sounding: 1, silence: { left: 295, member: 'M', name: 'P' } },
+      reason: 'weighed', member: 'N', name: 'Q', range: 45, radius: 30,
+    },
+  ]);
   assert.deepEqual(readState(dir), { v: 1, watch: null, settings: { stereo: STEREO } });
-  assert.deepEqual(w.execute({ id: 'c4', command: 'anchor.raise', watchId: 'id1' }), { id: 'c4', status: 'applied' }, 'a weigh with nothing to weigh');
+  assert.deepEqual(w.execute({ id: 'c4', type: 'weigh', watchId: 'id1' }), APPLIED, 'a weigh with nothing to weigh');
+});
+
+test('the state: exactly its members; with no watch, the anchor null and the boat empty', (t) => {
+  const { w } = newWatch(t);
+  assert.deepEqual(w.state(), {
+    type: 'state', anchor: null, channels: { stereo: 'unsupported_server', phones: 0 }, boat: {}, settings: { stereo: STEREO },
+  });
+  assert.deepEqual(w.state({ phones: 2 }).channels, { stereo: 'unsupported_server', phones: 2 });
+});
+
+test('the anchor block: range only with a median, maxRange the furthest since the anchor last moved, metres to 1 decimal', (t) => {
+  const { w, until, seconds, second } = newWatch(t);
+  const block = () => w.state().anchor;
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('holding', at(EQUATOR, 20.04));
+  assert.deepEqual(block(), { position: EQUATOR, radius: 30, state: 'holding', range: 20, maxRange: 20, silenced: false, watchId: 'id1', revision: 1 });
+  seconds(3, at(EQUATOR, 25.06));
+  assert.deepEqual([block().range, block().maxRange], [25.1, 25.1]);
+  seconds(3, at(EQUATOR, 12));
+  assert.deepEqual([block().range, block().maxRange], [12, 25.1]);
+  w.execute({ id: 'c2', type: 'adjust', watchId: 'id1', revision: 1, radius: 40 }, WHO);
+  assert.deepEqual([block().range, block().maxRange, block().revision], [12, 25.1, 2], 'kept through a new radius');
+  w.execute({ id: 'c3', type: 'adjust', watchId: 'id1', revision: 2, position: at(EQUATOR, 2) }, WHO);
+  assert.deepEqual([block().range, block().maxRange, block().revision], [10, undefined, 3], 'a move starts the furthest again');
+  second(at(EQUATOR, 12));
+  assert.equal(block().maxRange, 10);
+  seconds(60);
+  assert.deepEqual([block().state, block().range, block().maxRange], ['position_lost', undefined, 10], 'no range with the position lost');
+  assert.equal(Object.hasOwn(block(), 'range'), false);
+});
+
+test('a position as it is told: 7 decimals', (t) => {
+  const { w } = newWatch(t);
+  w.execute({ id: 'c1', type: 'drop', radius: 30, position: { lat: 12.345678949, lon: -45.678912351 } }, WHO);
+  assert.deepEqual(w.state().anchor.position, { lat: 12.3456789, lon: -45.6789124 });
+});
+
+test('an adjust that sends back the anchor as it is told moves nothing: dropped here, at the bow, or at a chart point', (t) => {
+  const here = { lat: 36.932533346, lon: 24.689683387 };
+  const sendBack = (w, id) => {
+    const { position, radius, watchId, revision } = w.state().anchor;
+    return w.execute({ id, type: 'adjust', watchId, revision, position, radius }, WHO);
+  };
+
+  const { w, second, seconds } = newWatch(t);
+  second(here);
+  w.execute({ id: 'c1', type: 'drop', radius: 30 }, WHO);
+  assert.deepEqual(w.state().anchor.position, { lat: 36.9325333, lon: 24.6896834 });
+  seconds(12, at(here, 45));
+  assert.equal(w.state().anchor.state, 'holding', 'outside, not raised yet');
+  assert.deepEqual(sendBack(w, 'c2'), APPLIED);
+  second(at(here, 45));
+  const after = w.state().anchor;
+  assert.deepEqual([after.state, after.revision, after.maxRange], ['dragging', 1, 45], 'raised on time, the revision and the furthest kept');
+
+  const gps = { 'sensors.gps.fromBow.value': 12.3, 'sensors.gps.fromCenter.value': 0.7 };
+  const bow = newWatch(t, { app: { getSelfPath: (p) => gps[p] } });
+  bow.w.readings.put('navigation.headingTrue', 1.234);
+  bow.second(here);
+  bow.w.execute({ id: 'c1', type: 'drop', radius: 30 }, WHO);
+  assert.notDeepEqual(bow.w.state().anchor.position, { lat: 36.9325333, lon: 24.6896834 }, 'at the bow');
+  assert.deepEqual(sendBack(bow.w, 'c2'), APPLIED);
+  assert.equal(bow.w.state().anchor.revision, 1);
+
+  const chart = newWatch(t);
+  chart.w.execute({ id: 'c1', type: 'drop', radius: 30, position: { lat: 12.345678949, lon: -45.678912351 } }, WHO);
+  assert.deepEqual(sendBack(chart.w, 'c2'), APPLIED);
+  assert.equal(chart.w.state().anchor.revision, 1);
+  chart.w.execute({ id: 'c3', type: 'adjust', watchId: 'id1', revision: 1, position: { lat: 12.3456789, lon: -45.6789123 } }, WHO);
+  assert.equal(chart.w.state().anchor.revision, 2, 'a last decimal changed: a move');
+});
+
+test('the anchor block\'s silence: silenced only while none sounds, silenceLeft a whole number of seconds, the smallest left', (t) => {
+  const { w, until, seconds, time } = newWatch(t);
+  const block = () => w.state().anchor;
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual([block().silenced, Object.hasOwn(block(), 'silenceLeft')], [false, false]);
+  assert.deepEqual(block().incidents, [{ id: 'id2', kind: 'drag', sounding: 1 }]);
+  w.execute({ id: 'c2', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] }, {});
+  time.advance(500);
+  assert.deepEqual([block().silenced, block().silenceLeft], [true, 300], 'half a second gone: still 300, whole');
+  assert.deepEqual(block().incidents, [{ id: 'id2', kind: 'drag', sounding: 1, silence: { left: 300 } }], 'who, when not known, left out');
+  seconds(60);
+  assert.equal(block().state, 'position_lost');
+  assert.deepEqual(block().incidents.map((i) => [i.id, i.kind, Boolean(i.silence)]), [['id2', 'drag', true], ['id3', 'position_lost', false]]);
+  assert.deepEqual([block().silenced, Object.hasOwn(block(), 'silenceLeft')], [false, false], 'one sounds');
+  seconds(10);
+  w.execute({ id: 'c3', type: 'silence', incidents: [{ id: 'id3', sounding: 1 }] }, WHO);
+  assert.deepEqual([block().silenced, block().silenceLeft], [true, 230], 'the first silence runs out first');
+  assert.ok(Number.isInteger(block().incidents[0].silence.left) && Number.isInteger(block().incidents[1].silence.left));
+  assert.deepEqual(block().incidents[1].silence, { left: 300, member: 'M', name: 'P' });
+  seconds(230);
+  assert.deepEqual(block().incidents.map((i) => [i.id, i.sounding, Boolean(i.silence)]), [['id2', 2, false], ['id3', 1, true]]);
+  assert.equal(block().silenced, false);
+});
+
+test('the alarms: exactly their members, each action, and who only on an end by a silence or a weigh', (t) => {
+  const { w, until, seconds, alarms } = newWatch(t);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  w.execute({ id: 'c2', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] }, WHO);
+  seconds(300, at(EQUATOR, 45));
+  until('holding', at(EQUATOR, 10));
+  seconds(25, at(EQUATOR, 10));
+  w.execute({ id: 'c3', type: 'silence', incidents: [{ id: 'id2', sounding: 2 }] }, WHO);
+  until('position_lost');
+  w.execute({ id: 'c4', type: 'silence', incidents: [{ id: 'id3', sounding: 1 }] }, {});
+  until('holding', at(EQUATOR, 10));
+  const drag = { id: 'id2', kind: 'drag' };
+  const lost = { id: 'id3', kind: 'position_lost' };
+  assert.deepEqual(alarms, [
+    { type: 'alarm', action: 'raised', incident: { ...drag, sounding: 1 }, range: 45, radius: 30 },
+    { type: 'alarm', action: 'silenced', incident: { ...drag, sounding: 1, silence: { left: 300, member: 'M', name: 'P' } }, range: 45, radius: 30 },
+    { type: 'alarm', action: 'resounded', incident: { ...drag, sounding: 2 }, range: 45, radius: 30 },
+    { type: 'alarm', action: 'cleared', incident: { ...drag, sounding: 2 }, range: 10, radius: 30 },
+    { type: 'alarm', action: 'ended', incident: { ...drag, sounding: 2 }, reason: 'silenced', member: 'M', name: 'P', range: 10, radius: 30 },
+    { type: 'alarm', action: 'raised', incident: { ...lost, sounding: 1 }, radius: 30 },
+    { type: 'alarm', action: 'silenced', incident: { ...lost, sounding: 1, silence: { left: 300 } }, radius: 30 },
+    { type: 'alarm', action: 'ended', incident: { ...lost, sounding: 1, silence: { left: 297 } }, reason: 'cleared', range: 10, radius: 30 },
+  ]);
 });
 
 test('two receivers each giving a fix every 6 s, 3 s apart: the first followed throughout, and a drag raised', (t) => {
   const { w, time } = newWatch(t);
-  w.execute({ id: 'c1', ...DROP }, APP, soon(w));
+  w.execute({ id: 'c1', ...DROP }, WHO);
   const followed = new Set();
   for (let s = 0; s < 160; s++) {
     if (s) time.advance(1000);
@@ -120,77 +234,92 @@ test('two receivers each giving a fix every 6 s, 3 s apart: the first followed t
   assert.deepStrictEqual(w.judge.incidents(w.clock.monoNow()).map((i) => [i.kind, i.audible]), [['drag', true]]);
 });
 
-test('refusals are kept and answered again, with the watch they were refused against', (t) => {
+test('refusals are kept and answered again, whatever changed since', (t) => {
   const { w } = newWatch(t);
-  w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  const refused = w.execute({ id: 'c2', ...DROP }, APP, soon(w));
-  assert.deepEqual(refused, { id: 'c2', status: 'failed', reason: 'already_armed', watchId: 'id1', revision: 1 });
-  w.execute({ id: 'c3', command: 'anchor.raise', watchId: 'id1' });
-  assert.deepEqual(w.execute({ id: 'c2', ...DROP }, APP, soon(w)), refused);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  assert.deepEqual(w.execute({ id: 'c2', ...DROP }, WHO), refused('already_armed'));
+  w.execute({ id: 'c3', type: 'weigh', watchId: 'id1' });
+  assert.deepEqual(w.execute({ id: 'c2', ...DROP }, WHO), refused('already_armed'));
+  assert.equal(w.armed, false, 'nothing ran');
 });
 
-test('a command sent again: the result it had, whatever changed since', (t) => {
+test('a command sent again: the answer it had, and nothing run twice', (t) => {
   const { w } = newWatch(t);
-  const first = w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  const adjust = { id: 'c2', command: 'anchor.adjust', watchId: 'id1', revision: 1, radius: 50 };
-  const adjusted = w.execute(adjust, APP);
-  assert.deepEqual(adjusted, { id: 'c2', status: 'applied', watchId: 'id1', revision: 2 });
-  w.execute({ id: 'c3', command: 'anchor.raise', watchId: 'id1' }, APP);
-  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, APP, soon(w)), first);
-  assert.deepEqual(w.execute(adjust, APP), adjusted);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  const adjust = { id: 'c2', type: 'adjust', watchId: 'id1', revision: 1, radius: 50 };
+  assert.deepEqual(w.execute(adjust, WHO), APPLIED);
+  assert.equal(w.record.revision, 2);
+  w.execute({ id: 'c3', type: 'weigh', watchId: 'id1' }, WHO);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  assert.equal(w.armed, false, 'the drop not run again');
+  assert.deepEqual(w.execute(adjust, WHO), APPLIED);
+});
+
+test('an adjust: a change raises the revision, none keeps it; the anchor moved, the radius set, or both', (t) => {
+  const { w, dir } = newWatch(t);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  const point = at(EQUATOR, 4);
+  assert.deepEqual(w.execute({ id: 'c2', type: 'adjust', watchId: 'id1', revision: 1, position: point }, WHO), APPLIED);
+  assert.deepEqual([w.record.revision, w.record.anchor, w.record.radius], [2, point, 30]);
+  assert.deepEqual(w.execute({ id: 'c3', type: 'adjust', watchId: 'id1', revision: 2, radius: 30, position: point }, WHO), APPLIED, 'changes nothing');
+  assert.equal(w.record.revision, 2, 'the revision stays');
+  assert.deepEqual(w.execute({ id: 'c4', type: 'adjust', watchId: 'id1', revision: 1, radius: 50 }, WHO), refused('watch_changed'));
+  assert.deepEqual(w.execute({ id: 'c5', type: 'adjust', watchId: 'id1', revision: 2, radius: 50, position: EQUATOR }, WHO), APPLIED);
+  assert.deepEqual(readState(dir).watch, { watchId: 'id1', revision: 3, anchor: EQUATOR, radius: 50, furthest: null });
+  assert.deepEqual([w.judge.anchor, w.judge.radius], [EQUATOR, 50]);
+  w.execute({ id: 'c6', type: 'weigh', watchId: 'id1' }, WHO);
+  assert.deepEqual(w.execute({ id: 'c7', type: 'adjust', watchId: 'id1', revision: 3, radius: 60 }, WHO), refused('no_watch'));
 });
 
 test('the furthest: saved with the watch\'s other saves and when it stops, and back with the watch after a restart', (t) => {
   const dir = tmpdir(t);
   const first = newWatch(t, { dir });
-  first.w.execute({ id: 'c1', ...DROP }, APP, soon(first.w));
+  first.w.execute({ id: 'c1', ...DROP }, WHO);
   first.seconds(3, at(EQUATOR, 20));
   assert.equal(readState(dir).watch.furthest, null, 'not saved as it grows');
-  first.w.execute({ id: 'c2', command: 'boat.settings', settings: { stereo: { high: 20 } } }, APP);
-  assert.equal(readState(dir).watch.furthest.distance, 20, 'saved with the settings');
+  first.w.execute({ id: 'c2', type: 'settings', stereo: { volume: 20 } }, WHO);
+  assert.equal(readState(dir).watch.furthest, 20, 'saved with the settings');
   first.seconds(3, at(EQUATOR, 25));
   first.w.stop();
-  const saved = readState(dir).watch.furthest;
-  assert.equal(saved.distance, 25, 'saved as the watch stops');
-  assert.ok(Number.isFinite(saved.at));
+  assert.equal(readState(dir).watch.furthest, 25, 'saved as the watch stops');
 
   const again = newWatch(t, { dir, wall0: first.time.system + 5000 });
-  const state = again.w.state();
-  assert.equal(state.watch.watchId, 'id1');
-  assert.equal(state.watch.state, 'acquiring');
-  assert.deepEqual(state.watch.furthest, { distance: 25, at: saved.at });
+  const block = again.w.state().anchor;
+  assert.deepEqual([block.watchId, block.state, block.maxRange], ['id1', 'acquiring', 25]);
   again.seconds(3, at(EQUATOR, 22));
-  assert.equal(again.w.state().watch.furthest.distance, 25, 'kept, not rebuilt');
+  assert.equal(again.w.state().anchor.maxRange, 25, 'kept, not rebuilt');
 });
 
-test('a restart while sounding: the circle kept, the incidents and results not, a fresh acquisition', (t) => {
+test('a restart while sounding: the circle kept, the incidents and answers not, a fresh acquisition', (t) => {
   const dir = tmpdir(t);
   const first = newWatch(t, { dir });
-  first.w.execute({ id: 'c1', ...DROP }, APP, soon(first.w));
+  first.w.execute({ id: 'c1', ...DROP }, WHO);
   first.until('dragging', at(EQUATOR, 45));
   // a crash: the first watch never stops
   const second = newWatch(t, { dir, prefix: 'r', wall0: first.time.system + 30000 });
-  const state = second.w.state();
-  assert.deepEqual([state.watch.watchId, state.watch.revision, state.watch.state, state.incidents], ['id1', 1, 'acquiring', []]);
+  const block = second.w.state().anchor;
+  assert.deepEqual([block.watchId, block.revision, block.state, block.incidents], ['id1', 1, 'acquiring', undefined]);
   assert.deepEqual(second.alarms, []);
-  assert.deepEqual(second.w.execute({ id: 'c1', ...DROP }, APP, soon(second.w)), { id: 'c1', status: 'failed', reason: 'already_armed', watchId: 'id1', revision: 1 });
+  assert.deepEqual(second.w.execute({ id: 'c1', ...DROP }, WHO), refused('already_armed'));
   assert.equal(second.until('dragging', at(EQUATOR, 45)), 13, 'three samples, then ten seconds');
   assert.equal(second.alarms.at(-1).incident.id, 'r1');
 });
 
-test('a clean stop ends what sounds for its reason and puts the stereo back; the restart has nothing to end', (t) => {
+test('a stop ends what sounds for its reason, restart unless unpaired, and puts the stereo back; the restart has nothing to end', (t) => {
   const dir = tmpdir(t);
   const stereo = recordingStereo();
   const first = newWatch(t, { dir, stereo });
-  first.w.execute({ id: 'c1', ...DROP }, APP, soon(first.w));
+  first.w.execute({ id: 'c1', ...DROP }, WHO);
   first.until('dragging', at(EQUATOR, 45));
   const stopping = [];
   first.w.on('stopping', (s) => stopping.push(s));
   first.w.stop({ reason: 'unpaired' });
   assert.deepEqual(stopping, [{ reason: 'unpaired' }]);
-  assert.deepEqual(first.alarms.map((a) => [a.action, a.reason || null]), [['raised', null], ['ended', 'unpaired']]);
+  assert.deepEqual(first.alarms.at(-1), {
+    type: 'alarm', action: 'ended', incident: { id: 'id2', kind: 'drag', sounding: 1 }, reason: 'unpaired', range: 45, radius: 30,
+  });
   assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']]);
-  assert.deepEqual(first.w.execute({ id: 'c9', command: 'anchor.raise', watchId: 'id1' }), { id: 'c9', status: 'failed', reason: 'busy' });
+  assert.deepEqual(first.w.execute({ id: 'c9', type: 'weigh', watchId: 'id1' }), refused('busy'));
   const saved = fs.readFileSync(stateFile(dir), 'utf8');
   first.second(at(EQUATOR, 45));
   first.w.onDelta(n2kFix(A, EQUATOR));
@@ -198,30 +327,183 @@ test('a clean stop ends what sounds for its reason and puts the stereo back; the
   assert.equal(first.alarms.length, 2);
 
   const again = newWatch(t, { dir, wall0: first.time.system + 1000 });
-  assert.equal(again.w.state().watch.state, 'acquiring');
+  assert.equal(again.w.state().anchor.state, 'acquiring');
   assert.deepEqual(again.alarms, []);
+  again.until('dragging', at(EQUATOR, 45));
+  again.w.stop();
+  assert.deepEqual(again.alarms.map((a) => [a.action, a.reason]), [['raised', undefined], ['ended', 'restart']], 'restart, by default');
 });
 
 test('the stereo: taken when an alarm sounds and again with new settings, put back when silenced, taken again when the silence runs out', (t) => {
   const stereo = recordingStereo();
   const { w, until, seconds, alarms } = newWatch(t, { stereo });
-  w.execute({ id: 'd1', ...DROP }, APP, soon(w));
-  w.execute({ id: 's0', command: 'boat.settings', settings: { stereo: { high: 16 } } }, APP);
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  w.execute({ id: 's0', type: 'settings', stereo: { volume: 16 } }, WHO);
   assert.deepEqual(stereo.calls, [], 'nothing sounds');
   until('dragging', at(EQUATOR, 45));
-  assert.deepEqual(stereo.calls, [['take', { on: true, high: 16 }]]);
+  assert.deepEqual(stereo.calls, [['take', { on: true, volume: 16 }]]);
   seconds(5, at(EQUATOR, 45));
   assert.equal(stereo.calls.length, 1, 'told once while it sounds');
-  w.execute({ id: 's1', command: 'boat.settings', settings: { stereo: { high: 20 } } }, APP);
-  assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, high: 20 }]);
-  w.execute({ id: 's2', command: 'anchor.silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, APP);
+  w.execute({ id: 's1', type: 'settings', stereo: { volume: 20 } }, WHO);
+  assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, volume: 20 }]);
+  w.execute({ id: 's2', type: 'silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, WHO);
   assert.deepEqual(stereo.calls.at(-1), ['putBack']);
   seconds(299, at(EQUATOR, 45));
   assert.equal(stereo.calls.length, 3);
   seconds(1, at(EQUATOR, 45));
-  assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, high: 20 }], 'the silence ran out');
+  assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, volume: 20 }], 'the silence ran out');
   assert.equal(stereo.calls.length, 4);
-  assert.deepEqual(w.state().channels.stereo, { canSound: true, phase: 'idle' });
+  assert.equal(w.state().channels.stereo, 'starting');
+  stereo.playing = 'sounding';
+  assert.equal(w.state().channels.stereo, 'sounding');
+});
+
+test('the stereo\'s word in the state: off as the settings have it; a watch without one, or one that fails, cannot sound it', (t) => {
+  const { w } = newWatch(t, { stereo: recordingStereo() });
+  assert.equal(w.state().channels.stereo, 'ready');
+  w.execute({ id: 's1', type: 'settings', stereo: { on: false } }, WHO);
+  assert.equal(w.state().channels.stereo, 'off');
+  assert.equal(newWatch(t).w.state().channels.stereo, 'unsupported_server');
+  const failing = { take() {}, putBack() {}, word() { throw new Error('no stereo'); } };
+  assert.equal(newWatch(t, { stereo: failing }).w.state().channels.stereo, 'unsupported_server');
+});
+
+test('a test of the stereo: answered once the stereo confirms it, played about 10 s, then put back; sent again, nothing runs', (t) => {
+  const stereo = recordingStereo();
+  const { w, seconds, second } = newWatch(t, { stereo });
+  const answers = [];
+  const test1 = { id: 't1', type: 'test', channel: 'stereo' };
+  assert.equal(w.execute(test1, WHO, { later: (a) => answers.push(a) }), null, 'answered later');
+  assert.deepEqual(stereo.calls, [['take', STEREO]]);
+  assert.equal(w.state().channels.stereo, 'starting');
+  assert.equal(w.execute(test1, WHO, { later: (a) => answers.push(['again', a]) }), null, 'sent again while it waits');
+  assert.deepEqual(w.execute({ id: 't2', type: 'test', channel: 'stereo' }, WHO), refused('busy'), 'another test of the stereo');
+  assert.deepEqual(w.execute({ id: 't3', type: 'test', channel: 'phone' }, WHO, { testPhone: () => true }), APPLIED, 'the phone\'s, meanwhile');
+  seconds(4);
+  assert.deepEqual(answers, []);
+  stereo.playing = 'sounding';
+  second();
+  assert.deepEqual(answers, [APPLIED], 'answered once, through the first');
+  assert.equal(w.state().channels.stereo, 'sounding');
+  assert.deepEqual(w.execute(test1, WHO), APPLIED, 'answered: the answer again');
+  seconds(TEST_PLAY_MS / 1000 - 1);
+  assert.deepEqual(stereo.calls, [['take', STEREO]]);
+  second();
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']], 'put back 10 s after it confirmed');
+  assert.equal(w.state().channels.stereo, 'ready');
+  assert.equal(answers.length, 1);
+});
+
+test('a test of the stereo that does not confirm within 60 s: refused play_unconfirmed, and put back', (t) => {
+  const stereo = recordingStereo();
+  const { w, seconds, second } = newWatch(t, { stereo });
+  const answers = [];
+  w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) });
+  seconds(TEST_CONFIRM_MS / 1000 - 1);
+  assert.deepEqual(answers, []);
+  second();
+  assert.deepEqual(answers, [refused('play_unconfirmed')]);
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']]);
+  assert.deepEqual(w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('play_unconfirmed'), 'kept');
+});
+
+test('a test of the stereo unconfirmed at 60 s: refused with the code the stereo shows, else play_unconfirmed', (t) => {
+  for (const code of ['stereo_missing', 'unsupported_server', 'play_unconfirmed']) {
+    const stereo = recordingStereo();
+    const { w, seconds, second } = newWatch(t, { stereo });
+    const answers = [];
+    w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) });
+    stereo.playing = code;
+    seconds(TEST_CONFIRM_MS / 1000 - 1);
+    assert.deepEqual(answers, [], code);
+    second();
+    assert.deepEqual(answers, [refused(code)], code);
+    assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']], code);
+  }
+});
+
+test('a test of the stereo refused off at once when the settings turn the stereo off while it waits, and put back', (t) => {
+  const stereo = recordingStereo();
+  const { w, second } = newWatch(t, { stereo });
+  const answers = [];
+  w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) });
+  second();
+  assert.deepEqual(w.execute({ id: 's1', type: 'settings', stereo: { volume: 20 } }, WHO), APPLIED);
+  assert.deepEqual(answers, [], 'a new volume: still waiting');
+  assert.deepEqual(w.execute({ id: 's2', type: 'settings', stereo: { on: false } }, WHO), APPLIED);
+  assert.deepEqual(answers, [refused('off')]);
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['take', { on: true, volume: 20 }], ['putBack']]);
+  assert.equal(w.state().channels.stereo, 'off');
+  assert.deepEqual(w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('off'), 'kept');
+});
+
+test('a test of the stereo refused with its word when it cannot play, and busy while an alarm sounds', (t) => {
+  const { w, until } = newWatch(t, { stereo: recordingStereo() });
+  w.execute({ id: 's1', type: 'settings', stereo: { on: false } }, WHO);
+  assert.deepEqual(w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('off'));
+  assert.deepEqual(newWatch(t).w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('unsupported_server'));
+  w.execute({ id: 's2', type: 'settings', stereo: { on: true } }, WHO);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual(w.execute({ id: 't2', type: 'test', channel: 'stereo' }, WHO), refused('busy'));
+  assert.deepEqual(w.execute({ id: 't3', type: 'test', channel: 'phone' }, WHO, { testPhone: () => true }), refused('busy'));
+});
+
+test('an alarm raised during a test of the stereo keeps the stereo: the test\'s end never puts it back', (t) => {
+  const stereo = recordingStereo();
+  const { w, until, seconds, second, alarms } = newWatch(t, { stereo });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('holding', at(EQUATOR, 20));
+  seconds(5, at(EQUATOR, 45)); // outside: the drag's dwell under way
+  const answers = [];
+  assert.equal(w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) }), null);
+  stereo.playing = 'sounding';
+  second(at(EQUATOR, 45));
+  assert.deepEqual(answers, [APPLIED]);
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual(alarms.map((a) => a.action), ['raised']);
+  seconds(TEST_PLAY_MS / 1000 + 5, at(EQUATOR, 45));
+  assert.deepEqual(stereo.calls, [['take', STEREO]], 'taken by the test, kept by the alarm');
+  assert.equal(w.state().channels.stereo, 'sounding');
+  w.execute({ id: 's1', type: 'silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, WHO);
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']], 'put back once nothing sounds');
+});
+
+test('an alarm raised during a test of the stereo that never confirms: the test refused, the stereo kept for the alarm', (t) => {
+  const stereo = recordingStereo();
+  const { w, until, seconds, alarms } = newWatch(t, { stereo });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  const answers = [];
+  w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) });
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual(alarms.map((a) => a.action), ['raised']);
+  seconds(TEST_CONFIRM_MS / 1000, at(EQUATOR, 45));
+  assert.deepEqual(answers, [refused('play_unconfirmed')]);
+  assert.deepEqual(stereo.calls, [['take', STEREO]], 'never put back while the alarm sounds');
+});
+
+test('a test of the phone: applied once its sessions were sent it, else not_listening', (t) => {
+  const { w } = newWatch(t);
+  const sent = [];
+  const phone = (listening) => () => {
+    sent.push(listening);
+    return listening;
+  };
+  assert.deepEqual(w.execute({ id: 'p1', type: 'test', channel: 'phone' }, WHO, { testPhone: phone(false) }), refused('not_listening'));
+  assert.deepEqual(w.execute({ id: 'p2', type: 'test', channel: 'phone' }, WHO, { testPhone: phone(true) }), APPLIED);
+  assert.deepEqual(w.execute({ id: 'p2', type: 'test', channel: 'phone' }, WHO, { testPhone: phone(true) }), APPLIED, 'sent again');
+  assert.deepEqual(sent, [false, true], 'nothing run twice');
+  assert.deepEqual(w.execute({ id: 'p3', type: 'test', channel: 'phone' }, WHO), refused('not_listening'), 'no phone to test');
+});
+
+test('a stop while a test of the stereo waits: never answered, and the stereo put back', (t) => {
+  const stereo = recordingStereo();
+  const { w } = newWatch(t, { stereo });
+  const answers = [];
+  w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) });
+  w.stop();
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']]);
+  assert.deepEqual(answers, []);
 });
 
 test('a save that fails: commands applied all the same, the fault shown, the watch judged on, saved again once it can be', (t) => {
@@ -229,14 +511,14 @@ test('a save that fails: commands applied all the same, the fault shown, the wat
   w.store.save = () => {
     throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
   };
-  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, APP, soon(w)), { id: 'c1', status: 'applied', watchId: 'id1', revision: 1 });
-  assert.deepEqual(w.state().faults, ['unsaved']);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  assert.deepEqual(w.faults(), ['unsaved']);
   assert.deepEqual(w.statusSnapshot(), { armed: true, state: 'acquiring', faults: ['unsaved'] });
   assert.equal(fs.existsSync(stateFile(dir)), false);
   assert.equal(until('dragging', at(EQUATOR, 45)), 13, 'judged all the same');
   delete w.store.save;
-  assert.equal(w.execute({ id: 'c2', command: 'anchor.adjust', watchId: 'id1', revision: 1, radius: 60 }, APP).status, 'applied');
-  assert.deepEqual(w.state().faults, []);
+  assert.deepEqual(w.execute({ id: 'c2', type: 'adjust', watchId: 'id1', revision: 1, radius: 60 }, WHO), APPLIED);
+  assert.deepEqual(w.faults(), []);
   assert.equal(readState(dir).watch.radius, 60);
 });
 
@@ -248,9 +530,9 @@ test('a state.json that cannot be read: set aside, the recovery shown, not armed
   assert.equal(fs.readFileSync(`${stateFile(dir)}.corrupt`, 'utf8'), '{"v":1,"watch":');
   assert.equal(fs.existsSync(stateFile(dir)), false);
   assert.deepEqual(w.statusSnapshot(), { armed: false, state: 'disarmed', faults: ['recovery_needed'] });
-  assert.deepEqual(w.state().faults, ['recovery_needed']);
-  assert.equal(w.execute({ id: 'c1', ...DROP }, APP, soon(w)).status, 'applied');
-  assert.deepEqual(w.state().faults, [], 'a new watch: the notice ends');
+  assert.equal(w.state().anchor, null);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  assert.deepEqual(w.faults(), [], 'a new watch: the notice ends');
   assert.equal(readState(dir).watch.watchId, 'id1');
 });
 
@@ -260,18 +542,18 @@ test('a state.json from a newer version, or whose watch cannot be: set aside the
     fs.mkdirSync(path.join(dir, 'anchor-watch'));
     fs.writeFileSync(stateFile(dir), JSON.stringify(data));
     const { w } = newWatch(t, { dir });
-    assert.deepEqual([w.state().watch.state, w.state().faults], ['disarmed', ['recovery_needed']]);
+    assert.deepEqual([w.state().anchor, w.faults()], [null, ['recovery_needed']]);
     assert.deepEqual(JSON.parse(fs.readFileSync(`${stateFile(dir)}.corrupt`, 'utf8')), data);
   }
 });
 
 test('a 70 s stall: the evidence is gone, so the next tick finds the position lost; the dwell starts again', (t) => {
   const { w, until, seconds, second, time, alarms } = newWatch(t);
-  w.execute({ id: 'd3', ...DROP }, APP, soon(w));
+  w.execute({ id: 'd3', ...DROP }, WHO);
   until('holding', at(EQUATOR, 10));
   seconds(5, at(EQUATOR, 45));
   time.advance(69000);
-  assert.equal(w.state().checkedAgo, 69000);
+  assert.equal(w.clock.monoNow() - w.checkedMono, 69000);
   second(at(EQUATOR, 45));
   assert.equal(w.judge.state(), 'position_lost');
   assert.deepEqual(alarms.map((a) => [a.action, a.incident.kind]), [['raised', 'position_lost']]);
@@ -282,76 +564,83 @@ test('a 70 s stall: the evidence is gone, so the next tick finds the position lo
   assert.equal(until('dragging', at(EQUATOR, 45)), 10);
 });
 
+test('its last check: moved by each tick that judges, not by one that fails; the tick told either way', (t) => {
+  const { w, second, debug } = newWatch(t);
+  let ticks = 0;
+  w.on('tick', () => { ticks += 1; });
+  second();
+  const checked = w.checkedMono;
+  assert.equal(checked, w.clock.monoNow());
+  w.judge.tick = () => {
+    throw new Error('broken');
+  };
+  second();
+  assert.equal(w.checkedMono, checked);
+  assert.ok(debug.some((line) => line.includes('judging failed (broken)')));
+  delete w.judge.tick;
+  second();
+  assert.equal(w.checkedMono, w.clock.monoNow());
+  assert.equal(ticks, 3);
+});
+
 test('the wall clock jumping an hour back changes no verdict', (t) => {
   const run = (jump) => {
-    const { w, until, seconds, time, alarms } = newWatch(t);
-    w.execute({ id: 'd4', ...DROP }, APP, soon(w));
-    const droppedAt = w.record.droppedAt;
+    const { w, until, seconds, time } = newWatch(t);
+    w.execute({ id: 'd4', ...DROP }, WHO);
     until('holding', at(EQUATOR, 10));
     seconds(4, at(EQUATOR, 45));
     if (jump) time.system -= 3600 * 1000;
-    const took = until('dragging', at(EQUATOR, 45));
-    return { took, raisedAt: alarms[0].at, droppedAt };
+    return until('dragging', at(EQUATOR, 45));
   };
-  const steady = run(false);
-  const jumped = run(true);
-  assert.equal(jumped.took, steady.took);
-  assert.equal(jumped.raisedAt, steady.raisedAt - 3600 * 1000, 'told at the time it was given');
-  assert.equal(jumped.droppedAt, steady.droppedAt);
+  assert.equal(run(true), run(false));
 });
 
 test('settings: saved, shown, and refused out of range', (t) => {
   const { w, dir } = newWatch(t);
-  const set = { id: 's1', command: 'boat.settings', settings: { stereo: { high: 20 } } };
-  assert.deepEqual(w.execute(set, APP), { id: 's1', status: 'applied' });
-  assert.deepEqual(readState(dir).settings, { stereo: { on: true, high: 20 } });
-  assert.deepEqual(w.state().settings, { stereo: { on: true, high: 20 } });
-  assert.equal(w.execute({ id: 's2', command: 'boat.settings', settings: { stereo: { high: 25 } } }, APP).reason, 'out_of_range');
-  assert.deepEqual(w.settings, { stereo: { on: true, high: 20 } });
+  assert.deepEqual(w.execute({ id: 's1', type: 'settings', stereo: { volume: 20 } }, WHO), APPLIED);
+  assert.deepEqual(readState(dir).settings, { stereo: { on: true, volume: 20 } });
+  assert.deepEqual(w.state().settings, { stereo: { on: true, volume: 20 } });
+  assert.deepEqual(w.execute({ id: 's2', type: 'settings', stereo: { volume: 25 } }, WHO), refused('out_of_range'));
+  assert.deepEqual(w.execute({ id: 's3', type: 'settings', stereo: { on: false, volume: 'loud' } }, WHO), refused('invalid'));
+  assert.deepEqual(w.settings, { stereo: { on: true, volume: 20 } });
 });
 
-test('the state: the boat, its readings, a drop here, the settings, and what is not known left out', (t) => {
-  const self = {};
-  const { w, second } = newWatch(t, { app: { getSelfPath: (p) => self[p] } });
-  let state = w.state();
-  assert.deepEqual(state.boat, { here: { possible: false, reason: 'no_fix' } });
-  assert.equal(state.runId, 'run');
-  assert.deepEqual(state.channels.stereo, { canSound: false, why: 'unavailable' });
-  assert.deepEqual(state.settings, { stereo: STEREO });
-  w.readings.put('navigation.headingTrue', 1);
-  w.readings.put('navigation.speedOverGround', 0.123);
-  w.readings.put('environment.depth.belowTransducer', 6.5);
-  w.readings.put('environment.wind.speedApparent', 7);
-  w.readings.put('environment.wind.angleApparent', -0.5);
-  second(at(EQUATOR, 3));
-  state = w.state();
-  assert.deepEqual(state.boat.fix, { method: 'GNSS Fix', satellites: 10, hdop: 0.8 });
-  assert.deepEqual([state.boat.source, state.boat.age], [A, 0]);
-  assert.deepEqual(state.boat.heading, { value: 1, type: 'true', age: 1000 });
-  assert.deepEqual(state.boat.here, { possible: true, placed: 'antenna' });
-  assert.equal(state.boat.speed, 0.12);
-  assert.deepEqual(state.boat.depth, { value: 6.5, below: 'transducer' });
-  assert.deepEqual(state.boat.wind, { speed: 7, angle: -0.5, kind: 'apparent' });
-  assert.deepEqual(Object.keys(state), ['t', 'checkedAt', 'checkedAgo', 'runId', 'watch', 'incidents', 'boat', 'channels', 'settings', 'faults']);
-  self['sensors.gps.fromBow.value'] = 4;
-  assert.deepEqual(w.state().boat.here, { possible: true, placed: 'bow' });
+test('the boat: a fix under a minute old, and the heading in degrees true from a reading under a minute old, nothing else', (t) => {
+  const { w, second, time } = newWatch(t);
+  assert.deepEqual(w.state().boat, {});
+  w.readings.put('navigation.headingTrue', Math.PI / 2);
+  w.readings.put('navigation.speedOverGround', 2);
+  second({ lat: 12.345678949, lon: -45.678912351 });
+  const boat = { position: { lat: 12.3456789, lon: -45.6789124 }, heading: 90 };
+  assert.deepEqual(w.state().boat, boat);
+  time.advance(59000);
+  assert.deepEqual(w.state().boat, boat, 'the heading a minute old, the fix 59 s');
+  time.advance(1001);
+  assert.deepEqual(w.state().boat, {}, 'over a minute old: left out');
+  w.readings.put('navigation.headingTrue', (359.96 * Math.PI) / 180);
+  assert.deepEqual(w.state().boat, { heading: 0 }, 'at least 0 and under 360');
+  w.readings.put('navigation.headingTrue', -Math.PI / 2);
+  assert.deepEqual(w.state().boat, { heading: 270 });
+  w.readings.put('navigation.headingTrue', null);
+  w.readings.put('navigation.headingMagnetic', 1);
+  w.readings.put('navigation.magneticVariation', -0.1);
+  assert.equal(w.state().boat.heading, 51.6, 'magnetic, with the variation');
 });
 
-test('the track: while armed, the samples since the last, every 10 s', (t) => {
-  const { w, seconds } = newWatch(t);
-  const sent = [];
-  w.on('track', (samples) => sent.push(samples));
-  seconds(3, at(EQUATOR, 10));
-  assert.deepEqual(sent, [], 'not armed');
-  w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  seconds(25, at(EQUATOR, 10));
-  assert.deepEqual(sent.map((s) => s.length), [1, 10, 10]);
-  const p = at(EQUATOR, 10);
-  assert.deepEqual(sent[0][0].position, { lat: Math.round(p.lat * 1e7) / 1e7, lon: Math.round(p.lon * 1e7) / 1e7 });
-  assert.equal(sent[2].at(-1).at - sent[1][0].at, 19000);
-  w.execute({ id: 'c2', command: 'anchor.raise', watchId: 'id1' }, APP);
-  seconds(15, at(EQUATOR, 10));
-  assert.equal(sent.length, 3, 'weighed');
+test('the boat: her latest usable fix, kept through fixes that do not qualify until it is a minute old', (t) => {
+  const { w, second, time } = newWatch(t);
+  const fix = (position, quality) => {
+    time.advance(1000);
+    w.onDelta(n2kFix(A, position, quality));
+    w.tick();
+  };
+  second(EQUATOR);
+  fix(at(EQUATOR, 500), { satellites: 2 });
+  assert.deepEqual(w.state().boat, { position: EQUATOR }, 'a jump on 2 satellites: not shown');
+  for (let s = 2; s < 60; s++) fix(at(EQUATOR, 20), { method: 'no GPS' });
+  assert.deepEqual(w.state().boat, { position: EQUATOR }, 'fixes with no GPS: the usable one, 59 s old');
+  time.advance(1001);
+  assert.deepEqual(w.state().boat, {}, 'over a minute old: left out');
 });
 
 test('listeners that throw: the stereo still told, the other listeners still called, and nothing thrown out of a tick or a command', (t) => {
@@ -363,8 +652,8 @@ test('listeners that throw: the stereo still told, the other listeners still cal
   const alarms = [];
   w.on('alarm', fail);
   w.on('alarm', (a) => alarms.push(a.action));
-  for (const event of ['state', 'status', 'track']) w.on(event, fail);
-  assert.equal(w.execute({ id: 'c1', ...DROP }, APP, soon(w)).status, 'applied');
+  for (const event of ['tick', 'status']) w.on(event, fail);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
   until('holding', at(EQUATOR, 20));
   until('dragging', at(EQUATOR, 45));
   assert.deepEqual(stereo.calls, [['take', STEREO]]);
@@ -372,33 +661,24 @@ test('listeners that throw: the stereo still told, the other listeners still cal
   assert.ok(debug.some((line) => line.includes("'alarm' listener failed")));
 });
 
-test('every command: an id needed, a drop\'s deadline needed, and no silence of all', (t) => {
-  const { w, until } = newWatch(t);
-  const busy = (id) => ({ id, status: 'failed', reason: 'busy', detail: 'clock_untrusted' });
-  assert.deepEqual(w.execute(DROP, APP, soon(w)), { id: null, status: 'failed', reason: 'unsupported' });
-  assert.deepEqual(w.execute({ id: 'x'.repeat(129), ...DROP }, APP, soon(w)), { id: null, status: 'failed', reason: 'unsupported' });
-  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, APP), busy('c1'));
-  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, APP, { deadline: NaN }), busy('c1'));
-  assert.deepEqual(w.execute({ id: 'c1', ...DROP }), busy('c1'), 'from anyone');
-  const applied = w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  assert.equal(applied.status, 'applied', 'nothing kept of the drops without a deadline');
-  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, APP), applied, 'sent again: its result, with no deadline');
-  assert.deepEqual(w.execute({ id: 'c4', ...DROP }, APP), busy('c4'));
-  until('dragging', at(EQUATOR, 45));
-  assert.equal(w.execute({ id: 'c2', command: 'anchor.silence', all: true }, APP).reason, 'unsupported');
-  assert.equal(w.state().incidents[0].silenced, undefined);
-});
+test('every command: an Id, else invalid and nothing kept; a type it knows, else unsupported; no deadline; busy unless running', (t) => {
+  const { clock } = controlledClock();
+  const idle = new Watch({ app: { selfContext: SELF }, clock, dir: path.join(tmpdir(t), 'anchor-watch'), autoTick: false });
+  assert.deepEqual(idle.execute({ id: 'c1', ...DROP }, WHO), refused('busy'), 'not started');
 
-test('a move: the anchor placed by whoever moved it, a resize leaving that as it was', (t) => {
   const { w } = newWatch(t);
-  const SECOND = { via: 'app', member: 'N', phone: 'Q' };
-  w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  assert.deepEqual(w.state().watch.anchor.by, APP);
-  const move = { id: 'c2', command: 'anchor.adjust', watchId: 'id1', revision: 1, placement: { type: 'position', kind: 'chart', position: at(EQUATOR, 4) } };
-  assert.equal(w.execute(move, SECOND).status, 'applied');
-  assert.deepEqual(w.state().watch.anchor.by, SECOND);
-  assert.equal(w.execute({ id: 'c3', command: 'anchor.adjust', watchId: 'id1', revision: 2, radius: 50 }, APP).status, 'applied');
-  assert.deepEqual(w.state().watch.anchor.by, SECOND);
+  for (const id of [undefined, null, '', 'x'.repeat(65), 'é', 7, {}]) {
+    assert.deepEqual(w.execute({ ...DROP, id }, WHO), refused('invalid'), JSON.stringify(id));
+  }
+  for (const command of [null, 'drop', [DROP], 7]) assert.deepEqual(w.execute(command, WHO), refused('invalid'));
+  assert.equal(w.armed, false, 'nothing ran');
+  assert.equal(w.results.size, 0, 'nothing kept');
+  assert.deepEqual(w.execute({ id: 'u1', type: 'anchor.set', radius: 30 }, WHO), refused('unsupported'));
+  assert.deepEqual(w.execute({ id: 'u1', ...DROP }, WHO), refused('unsupported'), 'the same id: the same answer');
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP, deadline: 0 }, WHO), APPLIED, 'no deadline');
+  w.stop();
+  assert.deepEqual(w.execute({ id: 'c2', type: 'weigh', watchId: 'id1' }, WHO), refused('busy'));
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), refused('busy'), 'stopped');
 });
 
 test('the wall time: navigation.datetime from the receiver followed, not another\'s, else the session clock\'s', (t) => {
@@ -415,8 +695,6 @@ test('the wall time: navigation.datetime from the receiver followed, not another
   w.onDelta(datetime(B, time.system - 2 * YEAR));
   assert.equal(w.clock.wallNow(), time.system + YEAR, 'the session clock and another receiver left out');
   assert.equal(clock.wallNow(), time.system - YEAR, 'the session clock as it was');
-  w.execute({ id: 'c1', ...DROP }, APP, soon(w));
-  assert.equal(w.record.droppedAt, time.system + YEAR);
   time.advance(GNSS_CURRENT_MS + 1000);
   clock.noteGnss(iso(time.system - YEAR));
   assert.equal(w.clock.wallNow(), time.system - YEAR, 'the session clock\'s once the receiver\'s is not current');
