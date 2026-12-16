@@ -22,7 +22,7 @@ const { controlledClock, sleep } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
 
-const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
+const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
 const A = 'can0.receiver-a';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
 const WHO = { member: 'M', name: 'P' };

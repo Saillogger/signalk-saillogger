@@ -38,7 +38,7 @@ function fromApp(watch, command) {
 const PAIRING = '/saillogger/v1/pairing';
 const UNLINKED = { status: 410, body: { error: 'unlinked' } };
 const CLAIMED = { status: 200, body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat' } };
-const FUSION_TIMING = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
+const FUSION_TIMING = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
 
 const ROUTES = {
   'POST /pairing': { status: 200, body: { state: 'pending', serverTime: SERVER_TIME } },
