@@ -605,16 +605,18 @@ test('settings: saved, shown, and refused out of range', (t) => {
   assert.deepEqual(w.settings, { stereo: { on: true, volume: 20 } });
 });
 
-test('the boat: a fix under a minute old, and the heading in degrees true from a reading under a minute old, nothing else', (t) => {
+test('the boat: a fix under a minute old with its age, and the heading in degrees true from a reading under a minute old, nothing else', (t) => {
   const { w, second, time } = newWatch(t);
   assert.deepEqual(w.state().boat, {});
   w.readings.put('navigation.headingTrue', Math.PI / 2);
   w.readings.put('navigation.speedOverGround', 2);
   second({ lat: 12.345678949, lon: -45.678912351 });
-  const boat = { position: { lat: 12.3456789, lon: -45.6789124 }, heading: 90 };
-  assert.deepEqual(w.state().boat, boat);
-  time.advance(59000);
-  assert.deepEqual(w.state().boat, boat, 'the heading a minute old, the fix 59 s');
+  const position = { lat: 12.3456789, lon: -45.6789124 };
+  assert.deepEqual(w.state().boat, { position, fixAge: 0, heading: 90 });
+  time.advance(1999);
+  assert.equal(w.state().boat.fixAge, 1, 'whole seconds');
+  time.advance(57001);
+  assert.deepEqual(w.state().boat, { position, fixAge: 59, heading: 90 }, 'the heading a minute old, the fix 59 s');
   time.advance(1001);
   assert.deepEqual(w.state().boat, {}, 'over a minute old: left out');
   w.readings.put('navigation.headingTrue', (359.96 * Math.PI) / 180);
@@ -636,9 +638,9 @@ test('the boat: her latest usable fix, kept through fixes that do not qualify un
   };
   second(EQUATOR);
   fix(at(EQUATOR, 500), { satellites: 2 });
-  assert.deepEqual(w.state().boat, { position: EQUATOR }, 'a jump on 2 satellites: not shown');
+  assert.deepEqual(w.state().boat, { position: EQUATOR, fixAge: 1 }, 'a jump on 2 satellites: not shown');
   for (let s = 2; s < 60; s++) fix(at(EQUATOR, 20), { method: 'no GPS' });
-  assert.deepEqual(w.state().boat, { position: EQUATOR }, 'fixes with no GPS: the usable one, 59 s old');
+  assert.deepEqual(w.state().boat, { position: EQUATOR, fixAge: 59 }, 'fixes with no GPS: the usable one, 59 s old');
   time.advance(1001);
   assert.deepEqual(w.state().boat, {}, 'over a minute old: left out');
 });
