@@ -17,10 +17,11 @@ const { FakeApp, controlledClock, sleep, testRuntime } = require('./helpers/fake
 const { tmpdir } = require('./helpers/tmp');
 const { EQUATOR, at, n2kFix, recordingStereo } = require('./helpers/anchor');
 const { phone, connect, handshake } = require('./helpers/phone');
+const { FakeClock } = require('./helpers/mdns');
 
 const SERVER_TIME = 1765000000000;
 const A = 'can0.receiver-a';
-const COMMANDS = ['drop', 'adjust', 'weigh', 'silence', 'settings', 'test'];
+const COMMANDS = ['drop', 'adjust', 'weigh', 'silence', 'settings', 'test', 'check'];
 const OWNER = phone({ role: 'owner', member: '7' });
 const CREW = phone({ member: '4821' });
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
@@ -36,8 +37,10 @@ async function until(predicate, what, ms = 4000) {
 
 /**
  * The paired plugin, her phones OWNER and CREW, its watch ticked by the
- * test on a controlled clock, with a recording stereo: { app, runtime,
- * stereo, watch(), second(position), open(who, options) }.
+ * test on a controlled clock, with a recording stereo, and the boat
+ * check's timers the test's: { app, runtime, stereo, checkTimers, watch(),
+ * second(position), open(who, options), advance(ms) }. What the plugin
+ * sends to NMEA 2000 is kept in app.sent.
  */
 async function startPlugin(t, { watchPort = {} } = {}) {
   const mock = fakeServer({
@@ -52,10 +55,13 @@ async function startPlugin(t, { watchPort = {} } = {}) {
   const dir = tmpdir(t);
   new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source: 'app', collectorId: 'TESTCOLLECTOR1234X', anchorOnly: true, label: 'Test Boat' }));
   const app = new FakeApp({ dataDir: dir });
+  app.sent = [];
+  app.on('nmea2000JsonOut', (msg) => app.sent.push(msg));
   const time = controlledClock();
   const stereo = recordingStereo();
+  const checkTimers = new FakeClock();
   const runtime = new Runtime(app, {}, testRuntime({
-    env: { SAILLOGGER_API_URL: url }, clock: time.clock, anchor: { autoTick: false, stereo }, watchPort,
+    env: { SAILLOGGER_API_URL: url }, clock: time.clock, anchor: { autoTick: false, stereo }, watchPort, boatCheck: { timers: checkTimers },
   }));
   assert.equal(runtime.start(), true);
   t.after(() => runtime.stop());
@@ -75,7 +81,7 @@ async function startPlugin(t, { watchPort = {} } = {}) {
     c.welcome = answer;
     return c;
   };
-  return { app, runtime, stereo, watch, second, open };
+  return { app, runtime, stereo, checkTimers, watch, second, open, advance: (ms) => time.time.advance(ms) };
 }
 
 let syncs = 0;
@@ -118,7 +124,7 @@ function dragging({ watch, second }) {
   return watch().state().anchor.incidents[0];
 }
 
-test('an app session: welcome with the six commands, then the state; an extension: no commands, and no state', async (t) => {
+test('an app session: welcome with the seven commands, the check last, then the state; an extension: no commands, and no state', async (t) => {
   const { open, watch } = await startPlugin(t);
   const app = await open(OWNER);
   assert.deepEqual(app.welcome, { type: 'welcome', member: '7', role: 'owner', commands: COMMANDS });
@@ -147,7 +153,7 @@ test('the state again when it changes, looked at each tick, on every app session
   await sleep(100);
   assert.deepEqual([owner.lines.length, crew.lines.length], [owner.read, crew.read], 'nothing changed: nothing sent');
   second(EQUATOR);
-  await both((state) => assert.deepEqual(state.boat, { position: EQUATOR }));
+  await both((state) => assert.deepEqual(state.boat, { position: EQUATOR, fixAge: 0 }));
   const ownerExtension = await open(OWNER, { extension: true });
   second();
   await both((state) => assert.deepEqual(state.channels, { stereo: 'ready', phones: 1 }));
@@ -164,6 +170,18 @@ test('the state again when it changes, looked at each tick, on every app session
   second();
   await both((state) => assert.equal(state.channels.phones, 0));
   assert.ok([...ownerExtension.lines, ...crewExtension.lines].every((line) => line.type !== 'state'), 'never on an extension');
+});
+
+test('the state every second while it gives the boat\'s position, changed or not: the same fix each second, of age 0 each time, sent each time', async (t) => {
+  const plugin = await startPlugin(t);
+  const owner = await openApp(plugin, OWNER);
+  plugin.second(EQUATOR);
+  const state = await owner.next();
+  assert.deepEqual(state.boat, { position: EQUATOR, fixAge: 0 });
+  for (let i = 0; i < 3; i++) {
+    plugin.second(EQUATOR);
+    assert.deepEqual(await owner.next(), state);
+  }
 });
 
 test('a command applied: its alarms, then the state on every app session, then its result; refused: its result alone', async (t) => {
@@ -230,9 +248,9 @@ test('an id sent again: the same answer, refusals too, nothing run twice; an id 
   assert.deepEqual(await ask(again, { ...DROP, id: 'c3' }), refused('c3', 'already_armed'), 'on a session of its own');
 });
 
-test('an extension, after welcome: the latest alarm of each incident that sounds, the oldest first, before any ping; its commands not taken', async (t) => {
+test('an extension, after welcome: the latest alarm of each incident that sounds, the oldest first, before any ping; its commands and its check not taken', async (t) => {
   const plugin = await startPlugin(t, { watchPort: { timing: { pingMs: 60 } } });
-  const { open, second, watch } = plugin;
+  const { app, open, second, watch } = plugin;
   const drag = dragging(plugin);
   watch().execute({ id: 'c1', type: 'silence', incidents: [{ id: drag.id, sounding: 1 }] }, {});
   for (let i = 0; i < 60; i++) second();
@@ -253,9 +271,11 @@ test('an extension, after welcome: the latest alarm of each incident that sounds
 
   const extension = await open(OWNER, { extension: true });
   extension.send({ type: 'weigh', id: 'e1', watchId: watch().record.watchId });
+  extension.send({ type: 'check', id: 'e2' });
   extension.send({ type: 'nothing' });
   await sleep(150);
   assert.equal(watch().armed, true, 'not weighed');
+  assert.deepEqual(app.sent, [], 'not checked');
   assert.ok(extension.lines.every((line) => line.type !== 'result'), 'not answered');
 
   watch().execute({ id: 'c2', type: 'weigh', watchId: watch().record.watchId });
@@ -319,6 +339,48 @@ test('a stop while a test of the stereo waits: no answer, only stopping', async 
   await owner.waitClosed();
   assert.deepEqual(owner.lines.at(-1), { type: 'stopping', reason: 'restart' });
   assert.ok(!owner.lines.some((line) => line.id === 't1'));
+});
+
+test('a check: one boat check answers every app session that asked, each with its id, in a result applied with the findings alone', async (t) => {
+  const plugin = await startPlugin(t);
+  const { app, runtime, checkTimers, advance } = plugin;
+  const owner = await openApp(plugin, OWNER);
+  const crew = await openApp(plugin, CREW);
+  owner.send({ type: 'check', id: 'k1' });
+  await sync(owner);
+  crew.send({ type: 'check', id: 'k2' });
+  crew.send({ type: 'check', id: 7 });
+  await sync(crew);
+  assert.equal(app.sent.length, 1, 'one check');
+  checkTimers.advance(3000);
+  const check = { nmea2000: false, canSend: null, fusion: null, ...runtime.gx, signalkVersion: '2.37.0', signalkForStereo: true };
+  const result = (id) => ({ type: 'result', id, status: 'applied', check });
+  assert.deepEqual(await resultOf(owner, 'k1'), result('k1'));
+  assert.deepEqual(await resultOf(crew, null), result(null), 'an id that is not an Id: null');
+  assert.deepEqual(owner.lines.slice(owner.read), [result('k1')], 'no state before it');
+  assert.deepEqual(crew.lines.slice(crew.read), [result('k2'), result(null)]);
+
+  assert.deepEqual(await ask(crew, { type: 'check', id: 'k3' }), result('k3'), 'within 10 s of its start: at once');
+  assert.equal(app.sent.length, 1);
+  advance(10000);
+  owner.send({ type: 'check', id: 'k1' });
+  await until(() => app.sent.length === 2, 'a new check, for the same id: not kept by it');
+  checkTimers.advance(3000);
+  await until(() => owner.lines.filter((line) => line.id === 'k1').length === 2, 'its answer');
+});
+
+test('a stop while a check runs: no answer, only stopping; its timer cleared, and its one listener kept', async (t) => {
+  const { app, open, runtime, checkTimers } = await startPlugin(t);
+  const owner = await open(OWNER);
+  const listeners = app.listenerCount('N2KAnalyzerOut');
+  owner.send({ type: 'check', id: 'k1' });
+  await until(() => app.sent.length === 1, 'the check');
+  assert.deepEqual([app.listenerCount('N2KAnalyzerOut'), checkTimers.pending], [listeners + 1, 1]);
+  await runtime.stop();
+  await owner.waitClosed();
+  assert.deepEqual(owner.lines.at(-1), { type: 'stopping', reason: 'restart' });
+  assert.ok(!owner.lines.some((line) => line.id === 'k1'));
+  assert.deepEqual([app.listenerCount('N2KAnalyzerOut'), checkTimers.pending], [listeners + 1, 0]);
 });
 
 test('stopping: what sounds ends, on every session, before stopping: restart, or unpaired when Saillogger ended the pairing', async (t) => {
