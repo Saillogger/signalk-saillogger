@@ -146,18 +146,15 @@ test('the furthest is the largest median, kept through a new radius', () => {
   assert.ok(Math.abs(judge.furthest - 21) < 1e-6);
 });
 
-test('a move during a silence: the early resound is measured from the baseline as it is from the new anchor', () => {
+test('a silenced drag sounds again only when its silence runs out, however far the boat goes', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 13, 50); // raised at 13
   const [silenced] = judge.silence(13000, [{ id: 'I1' }], { member: 'M' });
   assert.equal(silenced.action, 'silenced');
-  // The baseline is 50 m out; the margin is 20 m. The anchor moves 10 m out: the baseline is 40 m away.
   judge.adjust(14000, { anchor: at(EQUATOR, 10) });
-  judge.adjust(14000, { radius: 100 }); // the margin is still the one at the silence
-  const events = run(15, 30, 59.9, { from: EQUATOR });
-  assert.deepEqual(events, [], '49.9 m from the new anchor: under 40 + 20');
-  const resounded = run(31, 33, 70.1, { from: EQUATOR });
-  assert.deepEqual(brief(resounded), [[32, 'resounded', 'I1', 2]], '60.1 m from the new anchor, at the first median that far');
+  judge.adjust(14000, { radius: 40 });
+  assert.deepEqual(run(14, 312, 500, { from: EQUATOR }), [], '490 m from the new anchor, with a move and a new radius: still silent');
+  assert.deepEqual(brief(run(313, 313, 500, { from: EQUATOR })), [[313, 'resounded', 'I1', 2]], 'five minutes after the silence');
 });
 
 test('drag and GPS lost together, then both conditions clear and the incidents sound on', () => {
