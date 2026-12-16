@@ -1,6 +1,6 @@
 # Saillogger
 
-Saillogger is a feature-rich, fully automated, and maintenance-free marine logbook and monitoring solution built by boaters for boaters. This Signal K plugin sends your boat to [Saillogger](https://saillogger.com/): her track for the automatic logbook, the readings for remote monitoring and alerts, and the AIS targets around her.
+Saillogger is a feature-rich, fully automated, and maintenance-free marine logbook and monitoring solution built by boaters for boaters. This Signal K plugin sends your boat's track, readings and nearby AIS targets to [Saillogger](https://saillogger.com/), for the automatic logbook, remote monitoring and alerts.
 
 See [announcements](https://community.saillogger.com/category/5/announcements-and-new-features) for release history.
 
@@ -12,7 +12,7 @@ See [announcements](https://community.saillogger.com/category/5/announcements-an
    - from the **Anchor Alarm by Saillogger** app, on a phone connected to the boat's network ([below](#pairing));
    - or copy your boat's **Collector ID** from **Settings › Boat** on saillogger.com, in the **Identity** card, and paste it into the plugin's configuration. The plugin stores it, then clears the field.
 
-The plugin's status line in the Signal K admin says whether it is paired and what it is doing. Keep the Collector ID private: whoever holds it can report as your boat. Only one device should report a boat at a time, or her trips are logged twice.
+The plugin's status line in the Signal K admin says whether it is paired and what it is doing. Keep the Collector ID private: whoever holds it can report as your boat. Only one device should report a boat at a time, or its trips are logged twice.
 
 ## Pairing
 
@@ -33,7 +33,7 @@ While it is paired, the app opens sessions with the plugin on its watch port, **
 ## What it sends
 
 - **Telemetry, once a minute** while a GPS position arrives: the position, the highest speed over ground and the strongest apparent wind of the minute, with its angle, the course and heading, engine hours while an engine runs, the anchor watch if an anchor alarm plugin keeps one, and every reading you chose under **Settings › Sensors** on saillogger.com. A reading that did not arrive is left out, never sent as zero.
-- **Boat details**, hourly: her name, MMSI, dimensions and type as Signal K knows them, the plugin version, the device it runs on and a serial number derived from its machine ID, and the list of readings the boat offers, so you can pick them on saillogger.com.
+- **Boat details**, hourly: the boat's name, MMSI, dimensions and type as Signal K knows them, the plugin version, the device it runs on and a serial number derived from its machine ID, and the list of readings the boat offers, so you can pick them on saillogger.com.
 - **AIS targets**, every five minutes, if you turned that on in Saillogger: new position reports of the targets your receiver hears, with their names and details.
 - **DSC calls** from your VHF radio, right away ([below](#dsc-calls)).
 
