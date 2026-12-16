@@ -271,6 +271,18 @@ test('an adjust: a change raises the revision, none keeps it; the anchor moved, 
   assert.deepEqual(w.execute({ id: 'c7', type: 'adjust', watchId: 'id1', revision: 3, radius: 60 }, WHO), refused('no_watch'));
 });
 
+test('an adjust that puts the boat within the new circle ends a silenced drag at once: its alarm goes, and the watch holds', (t) => {
+  const { w, until, alarms } = newWatch(t);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  w.execute({ id: 'c2', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] }, WHO);
+  assert.deepEqual(w.execute({ id: 'c3', type: 'adjust', watchId: 'id1', revision: 1, radius: 46 }, WHO), APPLIED);
+  const last = alarms[alarms.length - 1];
+  assert.deepEqual([last.action, last.incident.id, last.reason, last.radius], ['ended', 'id2', 'cleared', 46]);
+  assert.equal(w.state().anchor.state, 'holding');
+  assert.equal(w.state().anchor.incidents, undefined);
+});
+
 test('the furthest: saved with the watch\'s other saves and when it stops, and back with the watch after a restart', (t) => {
   const dir = tmpdir(t);
   const first = newWatch(t, { dir });
