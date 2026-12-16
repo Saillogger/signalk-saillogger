@@ -386,6 +386,14 @@ test('another program holding the port on a later address moves every address to
   assert.ok(lines.includes(`watch port: port ${held} is in use on 127.0.0.1: another is taken, for every address`));
 });
 
+test('the status holds when a listener\'s address can no longer be read, its interface gone', async (t) => {
+  const { wp } = await startPort(t);
+  for (const entry of wp._listeners.values()) {
+    entry.server.address = () => { throw Object.assign(new Error('ENXIO: no such device or address, uv_if_indextoiid'), { code: 'ENXIO' }); };
+  }
+  assert.deepEqual(wp.status.listening, [{ address: '127.0.0.1', port: wp.port }]);
+});
+
 test('a key or certificate that cannot be used throws at once', () => {
   assert.throws(() => new WatchPort({ key: 'not a key', cert: DEVICE.cert, keyId: DEVICE.id }));
 });

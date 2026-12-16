@@ -259,6 +259,16 @@ test('interfaces that cannot be read leave the listeners as they are', async (t)
   assert.ok(lines.some((l) => /network interfaces could not be read/.test(l)));
 });
 
+test('the status holds when a listener\'s address can no longer be read, its interface gone', async (t) => {
+  const { api } = startApi(t);
+  await until(() => api.status.listening.length === 1, 'the listener');
+  const port = portOf(api);
+  for (const entry of api._listeners.values()) {
+    entry.server.address = () => { throw Object.assign(new Error('ENXIO: no such device or address, uv_if_indextoiid'), { code: 'ENXIO' }); };
+  }
+  assert.deepEqual(api.status.listening, [{ address: '127.0.0.1', port }]);
+});
+
 test('a request that never ends is cut off', async (t) => {
   const { api } = startApi(t, { timing: { idleTimeoutMs: 200, headersTimeoutMs: 200 } });
   await until(() => api.status.listening.length === 1, 'the listener');
