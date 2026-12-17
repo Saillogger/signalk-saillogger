@@ -100,9 +100,9 @@ test('a drop, a drag raised and silenced, then a weigh: the answers, the state a
 test('the state: exactly its members; with no watch, the anchor null and the boat empty', (t) => {
   const { w } = newWatch(t);
   assert.deepEqual(w.state(), {
-    type: 'state', anchor: null, channels: { stereo: 'unsupported_server', phones: 0 }, boat: {}, settings: { stereo: STEREO },
+    type: 'state', anchor: null, channels: { stereo: 'stereo_missing', phones: 0 }, boat: {}, settings: { stereo: STEREO },
   });
-  assert.deepEqual(w.state({ phones: 2 }).channels, { stereo: 'unsupported_server', phones: 2 });
+  assert.deepEqual(w.state({ phones: 2 }).channels, { stereo: 'stereo_missing', phones: 2 });
 });
 
 test('the anchor block: range only with a median, maxRange the furthest since the anchor last moved, metres to 1 decimal', (t) => {
@@ -375,9 +375,9 @@ test('the stereo\'s word in the state: off as the settings have it; a watch with
   assert.equal(w.state().channels.stereo, 'ready');
   w.execute({ id: 's1', type: 'settings', stereo: { on: false } }, WHO);
   assert.equal(w.state().channels.stereo, 'off');
-  assert.equal(newWatch(t).w.state().channels.stereo, 'unsupported_server');
+  assert.equal(newWatch(t).w.state().channels.stereo, 'stereo_missing');
   const failing = { take() {}, putBack() {}, word() { throw new Error('no stereo'); } };
-  assert.equal(newWatch(t, { stereo: failing }).w.state().channels.stereo, 'unsupported_server');
+  assert.equal(newWatch(t, { stereo: failing }).w.state().channels.stereo, 'stereo_missing');
 });
 
 test('a test of the stereo: answered once the stereo confirms it, played about 10 s, then put back; sent again, nothing runs', (t) => {
@@ -420,7 +420,7 @@ test('a test of the stereo that does not confirm within 60 s: refused play_uncon
 });
 
 test('a test of the stereo unconfirmed at 60 s: refused with the code the stereo shows, else play_unconfirmed', (t) => {
-  for (const code of ['stereo_missing', 'unsupported_server', 'play_unconfirmed']) {
+  for (const code of ['stereo_missing', 'play_unconfirmed']) {
     const stereo = recordingStereo();
     const { w, seconds, second } = newWatch(t, { stereo });
     const answers = [];
@@ -453,7 +453,7 @@ test('a test of the stereo refused with its word when it cannot play, and busy w
   const { w, until } = newWatch(t, { stereo: recordingStereo() });
   w.execute({ id: 's1', type: 'settings', stereo: { on: false } }, WHO);
   assert.deepEqual(w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('off'));
-  assert.deepEqual(newWatch(t).w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('unsupported_server'));
+  assert.deepEqual(newWatch(t).w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('stereo_missing'));
   w.execute({ id: 's2', type: 'settings', stereo: { on: true } }, WHO);
   w.execute({ id: 'c1', ...DROP }, WHO);
   until('dragging', at(EQUATOR, 45));

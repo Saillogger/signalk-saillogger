@@ -39,8 +39,8 @@ async function until(predicate, what, ms = 4000) {
  * The paired plugin, her phones OWNER and CREW, its watch ticked by the
  * test on a controlled clock, with a recording stereo, and the boat
  * check's timers the test's: { app, runtime, stereo, checkTimers, watch(),
- * second(position), open(who, options), advance(ms) }. What the plugin
- * sends to NMEA 2000 is kept in app.sent.
+ * second(position), open(who, options), advance(ms) }. Anything the plugin
+ * sends to NMEA 2000 is kept in app.sent: nothing should be.
  */
 async function startPlugin(t, { watchPort = {} } = {}) {
   const mock = fakeServer({
@@ -286,7 +286,7 @@ test('an id sent again: the same answer, refusals too, nothing run twice; an id 
 
 test('an extension, after welcome: the latest alarm of each incident that sounds, the oldest first, before any ping; its commands and its check not taken', async (t) => {
   const plugin = await startPlugin(t, { watchPort: { timing: { pingMs: 60 } } });
-  const { app, open, second, watch } = plugin;
+  const { app, open, second, watch, checkTimers } = plugin;
   const drag = dragging(plugin);
   watch().execute({ id: 'c1', type: 'silence', incidents: [{ id: drag.id, sounding: 1 }] }, {});
   for (let i = 0; i < 60; i++) second();
@@ -311,7 +311,8 @@ test('an extension, after welcome: the latest alarm of each incident that sounds
   extension.send({ type: 'nothing' });
   await sleep(150);
   assert.equal(watch().armed, true, 'not weighed');
-  assert.deepEqual(app.sent, [], 'not checked');
+  assert.equal(checkTimers.pending, 0, 'not checked');
+  assert.deepEqual(app.sent, []);
   assert.ok(extension.lines.every((line) => line.type !== 'result'), 'not answered');
 
   watch().execute({ id: 'c2', type: 'weigh', watchId: watch().record.watchId });
@@ -387,9 +388,9 @@ test('a check: one boat check answers every app session that asked, each with it
   crew.send({ type: 'check', id: 'k2' });
   crew.send({ type: 'check', id: 7 });
   await sync(crew);
-  assert.equal(app.sent.length, 1, 'one check');
+  assert.equal(checkTimers.pending, 1, 'one check');
   checkTimers.advance(3000);
-  const check = { nmea2000: false, canSend: null, fusion: null, ...runtime.gx, signalkVersion: '2.37.0', signalkForStereo: true };
+  const check = { nmea2000: false, ...runtime.gx, signalkVersion: '2.37.0' };
   const result = (id) => ({ type: 'result', id, status: 'applied', check });
   assert.deepEqual(await resultOf(owner, 'k1'), result('k1'));
   assert.deepEqual(await resultOf(crew, null), result(null), 'an id that is not an Id: null');
@@ -397,12 +398,13 @@ test('a check: one boat check answers every app session that asked, each with it
   assert.deepEqual(crew.lines.slice(crew.read), [result('k2'), result(null)]);
 
   assert.deepEqual(await ask(crew, { type: 'check', id: 'k3' }), result('k3'), 'within 10 s of its start: at once');
-  assert.equal(app.sent.length, 1);
+  assert.equal(checkTimers.pending, 0, 'no new check');
   advance(10000);
   owner.send({ type: 'check', id: 'k1' });
-  await until(() => app.sent.length === 2, 'a new check, for the same id: not kept by it');
+  await until(() => checkTimers.pending === 1, 'a new check, for the same id: not kept by it');
   checkTimers.advance(3000);
   await until(() => owner.lines.filter((line) => line.id === 'k1').length === 2, 'its answer');
+  assert.deepEqual(app.sent, [], 'nothing sent to NMEA 2000');
 });
 
 test('a stop while a check runs: no answer, only stopping; its timer cleared, and its one listener kept', async (t) => {
@@ -410,7 +412,7 @@ test('a stop while a check runs: no answer, only stopping; its timer cleared, an
   const owner = await open(OWNER);
   const listeners = app.listenerCount('N2KAnalyzerOut');
   owner.send({ type: 'check', id: 'k1' });
-  await until(() => app.sent.length === 1, 'the check');
+  await until(() => checkTimers.pending === 1, 'the check');
   assert.deepEqual([app.listenerCount('N2KAnalyzerOut'), checkTimers.pending], [listeners + 1, 1]);
   await runtime.stop();
   await owner.waitClosed();

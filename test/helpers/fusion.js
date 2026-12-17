@@ -1,15 +1,16 @@
 'use strict';
 
 /*
- * Stand-ins for the Fusion alarm's tests: a Signal K app that keeps what is
- * sent to NMEA 2000, a stereo that answers those commands with status as
- * canboatjs 3 or 4 decodes it, and UPnP renderers and an SSDP responder on
- * loopback. loopbackOnly() makes any traffic beyond 127.0.0.1 throw.
+ * Stand-ins for the Fusion alarm's tests, all on loopback: stereos that
+ * speak the stereo's network protocol (frames over TCP, and announcements
+ * when a FakeLan is probed), and UPnP renderers and an SSDP responder.
+ * loopbackOnly() makes any traffic beyond loopback throw.
  */
 
-const { EventEmitter } = require('events');
 const dgram = require('dgram');
 const http = require('http');
+const net = require('net');
+const { frame, Deframer, PROBE } = require('../../lib/fusion/stereo');
 
 // Orders what stereos receive and what renderers are asked, across both.
 let sequence = 0;
@@ -22,23 +23,49 @@ function isLoopback(host) {
   return /^127(\.\d{1,3}){3}$/.test(h) || h === 'localhost' || h === '::1';
 }
 
-/** From now on, UDP and HTTP to anything but loopback throws. */
+/**
+ * From now on, UDP, TCP and HTTP to anything but loopback throws, and so
+ * does UDP bound to anything else. A UDP socket that sends or connects
+ * unbound is bound to loopback first, where dgram would bind it to every
+ * address.
+ */
 function loopbackOnly() {
   if (loopbackOnly.installed) return;
   loopbackOnly.installed = true;
   const refuse = (what, host) => {
     throw new Error(`test: ${what} to ${host} refused`);
   };
-  const { send, connect } = dgram.Socket.prototype;
+  const { send, connect, bind } = dgram.Socket.prototype;
+  const bound = new WeakSet(); // sockets bound, or binding
+  const bindToLoopback = (socket) => {
+    if (!bound.has(socket)) socket.bind({ port: 0, address: socket.type === 'udp6' ? '::1' : '127.0.0.1', exclusive: true });
+  };
   dgram.Socket.prototype.send = function loopbackSend(...args) {
     // send(msg[, offset, length], port[, address][, callback])
     const address = typeof args[1] === 'number' && typeof args[2] === 'number' ? args[4] : args[2];
     if (typeof address === 'string' && !isLoopback(address)) refuse('UDP', address);
+    bindToLoopback(this);
     return send.apply(this, args);
   };
   dgram.Socket.prototype.connect = function loopbackConnect(port, address, ...rest) {
     if (typeof address === 'string' && !isLoopback(address)) refuse('UDP', address);
+    bindToLoopback(this);
     return connect.call(this, port, address, ...rest);
+  };
+  dgram.Socket.prototype.bind = function loopbackBind(...args) {
+    const [first, second] = args;
+    const address = first && typeof first === 'object' ? first.address : second;
+    if (typeof address !== 'string' || !isLoopback(address)) refuse('binding UDP', address || 'every address');
+    const result = bind.apply(this, args);
+    bound.add(this);
+    return result;
+  };
+  const { connect: tcpConnect } = net.Socket.prototype;
+  net.Socket.prototype.connect = function loopbackTcp(...args) {
+    const options = Array.isArray(args[0]) ? args[0][0] || {} : args[0];
+    const host = options && typeof options === 'object' ? options.host : typeof args[1] === 'string' ? args[1] : undefined;
+    if (typeof host === 'string' && net.isIP(host) && !isLoopback(host)) refuse('TCP', host);
+    return tcpConnect.apply(this, args);
   };
   const request = http.request;
   http.request = function loopbackRequest(url, ...rest) {
@@ -48,97 +75,157 @@ function loopbackOnly() {
   };
 }
 
-/** A Signal K app: what plugins send to NMEA 2000 is kept in `sent`. */
-class FusionApp extends EventEmitter {
-  constructor({ sources = null } = {}) {
-    super();
-    this.sourcesTree = sources;
-    this.sent = [];
-    this.on('nmea2000JsonOut', (msg) => this.sent.push(msg));
-  }
+// ---- The stereo's messages ----
 
-  getPath(path) {
-    return path === '/sources' ? this.sourcesTree : undefined;
-  }
+const u32 = (n) => [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff];
+/** Text as the stereo sends it: its length, its UTF-8 bytes and a 0. */
+const text = (value) => {
+  const bytes = Buffer.from(String(value), 'utf8');
+  return [bytes.length, ...bytes, 0];
+};
+const status = (id, ...args) => frame(Buffer.from([id, 0x80, ...args.flat()]));
 
-  /** The commands sent since index `from`, as [id, fields without the Fusion header]. */
-  commands(from = 0) {
-    return this.sent.slice(from).map(({ id, fields }) => {
-      const { manufacturerCode, industryCode, proprietaryId, ...rest } = fields;
-      return [id, rest];
-    });
-  }
-}
-
-// canboat's id, description and message name of each status message.
-const KINDS = {
-  power: ['fusionPowerState', 'Fusion: Power State', 'Power'],
-  mute: ['fusionMute', 'Fusion: Mute', 'Mute'],
-  volumes: ['fusionVolumes', 'Fusion: Volumes', 'Volume'],
-  limits: ['fusionVolumeLimits', 'Fusion: Volume Limits', 'Volume Limits'],
-  source: ['fusionSource', 'Fusion: Source', 'Source'],
-  title: ['fusionTrackName', 'Fusion: Track Name', 'Track Title'],
-  progress: ['fusionTrackPosition', 'Fusion: Track Position', 'Track Progress'],
-  media: ['fusionMedia', 'Fusion: Media', 'Track Info'],
-  name: ['fusionDeviceName', 'Fusion: Device Name', 'Unit Name'],
+/** Status messages, each in its frame. A zone's level null is left out (FF). */
+const messages = {
+  power: (on) => status(0x20, on ? 1 : 2),
+  mute: (on) => status(0x17, on ? 1 : 2),
+  volumes: (levels) => status(0x1d, levels.map((v) => (v === null ? 0xff : v))),
+  limits: (levels) => status(0x1c, levels.map((v) => (v === null ? 0xff : v))),
+  sourceCount: (count) => status(0x03, count),
+  source: ({ id, type, name, flags = 0 }, current) => status(0x02, id, current, type, flags, text(name)),
+  title: (sourceId, title) => status(0x05, sourceId, u32(0), text(title)),
+  progress: (sourceId, ms) => status(0x09, sourceId, u32(ms)),
+  media: (sourceId, state, lengthMs = 0, positionMs = 0) => status(0x04, sourceId, state & 0xff, state >> 8, u32(0), u32(0), u32(lengthMs), u32(positionMs)),
+  name: (value) => status(0x21, text(value)),
 };
 
-/** A duration as canboatjs gives it: "HH:MM:SS.sssss" in version 3, seconds in 4. */
-function duration(seconds, format) {
-  if (format === 4) return seconds;
-  if (seconds === 0) return '00:00:00';
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${(seconds % 60).toFixed(5).padStart(8, '0')}`;
+/** The commands the plugin sends, by message id, as a stand-in stereo reads them. */
+function readCommand(id, args) {
+  switch (id) {
+    case 0x01: return { name: 'requestStatus' };
+    case 0x02: return { name: 'setSource', source: args[0] };
+    case 0x11: return { name: 'setMute', on: args[0] === 1 };
+    case 0x18: return { name: 'setZoneVolume', zone: args[0], volume: args[1] };
+    case 0x1c: return { name: 'setPower', on: args[0] === 1 };
+    default: return { name: 'unknown', id };
+  }
 }
 
-/** A Fusion status message as canboatjs parses it. */
-function statusMessage(kind, fields, { src = 43 } = {}) {
-  const [id, description, messageId] = KINDS[kind];
-  return {
-    prio: 7,
-    src,
-    dst: 255,
-    pgn: 130820,
-    fields: { manufacturerCode: 'Fusion Electronics', industryCode: 'Marine Industry', messageId, ...fields },
-    description,
-    id,
-    timestamp: new Date().toISOString(),
-    providerId: 'test',
-  };
-}
-
-// The stand-in stereo's sources.
+// The stand-in stereo's sources, with the stereo's type numbers.
+const AM = 2;
+const FM = 3;
 const BT = 5;
 const AUX = 6;
 const UPNP = 9;
 const SOURCES = [
-  { id: 2, type: 'AM', name: 'AM' },
-  { id: 3, type: 'FM', name: 'FM' },
-  { id: BT, type: 'Bluetooth', name: 'BT' },
-  { id: AUX, type: 'Aux', name: 'Aux' },
+  { id: AM, type: 0, name: 'AM' },
+  { id: FM, type: 1, name: 'FM' },
+  { id: BT, type: 10, name: 'BT' },
+  { id: AUX, type: 2, name: 'Aux' },
   { id: UPNP, type: 18, name: 'UPnP' },
 ];
-// Media flags while playing, as a number.
-const PLAYING_FLAGS = 0x0101;
+// A track's play state: its low byte 1 playing, 2 paused; its high byte flags.
+const PLAYING_STATE = 0x0101;
+const PAUSED_STATE = 0x0002;
 
 /**
- * A stereo at an NMEA 2000 address. It applies the Fusion commands sent to
- * it and reports its state; a renderer's Play makes it switch to UPnP and
- * report the track: its title (unless played untitled), then its progress,
- * one second every tickMs, until trackSeconds, when the track ends.
- * `drop(msg)` true ignores a command; `silent` lists kinds of status it
- * never sends, and `omit` fields it leaves out of its status. `onUpnp(stereo)`
+ * The network around the stand-in stereos: one UDP socket on loopback that
+ * answers each probe with the announcement of every stereo registered, as
+ * each stereo would, to where the probe came from (a stereo broadcasts it
+ * to the port the plugin listens on). `lose(n)` true drops the nth probe.
+ * announce() sends a stereo's announcement unasked, to every socket that
+ * probed.
+ */
+class FakeLan {
+  constructor() {
+    this.stereos = [];
+    this.probes = []; // { address, port }, each probe
+    this.lose = null;
+    this._probers = new Map(); // 'address port' -> { address, port }
+  }
+
+  async start() {
+    this.socket = dgram.createSocket('udp4');
+    this.socket.on('message', (data, rinfo) => this._message(data, rinfo));
+    this.socket.on('error', () => {});
+    await new Promise((resolve) => this.socket.bind(0, '127.0.0.1', resolve));
+    this.port = this.socket.address().port;
+    return this;
+  }
+
+  /**
+   * What the alarm's FusionNetwork is given, so that it listens and probes
+   * here only, with no interface's broadcast address; a stereo it has not
+   * heard is looked for on port 9, where nothing answers.
+   */
+  get networkOptions() {
+    return {
+      bind: { address: '127.0.0.1', port: 0 },
+      target: { address: '127.0.0.1', port: this.port },
+      interfaces: () => [],
+      controlPort: 9,
+      timing: { connectMs: 1000, reconnectMs: 40 },
+    };
+  }
+
+  _message(data, rinfo) {
+    if (!data.equals(PROBE)) return;
+    const to = { address: rinfo.address, port: rinfo.port };
+    this.probes.push(to);
+    this._probers.set(`${to.address} ${to.port}`, to);
+    if (this.lose && this.lose(this.probes.length)) return;
+    for (const stereo of this.stereos) {
+      if (!stereo.hidden) this.send(stereo.announcement(), to);
+    }
+  }
+
+  /** A stereo's announcement, unasked, to every socket that probed. */
+  announce(stereo) {
+    for (const to of this._probers.values()) this.send(stereo.announcement(), to);
+  }
+
+  /** A datagram from loopback, to one socket that probed, or to every one. */
+  send(data, to = null) {
+    if (this.socket === null) return;
+    for (const target of to ? [to] : [...this._probers.values()]) {
+      this.socket.send(Buffer.from(data), target.port, target.address, () => {});
+    }
+  }
+
+  close() {
+    const socket = this.socket;
+    this.socket = null;
+    return new Promise((resolve) => socket.close(resolve));
+  }
+}
+
+/**
+ * A stereo on loopback that speaks the stereo's protocol: it announces
+ * itself on its FakeLan, takes connections on a TCP port of its own,
+ * applies the commands sent to it, and sends its status to every client,
+ * and its power every heartbeatMs. A status request gets everything while
+ * on, its power alone in standby or for bootMs after it turns on. A
+ * renderer's Play makes it switch to UPnP and report the track: its title
+ * (unless played untitled), then its progress, one second every tickMs,
+ * until trackSeconds, when the track ends. Every command is kept in
+ * `received`; `drop(command)` true ignores one. `silent` lists kinds of
+ * status it never sends, and `omit` the zones (0 to 3) it leaves out of
+ * its volumes. `hidden` answers no probe;
+ * `stalled` sends nothing, its connections left open. `onUpnp(stereo)`
  * runs when a Play switches it to UPnP from another source.
  */
 class FakeStereo {
-  constructor(app, {
-    address = 43, format = 4, name = 'Test Stereo', power = true, mute = false,
+  constructor({
+    lan = null, serial = '1234567890', name = 'Test Stereo', model = 'Test Model', ip = '127.0.0.1', power = true, mute = false,
     volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
-    tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, silent = [],
-    onUpnp = null, bootMs = 0,
+    tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, heartbeatMs = 1000, silent = [],
+    onUpnp = null, bootMs = 0, hidden = false,
   } = {}) {
-    Object.assign(this, { app, address, format, name, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs });
+    Object.assign(this, {
+      lan, serial, name, model, ip, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs, hidden,
+    });
     this.booting = false; // just turned on: for bootMs, it answers a status request with its power alone
+    this.stalled = false;
     this.silent = new Set(silent);
     this.omit = new Set();
     this.drop = null;
@@ -146,19 +233,65 @@ class FakeStereo {
     this.limits = [...limits];
     this.sources = sources;
     this.renderers = [];
-    this.received = []; // { seq, id, ...fields }
+    this.received = []; // { seq, name, ...fields }
+    this.frames = []; // every payload received, as hex
+    this.bad = 0; // bytes or frames it could not read
+    this.connections = 0; // ever accepted
+    this.clients = new Set();
     this.played = []; // { title, titled }
     this.track = { title: '', progress: 0, playing: false };
     this._timers = new Set();
     this._ticker = null;
-    this._onCommand = (msg) => this._command(msg);
-    app.on('nmea2000JsonOut', this._onCommand);
-    // Unasked, its power state now and then.
-    this._announcer = announceMs ? setInterval(() => this.report('power'), announceMs) : null;
+    this._heartbeatMs = heartbeatMs;
+    this._announceMs = announceMs;
+  }
+
+  async start() {
+    this.server = net.createServer((socket) => this._accept(socket));
+    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    this.port = this.server.address().port;
+    if (this.lan) this.lan.stereos.push(this);
+    this._heartbeat = this._heartbeatMs ? setInterval(() => this.report('power'), this._heartbeatMs) : null;
+    // Unasked, its announcement now and then.
+    this._announcer = this._announceMs ? setInterval(() => this.announce(), this._announceMs) : null;
+    return this;
   }
 
   get state() {
     return { power: this.power, mute: this.mute, source: this.source, volumes: [...this.volumes] };
+  }
+
+  /** The commands received since index `from`, as [name, fields]. */
+  commands(from = 0) {
+    return this.received.slice(from).map(({ seq, name, ...fields }) => [name, fields]);
+  }
+
+  /** Its announcement, as it answers a probe; `power` as an older one has it. */
+  announcement({ ip = this.ip, port = this.port, power = this.power } = {}) {
+    return '<?xml version="1.0" encoding="utf-8"?>\n<server\n' +
+      `\tname="${xml(this.name)}"\n\tesn="${xml(this.serial)}"\n\tmodel="${xml(this.model)}"\n\tservice_count="1"\n` +
+      `\tpower_state="${power ? 'on' : 'off'}"\n\tnetwork="Wi-Fi"\n\tsw_ver="1.0.0"\n>\n` +
+      `\t<service name="fusion.audio.server" ip_address="${ip}" port="${port}" version="1.0" />\n</server>\n`;
+  }
+
+  announce() {
+    if (this.lan && !this.hidden) this.lan.announce(this);
+  }
+
+  _accept(socket) {
+    this.connections += 1;
+    this.clients.add(socket);
+    const deframer = new Deframer();
+    socket.on('data', (bytes) => {
+      const before = deframer.bad;
+      for (const { id, kind, body } of deframer.push(bytes)) {
+        this.frames.push(Buffer.from([id, kind, ...body]).toString('hex'));
+        if (kind === 0x00) this._command(readCommand(id, body), socket);
+      }
+      this.bad += deframer.bad - before;
+    });
+    socket.on('error', () => {});
+    socket.on('close', () => this.clients.delete(socket));
   }
 
   _later(fn, ms = this.replyMs) {
@@ -169,29 +302,26 @@ class FakeStereo {
     this._timers.add(timer);
   }
 
-  _command(msg) {
-    if (msg.pgn !== 126720 || msg.dst !== this.address) return;
-    const f = msg.fields || {};
-    if (f.manufacturerCode !== 419 || f.industryCode !== 4) return;
-    if (this.drop && this.drop(msg)) return;
-    this.received.push({ seq: nextSeq(), id: msg.id, ...f });
+  _command(command, client) {
+    this.received.push({ seq: nextSeq(), ...command });
+    if (this.drop && this.drop(command)) return;
     this._later(() => {
-      switch (f.proprietaryId) {
-        case 1:
-          this.dump();
+      switch (command.name) {
+        case 'requestStatus':
+          this.dump(client);
           break;
-        case 2:
-          if (this.power) this.setSource(f.sourceId);
+        case 'setSource':
+          if (this.power) this.setSource(command.source);
           break;
-        case 17:
+        case 'setMute':
           if (this.power) {
-            this.mute = f.command === 1;
+            this.mute = command.on;
             this.report('mute');
           }
           break;
-        case 24:
+        case 'setZoneVolume':
           if (this.power) {
-            this.volumes[f.zone] = Math.min(f.volume, this.limits[f.zone]);
+            this.volumes[command.zone] = Math.min(command.volume, this.limits[command.zone]);
             if (this.unmuteOnVolume && this.mute) {
               this.mute = false;
               this.report('mute');
@@ -199,63 +329,64 @@ class FakeStereo {
             this.report('volumes');
           }
           break;
-        case 28:
-          this.setPower(f.power === 1);
+        case 'setPower':
+          this.setPower(command.on);
           break;
         default:
       }
     });
   }
 
-  report(kind, extra = {}) {
-    if (this.silent.has(kind)) return;
-    for (const fields of this._fields(kind, extra)) {
-      for (const field of this.omit) delete fields[field];
-      this.app.emit('N2KAnalyzerOut', statusMessage(kind, fields, { src: this.address }));
-    }
-  }
-
-  _fields(kind, { sourceId = UPNP } = {}) {
-    const d = (s) => duration(s, this.format);
+  /** Its status of a kind, as frames. */
+  _frames(kind) {
     switch (kind) {
       case 'power':
-        return [{ state: this.power ? 'On' : 'Off' }];
+        return [messages.power(this.power)];
       case 'mute':
-        return [{ mute: this.mute ? 'Mute On' : 'Mute Off' }];
+        return [messages.mute(this.mute)];
       case 'volumes':
-        return [{ zone1: this.volumes[0], zone2: this.volumes[1], zone3: this.volumes[2], zone4: this.volumes[3] }];
+        return [messages.volumes(this.volumes.map((v, z) => (this.omit.has(z) ? null : v)))];
       case 'limits':
-        return [{ zone1VolumeLimit: this.limits[0], zone2VolumeLimit: this.limits[1], zone3VolumeLimit: this.limits[2], zone4VolumeLimit: this.limits[3] }];
+        return [messages.limits(this.limits)];
       case 'name':
-        return [{ name: this.name }];
+        return [messages.name(this.name)];
       case 'source':
-        return this.sources.map((s) => ({ sourceId: s.id, currentSourceId: this.source, sourceType: s.type, flags: 0, source: s.name }));
+        return [messages.sourceCount(this.sources.length), ...this.sources.map((s) => messages.source(s, this.source))];
       case 'title':
-        // canboatjs 4 leaves out an empty title.
-        return [this.format === 4 && !this.track.title ? { sourceId, index: 0 } : { sourceId, index: 0, track: this.track.title }];
+        return [messages.title(UPNP, this.track.title)];
       case 'progress':
-        return [{ sourceId, progress: d(this.track.progress) }];
+        return [messages.progress(UPNP, Math.round(this.track.progress * 1000))];
       case 'media':
-        return [{
-          sourceId,
-          flags: this.track.playing ? PLAYING_FLAGS : 'Paused',
-          track: 0,
-          trackCount: 0,
-          length: d(this.track.playing ? this.trackSeconds : 0),
-          positionInTrack: d(this.track.progress),
-        }];
+        return [messages.media(UPNP, this.track.playing ? PLAYING_STATE : PAUSED_STATE, this.track.playing ? this.trackSeconds * 1000 : 0,
+          Math.round(this.track.progress * 1000))];
       default:
         return [];
     }
   }
 
-  /** The answer to a status request: everything while on, the power state only in standby or while booting. */
-  dump() {
-    if (this.power && !this.booting) {
-      for (const kind of ['name', 'source', 'mute', 'limits', 'volumes']) this.report(kind);
-      if (this.source === UPNP) for (const kind of ['media', 'title', 'progress']) this.report(kind);
+  /** Sends its status of a kind, to one client or to all. */
+  report(kind, to = null) {
+    if (this.silent.has(kind) || this.stalled) return;
+    for (const bytes of this._frames(kind)) {
+      for (const client of to ? [to] : this.clients) {
+        if (!client.destroyed) client.write(bytes);
+      }
     }
-    this.report('power');
+  }
+
+  /** Sends raw bytes to every client, as they are. */
+  write(bytes) {
+    for (const client of this.clients) client.write(Buffer.from(bytes));
+  }
+
+  /** The answer to a status request: everything while on, the power alone in standby or while booting. */
+  dump(client) {
+    if (this.power && !this.booting) {
+      for (const kind of ['name', 'mute', 'limits', 'volumes']) this.report(kind, client);
+      if (this.source === UPNP) for (const kind of ['media', 'title', 'progress']) this.report(kind, client);
+      this.report('source', client);
+    }
+    this.report('power', client);
   }
 
   setPower(on) {
@@ -274,6 +405,7 @@ class FakeStereo {
         this.track = { title: '', progress: 0, playing: false };
         for (const r of this.renderers) r.powerOff();
       }
+      this.announce();
     }
     this.report('power');
   }
@@ -284,7 +416,7 @@ class FakeStereo {
     this.report('source');
   }
 
-  /** Another sender takes the stereo: a source, and maybe a zone 1 volume. */
+  /** Another client takes the stereo: a source, and maybe a zone 1 volume. */
   takeOver(sourceId, { zone1 } = {}) {
     this.setSource(sourceId);
     if (zone1 !== undefined) {
@@ -346,12 +478,35 @@ class FakeStereo {
     this._ticker = null;
   }
 
-  close() {
+  /**
+   * Listens on a new port, its connections dropped, as a stereo given a new
+   * address would; and announces it there, unless `announce` is false.
+   */
+  async move({ announce = true } = {}) {
+    const old = this.server;
+    this.disconnectAll();
+    await new Promise((resolve) => old.close(() => resolve()));
+    this.server = net.createServer((socket) => this._accept(socket));
+    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    this.port = this.server.address().port;
+    if (announce) this.announce();
+  }
+
+  /** Drops every connection, as a network that fails would. */
+  disconnectAll() {
+    for (const client of this.clients) client.destroy();
+    this.clients.clear();
+  }
+
+  async close() {
     this._stopTicking();
+    clearInterval(this._heartbeat);
     clearInterval(this._announcer);
     for (const timer of this._timers) clearTimeout(timer);
     this._timers.clear();
-    this.app.removeListener('nmea2000JsonOut', this._onCommand);
+    if (this.lan) this.lan.stereos = this.lan.stereos.filter((s) => s !== this);
+    this.disconnectAll();
+    if (this.server) await new Promise((resolve) => this.server.close(() => resolve()));
   }
 }
 
@@ -619,25 +774,6 @@ class FakeRenderer {
   }
 }
 
-/** Signal K's sources with a Fusion media player at an address, as the server lists it (serial null: none). */
-function sourcesWith(...players) {
-  const provider = { label: 'test', type: 'NMEA2000' };
-  for (const { address = 43, serial = '1234567890', name = 'Test Stereo', deviceFunction = 130 } of players) {
-    const n2k = {
-      src: String(address),
-      manufacturerCode: 'Fusion Electronics',
-      deviceClass: 'Entertainment',
-      deviceFunction,
-      modelId: 'Test Model',
-      installationDescription2: name,
-    };
-    if (serial !== null) n2k.modelSerialCode = serial;
-    provider[address] = { n2k };
-  }
-  return { test: provider };
-}
-
 module.exports = {
-  loopbackOnly, isLoopback, FusionApp, FakeStereo, FakeSsdp, FakeRenderer, statusMessage, duration, sourcesWith,
-  BT, AUX, UPNP, PLAYING_FLAGS,
+  loopbackOnly, isLoopback, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, messages, BT, AUX, UPNP, PLAYING_STATE, PAUSED_STATE,
 };

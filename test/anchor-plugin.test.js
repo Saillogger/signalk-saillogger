@@ -18,7 +18,7 @@ const { ownerTag, readTag } = require('../lib/store/owner');
 const { RESTORE_FILE } = require('../lib/anchor/stereo');
 const { fakeServer } = require('./helpers/fake-server');
 const { FakeApp, controlledClock, sleep, testRuntime, localGet } = require('./helpers/fakes');
-const { loopbackOnly, FakeStereo, FakeSsdp, FakeRenderer, sourcesWith } = require('./helpers/fusion');
+const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer } = require('./helpers/fusion');
 const { tmpdir } = require('./helpers/tmp');
 const { EQUATOR, at, n2kFix } = require('./helpers/anchor');
 const { phone, connect, handshake } = require('./helpers/phone');
@@ -38,7 +38,10 @@ function fromApp(watch, command) {
 const PAIRING = '/saillogger/v1/pairing';
 const UNLINKED = { status: 410, body: { error: 'unlinked' } };
 const CLAIMED = { status: 200, body: { state: 'claimed', serverTime: SERVER_TIME, collectorId: ID, anchorOnly: false, boatName: 'Test Boat' } };
-const FUSION_TIMING = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
+const FUSION_TIMING = {
+  findMs: 400, probeMs: 60, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
+  restoreMs: 300, afterPlayMs: 100, relevelMs: 20,
+};
 
 const ROUTES = {
   'POST /pairing': { status: 200, body: { state: 'pending', serverTime: SERVER_TIME } },
@@ -95,20 +98,25 @@ function startPlugin(t, {
 
 const anchorDir = (dir) => path.join(dir, 'anchor-watch');
 
-/** The plugin, as startPlugin, with a stereo Signal K lists at address 43, its renderer and SSDP; stopped before they close. */
+/** The plugin, as startPlugin, with a stereo on the network, its renderer and SSDP; stopped before they close. */
 async function startWithStereo(t, { mock, dir }) {
-  const app = new FakeApp({ dataDir: dir, sources: sourcesWith({}) });
-  const stereo = new FakeStereo(app);
+  const app = new FakeApp({ dataDir: dir });
+  const lan = await new FakeLan().start();
+  const stereo = await new FakeStereo({ lan }).start();
   const ssdp = await new FakeSsdp().start();
   const renderer = await new FakeRenderer({ stereo, ssdp }).start();
-  const plugin = startPlugin(t, {
-    mock, dir, app, stereo: { fusion: { upnp: { ...ssdp.upnpOptions, soapMs: 6000 }, timing: FUSION_TIMING }, stopWaitMs: 4000 },
-  });
+  const fusion = {
+    network: { ...lan.networkOptions, controlPort: stereo.port },
+    upnp: { ...ssdp.upnpOptions, soapMs: 6000 },
+    timing: FUSION_TIMING,
+  };
+  const plugin = startPlugin(t, { mock, dir, app, stereo: { fusion, stopWaitMs: 4000 } });
   t.after(async () => {
     await plugin.runtime.stop();
-    stereo.close();
+    await stereo.close();
     await renderer.close();
     await ssdp.close();
+    await lan.close();
   });
   return { ...plugin, stereo, renderer };
 }
@@ -275,10 +283,10 @@ test('paired again while the stereo is put back: the same stereo, and an alarm i
   for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
   assert.equal(watch().judge.state(), 'dragging');
 
-  await until(() => stereo.received.some((c) => c.id === 'fusionSetSource'), 'put back', 8000);
+  await until(() => stereo.received.some((c) => c.name === 'setSource'), 'put back', 8000);
   await until(() => runtime.stereo.status().phase === 'audible', 'the new alarm audible', 8000);
-  const back = stereo.received.findIndex((c) => c.id === 'fusionSetSource');
-  assert.ok(stereo.received.slice(back).some((c) => c.id === 'fusionSetZoneVolume' && c.volume === 14), 'sounded after');
+  const back = stereo.received.findIndex((c) => c.name === 'setSource');
+  assert.ok(stereo.received.slice(back).some((c) => c.name === 'setZoneVolume' && c.volume === 14), 'sounded after');
   assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
   fromApp(watch(), { type: 'weigh', watchId });
   await until(() => runtime.stereo.status().phase === 'idle', 'put back again');

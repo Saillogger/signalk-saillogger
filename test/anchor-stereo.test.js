@@ -3,31 +3,36 @@
 /*
  * The anchor watch's stereo: the controller that takes the Fusion stereo
  * while an alarm sounds and puts it back once none does, with a watch,
- * against the stand-ins of the Fusion tests. Nothing here reaches beyond
- * 127.0.0.1.
+ * against the stand-ins of the Fusion tests: a stereo on the network, its
+ * renderer and SSDP. Nothing here reaches beyond 127.0.0.1.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { loopbackOnly, FusionApp, FakeStereo, FakeSsdp, FakeRenderer, sourcesWith, BT, AUX, UPNP } = require('./helpers/fusion');
+const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, BT, AUX, UPNP } = require('./helpers/fusion');
 
 loopbackOnly();
 
 const { StereoController, RESTORE_FILE } = require('../lib/anchor/stereo');
+const { TIMING } = require('../lib/fusion/stereo');
 const { Watch, TEST_PLAY_MS } = require('../lib/anchor/watch');
 const { SILENCE_MS } = require('../lib/anchor/judge');
 const { controlledClock, sleep } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
 
-const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
+const FAST = {
+  findMs: 400, probeMs: 60, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
+  restoreMs: 300, afterPlayMs: 100, relevelMs: 20,
+};
 const A = 'can0.receiver-a';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
 const WHO = { member: 'M', name: 'P' };
 // The stand-in stereo as it starts.
 const BEFORE = { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] };
+const SERIAL = '1234567890';
 
 async function until(predicate, what, ms = 6000) {
   const end = Date.now() + ms;
@@ -38,7 +43,7 @@ async function until(predicate, what, ms = 6000) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
-const powerSent = (app) => app.commands().filter(([id]) => id === 'fusionSetPower').map(([, f]) => (f.power === 1 ? 'on' : 'off'));
+const powerSent = (stereo) => stereo.commands().filter(([name]) => name === 'setPower').map(([, f]) => (f.on ? 'on' : 'off'));
 const readKept = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 /**
@@ -46,14 +51,18 @@ const readKept = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
  * test moves: `drag()` drops and drags until the alarm is raised.
  */
 async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
-  const app = new FusionApp({ sources: sourcesWith({}) });
-  const fake = new FakeStereo(app, stereo);
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, ...stereo }).start();
   const ssdp = await new FakeSsdp().start();
   const rend = await new FakeRenderer({ stereo: fake, ssdp, ...renderer }).start();
   const dataDir = dir || tmpdir(t);
   const lines = [];
   const controller = new StereoController({
-    app, dataDir, log: (line) => lines.push(line), fusion: { upnp: ssdp.upnpOptions, timing: FAST }, stopWaitMs: 4000,
+    app: {},
+    dataDir,
+    log: (line) => lines.push(line),
+    fusion: { network: { ...lan.networkOptions, controlPort: fake.port }, upnp: ssdp.upnpOptions, timing: FAST },
+    stopWaitMs: 4000,
   });
   const { clock, time } = controlledClock();
   let n = 0;
@@ -68,9 +77,10 @@ async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
   t.after(async () => {
     w.stop();
     await controller.stop();
-    fake.close();
+    await fake.close();
     await rend.close();
     await ssdp.close();
+    await lan.close();
   });
   controller.start();
   w.start();
@@ -95,21 +105,21 @@ async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
   const phase = () => controller.status().phase;
   const audible = () => w.judge.incidents(w.clock.monoNow()).filter((i) => i.audible).length;
   return {
-    app, stereo: fake, renderer: rend, controller, w, lines, file: path.join(dataDir, RESTORE_FILE), seconds, drag, phase, audible, fromApp, silenceAll,
+    lan, stereo: fake, renderer: rend, controller, w, lines, file: path.join(dataDir, RESTORE_FILE), seconds, drag, phase, audible, fromApp, silenceAll,
   };
 }
 
 test('an alarm sounding: the stereo, in standby, kept as it was before it is turned on, then taken at the volume set on every zone; a silence puts it back', async (t) => {
   const { stereo, renderer, w, drag, phase, file, silenceAll } = await rig(t, { stereo: { power: false }, renderer: { on: false } });
   let keptAtPowerOn = null;
-  stereo.drop = (msg) => {
-    if (msg.fields.proprietaryId === 28 && keptAtPowerOn === null) keptAtPowerOn = readKept(file);
+  stereo.drop = (command) => {
+    if (command.name === 'setPower' && keptAtPowerOn === null) keptAtPowerOn = readKept(file);
     return false;
   };
   drag();
   await until(() => phase() === 'audible', 'the alarm audible', 10000);
-  assert.deepEqual(keptAtPowerOn, { version: 1, address: 43, before: { power: false, mute: null, source: null, volumes: [null, null, null, null] } });
-  assert.deepEqual(readKept(file), { version: 1, address: 43, before: { ...BEFORE, power: false } }, 'the rest as it reports once on');
+  assert.deepEqual(keptAtPowerOn, { version: 2, serial: SERIAL, ip: '127.0.0.1', before: { power: false, mute: null, source: null, volumes: [null, null, null, null] } });
+  assert.deepEqual(readKept(file), { version: 2, serial: SERIAL, ip: '127.0.0.1', before: { ...BEFORE, power: false } }, 'the rest as it reports once on');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [14, 14, 14, 14]]);
   assert.equal(renderer.plays()[0].title, 'Anchor Alarm');
@@ -123,12 +133,12 @@ test('an alarm sounding: the stereo, in standby, kept as it was before it is tur
 });
 
 test('the stereo put in standby while an alarm sounds: taken again at once, nothing silenced; the weigh puts it back as it was before the alarm', async (t) => {
-  const { app, stereo, w, drag, phase, audible, file, fromApp } = await rig(t);
+  const { stereo, w, drag, phase, audible, file, fromApp } = await rig(t);
   const watchId = drag();
   await until(() => phase() === 'audible', 'the alarm audible');
   const kept = fs.readFileSync(file, 'utf8');
   stereo.setPower(false);
-  await until(() => powerSent(app).length === 1, 'woken');
+  await until(() => powerSent(stereo).length === 1, 'woken');
   await until(() => phase() === 'audible', 'audible again', 10000);
   assert.deepEqual([stereo.power, stereo.volumes], [true, [14, 14, 14, 14]]);
   assert.equal(audible(), 1, 'nothing silenced');
@@ -138,7 +148,7 @@ test('the stereo put in standby while an alarm sounds: taken again at once, noth
   fromApp({ type: 'weigh', watchId });
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, BEFORE, 'on, as it was');
-  assert.deepEqual(powerSent(app), ['on']);
+  assert.deepEqual(powerSent(stereo), ['on']);
   assert.equal(fs.existsSync(file), false);
 });
 
@@ -170,11 +180,11 @@ test('the volume changed while an alarm sounds: set as the alarm plays again, wh
 });
 
 test('incidents that overlap: the stereo taken once, while one is silenced and another raised; put back once they are all quiet', async (t) => {
-  const { app, stereo, w, seconds, drag, phase, file, fromApp, silenceAll } = await rig(t);
+  const { stereo, w, seconds, drag, phase, file, fromApp, silenceAll } = await rig(t);
   drag();
   await until(() => phase() === 'audible', 'the alarm audible');
   const kept = fs.readFileSync(file, 'utf8');
-  const mark = app.sent.length;
+  const mark = stereo.received.length;
   seconds(61);
   const [dragging, lost] = w.state().anchor.incidents;
   assert.deepEqual([dragging.kind, lost.kind], ['drag', 'position_lost']);
@@ -182,7 +192,7 @@ test('incidents that overlap: the stereo taken once, while one is silenced and a
   await sleep(300);
   assert.equal(phase(), 'audible', 'the position lost still sounds');
   assert.equal(fs.readFileSync(file, 'utf8'), kept);
-  assert.deepEqual(app.commands(mark).filter(([id]) => id !== 'fusionRequestStatus'), [], 'nothing put back or set meanwhile');
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name !== 'requestStatus'), [], 'nothing put back or set meanwhile');
   silenceAll();
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, BEFORE);
@@ -207,6 +217,200 @@ test('a silence that runs out: the stereo taken again, and kept as it is then', 
   assert.deepEqual(stereo.state, then);
 });
 
+/** The stand-in stereo gone from the network: what is sent to it lost, nothing heard from it. */
+function gone(stereo, away = true) {
+  stereo.hidden = away;
+  stereo.stalled = away;
+  stereo.drop = away ? () => true : null;
+}
+
+test('a stereo that does not answer as the alarm stops: fusion-restore.json kept, and the stereo put back once it answers again', async (t) => {
+  const { lan, stereo, drag, phase, file, lines, silenceAll } = await rig(t);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  gone(stereo);
+  silenceAll();
+  await until(() => phase() === 'idle', 'given up');
+  assert.deepEqual(readKept(file), { version: 2, serial: SERIAL, ip: '127.0.0.1', before: BEFORE }, 'kept');
+  assert.ok(lines.includes(`stereo ${SERIAL} did not answer as it was put back: it is put back once it answers again`));
+  assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [14, 14, 14, 14]], 'as the alarm left it');
+
+  gone(stereo, false);
+  lan.announce(stereo);
+  await until(() => !fs.existsSync(file), 'put back');
+  assert.ok(lines.includes(`putting stereo ${SERIAL} back as it was before the alarm`));
+  assert.deepEqual(stereo.state, BEFORE);
+  assert.equal(phase(), 'idle');
+});
+
+test('an alarm while a stereo that did not answer waits to be put back: put back after it as it was before the first', async (t) => {
+  const { stereo, seconds, drag, phase, file, lines, fromApp, silenceAll } = await rig(t);
+  const watchId = drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  gone(stereo);
+  silenceAll();
+  await until(() => phase() === 'idle', 'given up');
+  assert.ok(fs.existsSync(file));
+
+  gone(stereo, false); // back, though not heard yet
+  seconds(SILENCE_MS / 1000, at(EQUATOR, 45));
+  await until(() => phase() === 'audible', 'taken again');
+  assert.deepEqual(readKept(file).before, BEFORE, 'what the first alarm found');
+  assert.ok(lines.includes(`Fusion: before the alarm, as an earlier one found it: ${JSON.stringify(BEFORE)}`));
+  fromApp({ type: 'weigh', watchId });
+  await until(() => phase() === 'idle', 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('an alarm that finds no stereo while one waits to be put back: fusion-restore.json kept, and the stereo put back once it answers again', async (t) => {
+  const { lan, stereo, controller, seconds, drag, phase, file, lines, fromApp, silenceAll } = await rig(t);
+  const watchId = drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  gone(stereo);
+  silenceAll();
+  await until(() => phase() === 'idle', 'given up');
+
+  seconds(SILENCE_MS / 1000, at(EQUATOR, 45));
+  await until(() => controller.status().code === 'stereo_missing', 'none found');
+  fromApp({ type: 'weigh', watchId });
+  await until(() => phase() === 'idle', 'stopped');
+  assert.deepEqual(readKept(file).before, BEFORE, 'still kept');
+  assert.ok(lines.includes(`stereo ${SERIAL} was not found to put it back: it is put back once it answers again`));
+
+  gone(stereo, false);
+  lan.announce(stereo);
+  await until(() => !fs.existsSync(file), 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+});
+
+test('a stereo that never answers as it is put back: tried again each time it is heard, 3 times at most, then left as it is', async (t) => {
+  const { lan, stereo, drag, phase, file, lines, silenceAll } = await rig(t);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  gone(stereo);
+  silenceAll();
+  await until(() => phase() === 'idle', 'given up');
+  // It answers probes, but never on its connection.
+  stereo.hidden = false;
+  for (let tries = 1; tries <= 3; tries++) {
+    const waiting = () => lines.filter((line) => line.endsWith('it is put back once it answers again')).length;
+    assert.equal(waiting(), tries);
+    lan.announce(stereo);
+    await until(() => waiting() === tries + 1 || lines.some((line) => line.endsWith('left as it is')), `try ${tries}`, 10000);
+  }
+  assert.ok(lines.includes(`stereo ${SERIAL} did not answer as it was put back, tried again 3 times: left as it is`));
+  assert.equal(fs.existsSync(file), false);
+  lan.announce(stereo);
+  await sleep(200);
+  assert.equal(lines.filter((line) => line === `putting stereo ${SERIAL} back as it was before the alarm`).length, 3, 'not tried again');
+});
+
+test('an alarm after put-backs the stereo did not answer: its own put-back gets its own tries', async (t) => {
+  const { lan, stereo, seconds, drag, phase, file, lines, fromApp, silenceAll } = await rig(t);
+  const watchId = drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  gone(stereo);
+  silenceAll();
+  await until(() => phase() === 'idle', 'given up');
+  // Heard, but never answering on its connection: tried again twice.
+  stereo.hidden = false;
+  const waiting = () => lines.filter((line) => line.endsWith('it is put back once it answers again')).length;
+  for (let tries = 1; tries <= 2; tries++) {
+    lan.announce(stereo);
+    await until(() => waiting() === tries + 1, `try ${tries}`, 10000);
+  }
+
+  // Back for another alarm, and gone again before it is put back.
+  gone(stereo, false);
+  seconds(SILENCE_MS / 1000, at(EQUATOR, 45));
+  await until(() => phase() === 'audible', 'taken again', 10000);
+  gone(stereo);
+  fromApp({ type: 'weigh', watchId });
+  await until(() => waiting() === 4, 'that one not answered either', 10000);
+  assert.ok(fs.existsSync(file), 'still kept');
+  assert.ok(!lines.some((line) => line.endsWith('left as it is')), 'not given up');
+
+  gone(stereo, false);
+  lan.announce(stereo);
+  await until(() => !fs.existsSync(file), 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+});
+
+/** A run started on the same server and data as `controller`'s, as after the plugin restarts: its log lines too. */
+function restarted(t, controller, file) {
+  const lines = [];
+  const next = new StereoController({
+    app: controller.app, dataDir: path.dirname(file), log: (line) => lines.push(line), fusion: controller.fusionOptions, stopWaitMs: 4000,
+  });
+  t.after(() => next.stop());
+  return { next, lines };
+}
+
+test('a restart while the earlier run\'s put-back outlasts stopWaitMs: an alarm raised at once sounds once that put-back is over, which is not done again', async (t) => {
+  const { stereo, renderer, controller, drag, phase, file } = await rig(t);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  renderer.delays.Stop = 600; // the put-back stops the renderer first
+  controller.stopWaitMs = 50;
+  await controller.stop();
+  assert.equal(phase(), 'stopping', 'its put-back still running');
+
+  const { next, lines } = restarted(t, controller, file);
+  next.start();
+  next.take({ on: true, volume: 14 });
+  assert.equal(lines.filter((line) => line === 'the stereo: a Fusion alarm is already sounding').length, 2, 'both refused at first');
+  delete renderer.delays.Stop;
+  await until(() => next.status().phase === 'audible', 'the alarm audible again', 10000);
+  assert.ok(lines.some((line) => line.startsWith('Fusion: before the alarm: ')), 'the stereo as that put-back left it');
+  assert.equal(lines.filter((line) => line.startsWith('putting stereo')).length, 1, 'the earlier run\'s put-back not done again');
+  next.putBack();
+  await until(() => next.status().phase === 'idle', 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a restart while the earlier run\'s put-back outlasts stopWaitMs, nothing sounding: that put-back not done again', async (t) => {
+  const { stereo, renderer, controller, drag, phase, file } = await rig(t);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  renderer.delays.Stop = 300;
+  controller.stopWaitMs = 50;
+  await controller.stop();
+
+  const { next, lines } = restarted(t, controller, file);
+  next.start();
+  await until(() => phase() === 'idle', 'the earlier run\'s put-back over', 10000);
+  const sent = stereo.received.length;
+  await sleep(300);
+  assert.equal(stereo.received.length, sent, 'nothing more sent to the stereo');
+  assert.equal(lines.filter((line) => line.startsWith('putting stereo')).length, 1);
+  assert.deepEqual(stereo.state, BEFORE);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a restart while the earlier run\'s put-back, which the stereo does not answer, outlasts stopWaitMs: the new run puts the stereo back once that one is over', async (t) => {
+  const { lan, stereo, controller, drag, phase, file } = await rig(t);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  gone(stereo);
+  controller.stopWaitMs = 50;
+  await controller.stop();
+  assert.equal(phase(), 'stopping', 'its put-back still running');
+
+  const { next, lines } = restarted(t, controller, file);
+  next.start();
+  assert.ok(lines.includes('the stereo: a Fusion alarm is already sounding'));
+  await until(() => phase() === 'idle', 'the earlier run\'s put-back over', 10000);
+  assert.ok(fs.existsSync(file), 'kept, as that put-back was not answered');
+
+  gone(stereo, false);
+  lan.announce(stereo);
+  await until(() => !fs.existsSync(file), 'put back by the new run', 10000);
+  assert.ok(lines.includes(`putting stereo ${SERIAL} back as it was before the alarm`));
+  assert.deepEqual(stereo.state, BEFORE);
+});
+
 test('the stereo alarm turned off in the settings while it sounds: the stereo put back at once, nothing silenced; on again, taken at the volume set', async (t) => {
   const { stereo, w, drag, phase, audible, fromApp } = await rig(t);
   drag();
@@ -224,45 +428,89 @@ test('the stereo alarm turned off in the settings while it sounds: the stereo pu
 test('at start, what an earlier run left: the stereo put back as it was, once, and fusion-restore.json removed', async (t) => {
   const dir = tmpdir(t);
   const file = path.join(dir, RESTORE_FILE);
-  fs.writeFileSync(file, JSON.stringify({ version: 1, address: 43, before: { power: false, mute: true, source: BT, volumes: [6, 3, 0, null] } }));
-  const { app, stereo, phase, lines } = await rig(t, { dir, stereo: { source: UPNP, volumes: [14, 14, 14, 14] } });
-  assert.ok(lines.some((l) => /putting the stereo at NMEA 2000 address 43 back/.test(l)));
+  fs.writeFileSync(file, JSON.stringify({ version: 2, serial: SERIAL, ip: '127.0.0.1', before: { power: false, mute: true, source: BT, volumes: [6, 3, 0, null] } }));
+  const { stereo, phase, lines } = await rig(t, { dir, stereo: { source: UPNP, volumes: [14, 14, 14, 14] } });
+  assert.ok(lines.includes(`putting stereo ${SERIAL} back as it was before an alarm of an earlier run`));
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, { power: false, mute: true, source: BT, volumes: [6, 3, 0, 14] }, 'zone 4 left as it is');
-  assert.deepEqual(powerSent(app), ['off']);
+  assert.deepEqual(powerSent(stereo), ['off']);
   assert.equal(fs.existsSync(file), false);
 });
 
-test('fusion-restore.json at start that cannot be used, or for a stereo not there: removed, the stereo left as it is', async (t) => {
-  for (const [name, text] of [
-    ['unreadable', '{ not json'],
-    ['newer', JSON.stringify({ version: 2, address: 43, before: BEFORE })],
-    ['not there', JSON.stringify({ version: 1, address: 44, before: BEFORE })],
+test('fusion-restore.json at start that cannot be used, or one of an earlier version: removed, the stereo left as it is', async (t) => {
+  for (const [name, text, why] of [
+    ['unreadable', '{ not json', ''],
+    ['of an earlier version', JSON.stringify({ version: 1, address: 43, before: BEFORE }), 'was kept by an earlier version, and '],
+    ['newer', JSON.stringify({ version: 3, serial: SERIAL, ip: '127.0.0.1', before: BEFORE }), ''],
+    ['not a serial number', JSON.stringify({ version: 2, serial: '../x', ip: '127.0.0.1', before: BEFORE }), ''],
+    ['not an IPv4 address', JSON.stringify({ version: 2, serial: SERIAL, ip: 'stereo.local', before: BEFORE }), ''],
   ]) {
     const dir = tmpdir(t);
     const file = path.join(dir, RESTORE_FILE);
     fs.writeFileSync(file, text);
-    const { app, stereo, phase } = await rig(t, { dir, stereo: { source: AUX } });
+    const { stereo, phase, lines } = await rig(t, { dir, stereo: { source: AUX } });
     await until(() => phase() === 'idle', name);
     assert.equal(fs.existsSync(file), false, name);
-    assert.deepEqual(app.commands().filter(([id]) => id !== 'fusionRequestStatus'), [], name);
+    assert.deepEqual(lines.filter((line) => line.startsWith(file)), [`${file} ${why}cannot be used: removed, the stereo left as it is`], name);
+    assert.deepEqual(stereo.commands().filter(([command]) => command !== 'requestStatus'), [], name);
     assert.equal(stereo.source, AUX, name);
   }
 });
 
-test('the stereo in the state: missing while Signal K lists none and none is heard, off as the settings have it', async (t) => {
-  const controller = new StereoController({ app: new FusionApp(), dataDir: tmpdir(t) });
-  assert.deepEqual(controller.status(), { canSound: false, why: 'stereo_missing', phase: 'idle' });
+test('fusion-restore.json at start for a stereo not on the network, its address now another\'s: kept, the stereo there left as it is, and put back once it answers', async (t) => {
+  const dir = tmpdir(t);
+  const file = path.join(dir, RESTORE_FILE);
+  const before = { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] };
+  fs.writeFileSync(file, JSON.stringify({ version: 2, serial: '9999999999', ip: '127.0.0.1', before }));
+  const { lan, stereo, phase, lines } = await rig(t, { dir, stereo: { source: AUX } });
+  await until(() => lines.includes('stereo 9999999999 did not answer as it was put back: it is put back once it answers again'), 'waiting for it');
+  assert.equal(phase(), 'idle');
+  assert.ok(fs.existsSync(file), 'kept');
+  assert.deepEqual(stereo.commands().filter(([command]) => command !== 'requestStatus'), [], 'the stereo there left as it is');
+
+  const galley = await new FakeStereo({ lan, serial: '9999999999', name: 'Galley' }).start();
+  t.after(() => galley.close());
+  lan.announce(galley);
+  await until(() => !fs.existsSync(file), 'put back');
+  assert.deepEqual(galley.state, before);
+  assert.deepEqual(stereo.commands().filter(([command]) => command !== 'requestStatus'), [], 'the other still left as it is');
+});
+
+test('the stereo in the state: off as the settings have it; missing once none has answered on the network for about 3 minutes, until one does', async (t) => {
+  const lan = await new FakeLan().start();
+  const { clock, time } = controlledClock();
+  const options = lan.networkOptions;
+  const controller = new StereoController({
+    app: {}, dataDir: tmpdir(t), clock, fusion: { network: { ...options, timing: { ...options.timing, probeEveryMs: 50 } } },
+  });
+  t.after(async () => {
+    await controller.stop();
+    await lan.close();
+  });
   assert.deepEqual(controller.status({ on: false, volume: 14 }), { canSound: false, why: 'off', phase: 'idle' });
-  assert.equal(controller.word(), 'stereo_missing');
   assert.equal(controller.word({ on: false, volume: 14 }), 'off');
-  await controller.stop();
+  assert.equal(controller.word(), 'stereo_missing', 'not looked for yet');
+
+  controller.start();
+  assert.deepEqual(controller.status(), { canSound: true, phase: 'idle' }, 'just started looking');
+  await until(() => lan.probes.length >= 2, 'probes');
+  time.advance(3 * 60 * 1000);
+  assert.equal(controller.word(), 'ready');
+  time.advance(5000);
+  assert.deepEqual(controller.status(), { canSound: false, why: 'stereo_missing', phase: 'idle' }, 'three probes unanswered');
+  assert.equal(controller.word({ on: false, volume: 14 }), 'off');
+
+  const fake = await new FakeStereo({ lan, power: false }).start();
+  t.after(() => fake.close());
+  await until(() => controller.word() === 'ready', 'a stereo in standby answering');
+  time.advance(TIMING.missingMs);
+  assert.equal(controller.word(), 'stereo_missing', 'silent since');
 });
 
 test('the stereo\'s word: starting until it confirms, then sounding; ready once put back; a failure\'s code while it tries again', (t) => {
-  const controller = new StereoController({ app: new FusionApp({ sources: sourcesWith({}) }), dataDir: tmpdir(t) });
+  const controller = new StereoController({ app: {}, dataDir: tmpdir(t) });
   const alarm = { state: 'starting', failures: 0, stereo: null };
-  controller._fusionAlarm = () => ({ bus: { stereos: [] } });
+  controller._fusionAlarm = () => ({ network: { missing: () => false } });
   const word = (status) => {
     Object.assign(alarm, status);
     controller._alarm = status ? { status: () => alarm } : null;
@@ -272,7 +520,7 @@ test('the stereo\'s word: starting until it confirms, then sounding; ready once 
   assert.equal(word({ state: 'starting' }), 'starting');
   assert.equal(word({ state: 'playing' }), 'starting');
   assert.equal(word({ state: 'confirmed' }), 'sounding');
-  assert.equal(word({ state: 'retrying', failures: 1, stereo: 43 }), 'play_unconfirmed');
+  assert.equal(word({ state: 'retrying', failures: 1, stereo: { serial: SERIAL, name: 'Test Stereo' } }), 'play_unconfirmed');
   assert.equal(word({ state: 'playing', failures: 2, stereo: null }), 'stereo_missing');
   assert.equal(word({ state: 'retrying', failures: 0 }), 'starting');
   assert.equal(word({ state: 'stopping' }), 'ready', 'putting it back');

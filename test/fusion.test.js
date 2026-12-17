@@ -1,30 +1,42 @@
 'use strict';
 
 /*
- * The Fusion stereo alarm against stand-ins for the stereo, its renderer
- * and SSDP, all on loopback: nothing here reaches beyond 127.0.0.1.
+ * The Fusion stereo alarm against stand-ins for the stereo (its network
+ * protocol), its renderer and SSDP, all on loopback: nothing here reaches
+ * beyond 127.0.0.1. The documentation addresses below (192.0.2.x,
+ * 198.51.100.x, 203.0.113.x) are never reached: they go only to stand-in
+ * UDP sockets, or to functions that send nothing.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('events');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const {
-  loopbackOnly, isLoopback, FusionApp, FakeStereo, FakeSsdp, FakeRenderer, statusMessage, sourcesWith, BT, AUX, UPNP, PLAYING_FLAGS,
+  loopbackOnly, isLoopback, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, messages, BT, AUX, UPNP, PLAYING_STATE, PAUSED_STATE,
 } = require('./helpers/fusion');
 
 loopbackOnly();
 
 const { FusionAlarm, confirms, alarmLevels, BUILT_IN } = require('../lib/fusion/alarm');
-const { FusionBus, parseStatus, seconds, deviceInfo, fusionPlayers } = require('../lib/fusion/stereo');
+const {
+  FusionNetwork, Deframer, frame, parseAnnouncement, directedBroadcast, localInterfaces, PROBE, TIMING, MAX_PAYLOAD, MAX_ANNOUNCEMENT,
+  MAX_STEREOS,
+} = require('../lib/fusion/stereo');
 const { Upnp, pairRenderer, parseDescription, parseAnswer, parseFault, parseXml, didl } = require('../lib/fusion/upnp');
 const { MediaServer, mimeType, localAddressFor } = require('../lib/fusion/media-server');
 const { controlledClock, sleep } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 
-const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
+const FAST = {
+  findMs: 400, probeMs: 60, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
+  restoreMs: 300, afterPlayMs: 100, relevelMs: 20,
+};
 const SOUND = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(4093, 0x55)]);
+// UPnP that finds nothing: for the tests that never get as far as playing.
+const NO_UPNP = { addresses: () => [], target: { address: '127.0.0.1', port: 9 } };
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -43,25 +55,44 @@ function soundIn(t, name = 'alarm.mp3') {
   return file;
 }
 
+/** A loopback port where nothing listens. */
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
 /**
- * An app whose sources list a stereo at address 43, the stereo, its
- * renderer, SSDP, and a FusionAlarm searching only there.
+ * A stereo on the network, its renderer, SSDP, and a FusionAlarm that
+ * listens, probes and searches only there. `network` adds to the
+ * FusionNetwork's options.
  */
-async function rig(t, { format = 4, stereo = {}, renderer = {}, alarm = {}, sources = sourcesWith({}) } = {}) {
-  const app = new FusionApp({ sources });
-  const fake = new FakeStereo(app, { format, ...stereo });
+async function rig(t, { stereo = {}, renderer = {}, alarm = {}, network = {} } = {}) {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, ...stereo }).start();
   const ssdp = await new FakeSsdp().start();
   const rend = await new FakeRenderer({ stereo: fake, ssdp, ...renderer }).start();
   const lines = [];
-  const fusion = new FusionAlarm(app, { log: (line) => lines.push(line), upnp: ssdp.upnpOptions, timing: FAST, ...alarm });
+  const app = {};
+  const options = lan.networkOptions;
+  const fusion = new FusionAlarm(app, {
+    log: (line) => lines.push(line),
+    network: { ...options, controlPort: fake.port, ...network, timing: { ...options.timing, ...network.timing } },
+    upnp: ssdp.upnpOptions,
+    timing: FAST,
+    ...alarm,
+  });
   const sound = soundIn(t);
   t.after(async () => {
     await fusion.close();
-    fake.close();
+    await fake.close();
     await rend.close();
     await ssdp.close();
+    await lan.close();
   });
-  return { app, stereo: fake, ssdp, renderer: rend, fusion, sound, lines };
+  return { app, lan, stereo: fake, ssdp, renderer: rend, fusion, sound, lines };
 }
 
 function get(url, method = 'GET') {
@@ -76,123 +107,203 @@ function get(url, method = 'GET') {
   });
 }
 
-const levelCommands = (commands) => commands.filter(([id]) => id === 'fusionSetMute' || id === 'fusionSetZoneVolume');
+const levelCommands = (commands) => commands.filter(([name]) => name === 'setMute' || name === 'setZoneVolume');
 
-// ---- NMEA 2000 status, as canboatjs 3 and 4 decode it ----
+/**
+ * A UDP socket that neither binds nor sends: what it is given to send is
+ * kept in `sent`, and hear() hands it a datagram as from an address. Its
+ * bind fails with `fails`, an error code, if given.
+ */
+class FakeUdp extends EventEmitter {
+  constructor(options, fails = null) {
+    super();
+    this.options = options;
+    this.fails = fails;
+    this.bound = null;
+    this.broadcast = false;
+    this.closed = false;
+    this.sent = []; // { data, port, address }
+    this.sendFails = null; // (address) -> the error code a send there fails with, or null
+  }
 
-const PLAYING = {
-  3: [
-    statusMessage('power', { state: 'On' }),
-    statusMessage('mute', { mute: 'Mute Off' }),
-    statusMessage('volumes', { zone1: 9, zone2: 9, zone3: 9, zone4: 9 }),
-    statusMessage('limits', { zone1VolumeLimit: 24, zone2VolumeLimit: 18, zone3VolumeLimit: 24, zone4VolumeLimit: 24 }),
-    statusMessage('name', { name: 'Test Stereo' }),
-    statusMessage('source', { sourceId: AUX, currentSourceId: UPNP, sourceType: 'Aux', flags: 0, source: 'Aux' }),
-    statusMessage('source', { sourceId: UPNP, currentSourceId: UPNP, sourceType: 18, flags: 0, source: 'UPnP' }),
-    statusMessage('media', { sourceId: UPNP, flags: PLAYING_FLAGS, track: 0, trackCount: 0, length: '00:00:30', positionInTrack: '00:00:01.25000' }),
-    statusMessage('title', { sourceId: UPNP, index: 0, track: 'Test alarm' }),
-    statusMessage('progress', { sourceId: UPNP, progress: '00:00:01.25000' }),
-  ],
-  4: [
-    statusMessage('power', { state: 'On' }),
-    statusMessage('mute', { mute: 'Mute Off' }),
-    statusMessage('volumes', { zone1: 9, zone2: 9, zone3: 9, zone4: 9 }),
-    statusMessage('limits', { zone1VolumeLimit: 24, zone2VolumeLimit: 18, zone3VolumeLimit: 24, zone4VolumeLimit: 24 }),
-    statusMessage('name', { name: 'Test Stereo' }),
-    statusMessage('source', { sourceId: AUX, currentSourceId: UPNP, sourceType: 'Aux', flags: 0, source: 'Aux' }),
-    statusMessage('source', { sourceId: UPNP, currentSourceId: UPNP, sourceType: 18, flags: 0, source: 'UPnP' }),
-    statusMessage('media', { sourceId: UPNP, flags: PLAYING_FLAGS, track: 0, trackCount: 0, length: 30, positionInTrack: 1.25 }),
-    statusMessage('title', { sourceId: UPNP, index: 0, track: 'Test alarm' }),
-    statusMessage('progress', { sourceId: UPNP, progress: 1.25 }),
-  ],
-};
+  bind(options, done) {
+    this.bound = options;
+    setImmediate(() => (this.fails ? this.emit('error', Object.assign(new Error('taken'), { code: this.fails })) : done()));
+  }
 
-const ENDED = {
-  3: [
-    statusMessage('progress', { sourceId: UPNP, progress: '00:00:00' }),
-    statusMessage('media', { sourceId: UPNP, flags: 'Paused', track: 0, trackCount: 0, length: '00:00:00', positionInTrack: '00:00:00' }),
-    statusMessage('title', { sourceId: UPNP, index: 0, track: '' }),
-  ],
-  4: [
-    statusMessage('progress', { sourceId: UPNP, progress: 0 }),
-    statusMessage('media', { sourceId: UPNP, flags: 'Paused', track: 0, trackCount: 0, length: 0, positionInTrack: 0 }),
-    statusMessage('title', { sourceId: UPNP, index: 0 }),
-  ],
-};
+  setBroadcast(on) {
+    this.broadcast = on;
+  }
 
-function busWith(messages) {
-  const bus = new FusionBus({ app: new FusionApp(), clock: controlledClock().clock });
-  for (const msg of messages) bus.handle(msg);
-  return bus;
+  unref() {}
+
+  send(data, port, address, done) {
+    this.sent.push({ data: Buffer.from(data), port, address });
+    const code = this.sendFails ? this.sendFails(address) : null;
+    if (done) setImmediate(done, code ? Object.assign(new Error(code), { code }) : null);
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  hear(data, address) {
+    this.emit('message', Buffer.from(data), { address, family: 'IPv4', port: 9630, size: data.length });
+  }
 }
 
-test('seconds: canboatjs 3 durations ("HH:MM:SS.sssss") and canboatjs 4 seconds', () => {
-  assert.ok(near(seconds('00:00:01.25000'), 1.25));
-  assert.ok(near(seconds('00:05:07.25000'), 307.25));
-  assert.ok(near(seconds('01:00:00'), 3600));
-  assert.equal(seconds('00:00:00'), 0);
-  assert.equal(seconds(1.25), 1.25);
-  assert.deepEqual([seconds(''), seconds('soon'), seconds(null), seconds(undefined), seconds(NaN)], [null, null, null, null, null]);
+/** A createSocket for FusionNetwork that makes FakeUdps, kept in `sockets`; fails(n) is the nth's bind error code, or null. */
+function fakeUdp({ fails = () => null } = {}) {
+  const sockets = [];
+  return {
+    sockets,
+    createSocket: (options) => {
+      const socket = new FakeUdp(options, fails(sockets.length));
+      sockets.push(socket);
+      return socket;
+    },
+  };
+}
+
+/** An announcement as a stereo sends it, with made-up values. */
+function announcement({ name = 'Saloon', esn = '1234567890', power = 'on', ip = '192.0.2.10', port = '7931', services = null } = {}) {
+  const service = services ?? `\t<service name="fusion.audio.server" ip_address="${ip}" port="${port}" version="1.0" />\n`;
+  return Buffer.from('<?xml version="1.0" encoding="utf-8"?>\n<server\n' +
+    `\tname="${name}"\n\tesn="${esn}"\n\tmodel="Test Model"\n\tservice_count="1"\n\tpower_state="${power}"\n\tnetwork="Wi-Fi"\n>\n` +
+    `${service}</server>\n`);
+}
+
+// ---- The stereo's protocol ----
+
+const PLAYING = [
+  messages.power(true),
+  messages.mute(false),
+  messages.volumes([9, 9, 9, 9]),
+  messages.limits([24, 18, 24, 24]),
+  messages.name('Test Stereo'),
+  messages.sourceCount(2),
+  messages.source({ id: AUX, type: 2, name: 'Aux' }, UPNP),
+  messages.source({ id: UPNP, type: 18, name: 'UPnP' }, UPNP),
+  messages.media(UPNP, PLAYING_STATE, 30000, 1250),
+  messages.title(UPNP, 'Test alarm'),
+  messages.progress(UPNP, 1250),
+];
+
+const ENDED = [messages.progress(UPNP, 0), messages.media(UPNP, PAUSED_STATE), messages.title(UPNP, '')];
+
+/** A stereo, from what it sent; nothing is connected. */
+function heard(...frames) {
+  const { clock, time } = controlledClock();
+  const network = new FusionNetwork({ clock });
+  const stereo = network.stereo('1234567890');
+  for (const bytes of frames) stereo.receive(bytes);
+  return { network, stereo, time };
+}
+
+const read = (list) => list.map((m) => [m.id, m.kind, m.body.toString('hex')]);
+
+test('frame and Deframer: FF, the length, the payload and its XOR; frames split across reads, or several in one, read as sent', () => {
+  assert.deepEqual([...frame(Buffer.from([0x20, 0x80, 0x01]))], [0xff, 0x03, 0x00, 0x20, 0x80, 0x01, 0xa1]);
+  const stream = Buffer.concat([messages.power(true), messages.name('Saloon'), messages.volumes([1, 2, 3, 4])]);
+  const expected = [[0x20, 0x80, '01'], [0x21, 0x80, '0653616c6f6f6e00'], [0x1d, 0x80, '01020304']];
+  for (let cut = 0; cut <= stream.length; cut++) {
+    const d = new Deframer();
+    assert.deepEqual(read([...d.push(stream.subarray(0, cut)), ...d.push(stream.subarray(cut))]), expected, `cut at ${cut}`);
+    assert.equal(d.bad, 0);
+  }
+  const d = new Deframer();
+  const bytewise = [];
+  for (const byte of stream) bytewise.push(...d.push(Buffer.from([byte])));
+  assert.deepEqual(read(bytewise), expected, 'a byte at a time');
 });
 
-for (const format of [3, 4]) {
-  test(`FusionBus: a stereo's state from its status (canboatjs ${format})`, () => {
-    const bus = busWith(PLAYING[format]);
-    assert.equal(bus.stereos.length, 1);
-    const stereo = bus.stereos[0];
-    assert.equal(stereo.address, 43);
-    assert.equal(stereo.providerId, 'test');
-    assert.equal(stereo.power, true);
-    assert.equal(stereo.mute, false);
-    assert.deepEqual(stereo.volumes, [9, 9, 9, 9]);
-    assert.deepEqual(stereo.limits, [24, 18, 24, 24]);
-    assert.equal(stereo.name, 'Test Stereo');
-    assert.equal(stereo.source, UPNP);
-    assert.equal(stereo.upnpSource(), UPNP);
-    const track = stereo.track(UPNP);
-    assert.equal(track.title, 'Test alarm');
-    assert.ok(near(track.progress, 1.25));
-    assert.equal(track.state, 'playing');
+test('Deframer: bytes before an FF, a frame whose check fails, and a length no frame has dropped and counted, reading going on at the next FF', () => {
+  const good = messages.power(true);
+  const badCheck = Buffer.from(good);
+  badCheck[badCheck.length - 1] ^= 0x55;
+  const d = new Deframer();
+  assert.deepEqual(read(d.push(Buffer.concat([Buffer.from('noise'), good, badCheck, Buffer.from([0x00, 0x12]), good]))), [[0x20, 0x80, '01'], [0x20, 0x80, '01']]);
+  assert.equal(d.bad, 3);
 
-    for (const msg of ENDED[format]) bus.handle(msg);
-    assert.deepEqual(stereo.track(UPNP), { title: '', progress: 0, state: 'paused' }, 'the track ended');
-  });
-}
+  // Lengths no frame has: under 2, and over MAX_PAYLOAD.
+  const short = new Deframer();
+  assert.equal(short.push(Buffer.concat([Buffer.from([0xff, 0x01, 0x00]), good])).length, 1);
+  assert.equal(short.bad, 2);
+  const long = new Deframer();
+  const length = MAX_PAYLOAD + 1;
+  assert.equal(long.push(Buffer.concat([Buffer.from([0xff, length & 0xff, length >> 8]), good])).length, 1);
+  assert.equal(long.bad, 2);
 
-test('FusionBus: a progress message without a progress concerns no source', () => {
-  const bus = busWith(PLAYING[4]);
+  // The longest frame, waited for: no more than one frame held, then 100 KB of noise dropped, and the next frame read.
+  const big = new Deframer();
+  assert.deepEqual(big.push(Buffer.concat([Buffer.from([0xff, MAX_PAYLOAD & 0xff, MAX_PAYLOAD >> 8]), Buffer.alloc(MAX_PAYLOAD, 0x41)])), []);
+  assert.ok(big._buf.length <= MAX_PAYLOAD + 3, `${big._buf.length} bytes held`);
+  assert.deepEqual(big.push(Buffer.alloc(100 * 1024, 0x41)), []);
+  assert.equal(big._buf.length, 0);
+  assert.equal(big.push(good).length, 1);
+});
+
+test('Stereo: its state from its status, the track\'s too', () => {
+  const { stereo } = heard(...PLAYING);
+  assert.equal(stereo.serial, '1234567890');
+  assert.equal(stereo.power, true);
+  assert.equal(stereo.mute, false);
+  assert.deepEqual(stereo.volumes, [9, 9, 9, 9]);
+  assert.deepEqual(stereo.limits, [24, 18, 24, 24]);
+  assert.equal(stereo.name, 'Test Stereo');
+  assert.equal(stereo.source, UPNP);
+  assert.equal(stereo.upnpSource(), UPNP);
+  const track = stereo.track(UPNP);
+  assert.equal(track.title, 'Test alarm');
+  assert.ok(near(track.progress, 1.25));
+  assert.equal(track.state, 'playing');
+
+  for (const bytes of ENDED) stereo.receive(bytes);
+  assert.deepEqual(stereo.track(UPNP), { title: '', progress: 0, state: 'paused' }, 'the track ended');
+});
+
+test('Stereo: a progress without a position concerns no source; commands, network status and messages it does not read change nothing', () => {
+  const { network, stereo, time } = heard(...PLAYING);
   const seen = [];
-  bus.watch((stereo, kind, sourceId) => seen.push([kind, sourceId]));
-  bus.handle(statusMessage('progress', { sourceId: UPNP }));
-  bus.handle(statusMessage('progress', { sourceId: UPNP, progress: 'soon' }));
-  bus.handle(statusMessage('progress', { sourceId: UPNP, progress: 2.5 }));
+  network.watch((s, kind, sourceId) => seen.push([kind, sourceId]));
+  stereo.receive(frame(Buffer.from([0x09, 0x80, UPNP])));
+  stereo.receive(frame(Buffer.from([0x09, 0x80, UPNP, 0x10, 0x27])));
+  const later = messages.progress(UPNP, 2500);
+  stereo.receive(later.subarray(0, 4));
+  stereo.receive(later.subarray(4));
   assert.deepEqual(seen, [['progress', null], ['progress', null], ['progress', UPNP]]);
-  assert.equal(bus.stereos[0].track(UPNP).progress, 2.5);
-});
+  assert.ok(near(stereo.track(UPNP).progress, 2.5));
 
-test('parseStatus: canboat\'s own field names, a message without an id, and what is not a stereo\'s status', () => {
-  const words = { pgn: 130820, src: 43, dst: 255, description: 'Fusion: Source', fields: { 'Manufacturer Code': 'Fusion Electronics', 'Source ID': 7, 'Current Source ID': 7, 'Source Type': 18, Source: 'UPnP' } };
-  const parsed = parseStatus(words);
-  assert.equal(parsed.kind, 'source');
-  assert.equal(parsed.fields.currentsourceid, 7);
-  assert.equal(parseStatus({ ...PLAYING[4][0], fields: { ...PLAYING[4][0].fields, manufacturerCode: 'Other Maker' } }), null, 'another maker');
-  assert.equal(parseStatus({ ...PLAYING[4][0], pgn: 126720, id: 'fusionRequestStatus' }), null, 'a command');
-  assert.equal(parseStatus({ ...PLAYING[4][0], src: 254 }), null, 'no address');
-  assert.equal(parseStatus({ ...PLAYING[4][0], id: '__proto__', description: 'toString' }), null);
-  assert.equal(parseStatus(null), null);
+  seen.length = 0;
+  time.advance(1000);
+  const before = { power: stereo.power, mute: stereo.mute, source: stereo.source, volumes: [...stereo.volumes], sources: stereo.sources.size };
+  stereo.receive(Buffer.concat([
+    frame(Buffer.from([0x20, 0x00, 0x02])), // a command
+    frame(Buffer.from([0x20, 0x40, 0x02])), // a network status
+    frame(Buffer.from([0x5b, 0x80, 0x01])), // a status not read
+    frame(Buffer.from([0x02, 0x80, AUX, AUX])), // a source too short
+  ]));
+  assert.equal(stereo.seenAt, time.mono, 'heard all the same');
+  stereo.receive(frame(Buffer.from([0x20, 0x80, 0x03]))); // a power state it does not know
+  stereo.receive(messages.volumes([5, null, null, null]));
+  assert.deepEqual(seen, [['source', null], ['power', null], ['volumes', null]]);
+  assert.deepEqual({ power: stereo.power, mute: stereo.mute, source: stereo.source, volumes: [...stereo.volumes], sources: stereo.sources.size },
+    { ...before, volumes: [5, 9, 9, 9] }, 'the zones left out (FF) as they were');
+  assert.equal(stereo.reportedSince(time.mono, 'volumes', 'volumes0'), true);
+  assert.equal(stereo.reportedSince(time.mono, 'volumes1'), false);
+
+  stereo.receive(messages.name(`Sa\u0001loon\t${'y'.repeat(100)}`));
+  assert.equal(stereo.name, `Sa loon ${'y'.repeat(56)}`, 'without control characters, 64 characters at most');
 });
 
 test('Stereo.upnpSource: by type 18, else by name', () => {
-  const typed = busWith([statusMessage('source', { sourceId: 7, currentSourceId: 3, sourceType: 18, flags: 0, source: 'Net' })]).stereos[0];
-  assert.equal(typed.upnpSource(), 7);
-  const named = busWith([statusMessage('source', { sourceId: 4, currentSourceId: 3, sourceType: 'Aux', flags: 0, source: 'UPnP' })]).stereos[0];
-  assert.equal(named.upnpSource(), 4);
-  const none = busWith([statusMessage('source', { sourceId: 2, currentSourceId: 3, sourceType: 'Aux', flags: 0, source: 'Aux' })]).stereos[0];
-  assert.equal(none.upnpSource(), null);
+  assert.equal(heard(messages.source({ id: 7, type: 18, name: 'Net' }, 3)).stereo.upnpSource(), 7);
+  assert.equal(heard(messages.source({ id: 4, type: 2, name: 'UPnP' }, 3)).stereo.upnpSource(), 4);
+  assert.equal(heard(messages.source({ id: 2, type: 2, name: 'Aux' }, 3)).stereo.upnpSource(), null);
 });
 
 test('confirms: the UPnP source, unmuted, a raised zone above 0, this attempt\'s title, and progress since it last went back from below 3 s rising 1.5 s or more', () => {
-  const stereo = busWith(PLAYING[4]).stereos[0];
+  const { stereo } = heard(...PLAYING);
   const title = 'Anchor alarm 2';
   const evidence = (values, titles = new Map([[UPNP, title]]), sourceId = UPNP) => ({ titles, samples: values.map((value) => ({ sourceId, value })) });
   assert.equal(confirms(stereo, title, evidence([0.5, 1.5, 2.5])), true);
@@ -233,24 +344,442 @@ test('alarmLevels: one level for every zone, or one per zone (null: left as it i
   assert.throws(() => alarmLevels('loud'), /not a level/);
 });
 
-test('Signal K\'s sources: the Fusion media players, and what is known of a device', () => {
-  const app = new FusionApp({
-    sources: {
-      can0: {
-        label: 'can0',
-        type: 'NMEA2000',
-        43: { n2k: { src: '43', manufacturerCode: 'Fusion Electronics', deviceClass: 'Entertainment', deviceFunction: 130, modelSerialCode: '1111111111', installationDescription2: 'Galley' } },
-        52: { n2k: { src: '52', manufacturerCode: 'Fusion Electronics', deviceClass: 'Entertainment', deviceFunction: 140 } },
-        61: { n2k: { src: '61', manufacturerCode: 'Other Maker', deviceClass: 'Navigation', deviceFunction: 130 } },
-      },
-      ws: { label: 'ws', type: 'signalk', 'some.client': { n2k: null } },
+// ---- Finding stereos on the network ----
+
+test('parseAnnouncement: a stereo\'s serial number, name, model, power and control address, from that address only', () => {
+  const saloon = { serial: '1234567890', name: 'Saloon', model: 'Test Model', power: true, ip: '192.0.2.10', port: 7931 };
+  assert.deepEqual(parseAnnouncement(announcement(), '192.0.2.10'), saloon);
+  assert.deepEqual(parseAnnouncement(announcement(), '::ffff:192.0.2.10'), saloon, 'an IPv4 address as IPv6 gives it');
+  assert.deepEqual(parseAnnouncement(announcement({ power: 'off' }), '192.0.2.10'), { ...saloon, power: false }, 'in standby');
+  assert.equal(parseAnnouncement(announcement({ power: 'asleep' }), '192.0.2.10').power, null);
+  assert.equal(parseAnnouncement(announcement({ name: 'Saloon &amp; Deck' }), '192.0.2.10').name, 'Saloon & Deck');
+  const others = '\t<service name="fusion.audio.multiroom" ip_address="192.0.2.10" port="7932" />\n\t<service name="fusion.audio.server" ip_address="192.0.2.10" />\n';
+  assert.deepEqual(parseAnnouncement(announcement({ services: others }), '192.0.2.10'), saloon, 'among other services, on port 7931 when it gives none');
+
+  // Another address than the sender's: nothing can point the plugin at another host.
+  assert.equal(parseAnnouncement(announcement(), '192.0.2.99'), null);
+  assert.equal(parseAnnouncement(announcement({ ip: '127.0.0.1' }), '192.0.2.10'), null);
+  assert.equal(parseAnnouncement(announcement(), undefined), null);
+  assert.equal(parseAnnouncement(announcement({ ip: '2001:db8::10' }), '2001:db8::10'), null, 'IPv4 only');
+
+  // What is not a stereo's announcement.
+  for (const bad of [
+    announcement({ services: '\t<service name="fusion.audio.multiroom" ip_address="192.0.2.10" port="7932" />\n' }),
+    announcement({ services: '' }),
+    announcement({ esn: '' }),
+    announcement({ esn: '12 34' }),
+    announcement({ esn: 'x'.repeat(65) }),
+    announcement({ port: '0' }),
+    announcement({ port: '65536' }),
+    announcement({ port: '7931.5' }),
+    announcement({ port: 'seven' }),
+    PROBE,
+    Buffer.from([0xff, 0x00, 0x13, 0x37]),
+    Buffer.from('<serve esn="1234567890"/>'),
+  ]) {
+    assert.equal(parseAnnouncement(bad, '192.0.2.10'), null, bad.toString().slice(0, 80));
+  }
+  assert.equal(parseAnnouncement('<server/>', '192.0.2.10'), null, 'not a datagram');
+});
+
+test('parseAnnouncement: no entity expanded, nothing over 4 KB, and hostile text read in linear time', () => {
+  const laughs = '<?xml version="1.0"?><!DOCTYPE server [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">]>' +
+    '<server name="&lol2;" esn="1234567890" power_state="on"><service name="fusion.audio.server" ip_address="192.0.2.10" port="7931"/></server>';
+  assert.equal(parseAnnouncement(Buffer.from(laughs), '192.0.2.10').name, '&lol2;');
+  const huge = announcement({ name: 'x'.repeat(MAX_ANNOUNCEMENT) });
+  assert.ok(huge.length > MAX_ANNOUNCEMENT);
+  assert.equal(parseAnnouncement(huge, '192.0.2.10'), null);
+  assert.equal(parseAnnouncement(announcement({ name: `Sa&#1;loon\t${'y'.repeat(100)}` }), '192.0.2.10').name, `Sa loon ${'y'.repeat(56)}`);
+
+  const fill = (unit) => unit.repeat(Math.ceil(MAX_ANNOUNCEMENT / unit.length)).slice(0, MAX_ANNOUNCEMENT - 20);
+  for (const body of [`<server ${fill('a')}>`, `<server ${fill('a="')}>`, `<server ${fill('a=')}`, fill('<server '), `<server esn="1"><service ${fill('b')}`]) {
+    const start = process.hrtime.bigint();
+    assert.equal(parseAnnouncement(Buffer.from(body), '192.0.2.10'), null);
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    assert.ok(ms < 100, `${JSON.stringify(body.slice(0, 12))}...: ${ms.toFixed(0)} ms`);
+  }
+});
+
+test('FusionNetwork: one UDP socket on port 9630, probing 255.255.255.255 port 9631 as it starts and then every minute, and each stereo found at its address', async () => {
+  const udp = fakeUdp();
+  const { clock, time } = controlledClock();
+  assert.equal(TIMING.probeEveryMs, 60 * 1000);
+  const network = new FusionNetwork({ clock, createSocket: udp.createSocket, interfaces: () => [], timing: { probeEveryMs: 50 } });
+  network.start();
+  await until(() => udp.sockets.length === 1 && udp.sockets[0].sent.length === 1, 'the first probe');
+  const [socket] = udp.sockets;
+  assert.deepEqual(socket.options, { type: 'udp4', reuseAddr: true });
+  assert.deepEqual(socket.bound, { address: '0.0.0.0', port: 9630 });
+  assert.equal(socket.broadcast, true);
+  assert.deepEqual(socket.sent.map((s) => [s.data.toString('latin1'), s.address, s.port]), [['fusion.client.probe', '255.255.255.255', 9631]]);
+  assert.equal(PROBE.length, 19);
+
+  socket.hear(announcement(), '192.0.2.10');
+  assert.equal(network.stereos.length, 1);
+  const stereo = network.stereo('1234567890');
+  assert.deepEqual([stereo.name, stereo.model, stereo.power, stereo.ip, stereo.port, stereo.seenAt], ['Saloon', 'Test Model', true, '192.0.2.10', 7931, time.mono]);
+  assert.equal(stereo.connected, false, 'not connected until an alarm wants it');
+  socket.sent.length = 0;
+  await until(() => socket.sent.length >= 2, 'the next probe');
+  assert.deepEqual(socket.sent.slice(0, 2).map((s) => [s.address, s.port]), [['255.255.255.255', 9631], ['192.0.2.10', 9631]]);
+
+  network.attach();
+  network.stop();
+  assert.equal(socket.closed, false, 'listening while an alarm is attached');
+  socket.sent.length = 0;
+  await sleep(120);
+  assert.equal(socket.sent.length, 0, 'no more probes once stopped');
+  network.detach();
+  assert.equal(socket.closed, true);
+  assert.equal(udp.sockets.length, 1, 'one socket all along');
+});
+
+test('FusionNetwork: each probe also goes to the broadcast address of each of the host\'s networks, none for one without host bits; a failure logged once for each address', async () => {
+  assert.equal(directedBroadcast({ address: '192.0.2.10', netmask: '255.255.255.0' }), '192.0.2.255');
+  assert.equal(directedBroadcast({ address: '198.51.100.70', netmask: '255.255.255.192' }), '198.51.100.127');
+  assert.equal(directedBroadcast({ address: '192.0.2.200', netmask: '255.255.0.0' }), '192.0.255.255');
+  assert.equal(directedBroadcast({ address: '203.0.113.5', netmask: '255.255.255.255' }), null, 'no host bits');
+  for (const bad of [null, {}, { address: '192.0.2.10' }, { address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::' }, { address: '192.0.2.10', netmask: 'x' }]) {
+    assert.equal(directedBroadcast(bad), null);
+  }
+
+  const udp = fakeUdp();
+  const lines = [];
+  let listFails = false;
+  const network = new FusionNetwork({
+    log: (line) => lines.push(line),
+    createSocket: udp.createSocket,
+    interfaces: () => {
+      if (listFails) throw new Error('not now');
+      return [
+        { address: '192.0.2.10', netmask: '255.255.255.0' }, // Wi-Fi
+        { address: '198.51.100.70', netmask: '255.255.255.192' }, // a cable
+        { address: '203.0.113.5', netmask: '255.255.255.255' }, // no host bits
+        { address: '192.0.2.11', netmask: '255.255.255.0' }, // a second address on the Wi-Fi
+      ];
     },
   });
-  assert.deepEqual(fusionPlayers(app), [43]);
-  assert.equal(deviceInfo(app, 43, 'can0').modelSerialCode, '1111111111');
-  assert.equal(deviceInfo(app, 43).installationDescription2, 'Galley');
-  assert.equal(deviceInfo(app, 99), null);
-  assert.deepEqual(fusionPlayers(new FusionApp()), [], 'no sources');
+  network.start();
+  await until(() => udp.sockets.length === 1 && udp.sockets[0].sent.length === 3, 'the first probe');
+  const [socket] = udp.sockets;
+  const sent = () => socket.sent.map((s) => [s.data.toString('latin1'), s.address, s.port]);
+  assert.deepEqual(sent(), [
+    ['fusion.client.probe', '255.255.255.255', 9631],
+    ['fusion.client.probe', '192.0.2.255', 9631],
+    ['fusion.client.probe', '198.51.100.127', 9631],
+  ]);
+
+  // 255.255.255.255 unreachable, as on a host without a default route: logged once, the others probed all the same.
+  socket.sendFails = (address) => (address === '255.255.255.255' ? 'ENETUNREACH' : null);
+  socket.sent.length = 0;
+  network.probe();
+  network.probe();
+  await sleep(20);
+  assert.equal(socket.sent.length, 6);
+  assert.deepEqual(lines, ['Fusion: cannot send a probe to 255.255.255.255 (ENETUNREACH)']);
+
+  // Interfaces that cannot be listed: logged once, probing 255.255.255.255 all the same.
+  socket.sendFails = null;
+  listFails = true;
+  socket.sent.length = 0;
+  network.probe();
+  network.probe();
+  assert.deepEqual(sent(), [['fusion.client.probe', '255.255.255.255', 9631], ['fusion.client.probe', '255.255.255.255', 9631]]);
+  assert.deepEqual(lines.slice(1), ['Fusion: cannot list the network interfaces (not now): probing 255.255.255.255 only']);
+  network.stop();
+});
+
+test('localInterfaces: the host\'s IPv4 addresses on the boat\'s network only, as lan.js counts it', () => {
+  const v4 = (address, netmask, internal = false) => ({ address, netmask, family: 'IPv4', internal });
+  assert.deepEqual(localInterfaces({
+    wlan0: [v4('10.10.0.7', '255.255.255.0'), { address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', internal: false }],
+    eth0: [{ ...v4('172.20.1.1', '255.255.0.0'), family: 4 }, v4('203.0.113.5', '255.255.255.0')], // a public address too
+    ap0: [v4('169.254.10.20', '255.255.0.0')],
+    lo: [v4('127.0.0.1', '255.0.0.0', true)],
+    wg0: [v4('10.8.0.2', '255.255.255.0')],
+    docker0: [v4('172.17.0.1', '255.255.0.0')],
+    tailscale0: [v4('10.64.0.2', '255.255.255.255')],
+  }), [
+    { address: '10.10.0.7', netmask: '255.255.255.0' },
+    { address: '172.20.1.1', netmask: '255.255.0.0' },
+    { address: '169.254.10.20', netmask: '255.255.0.0' },
+  ]);
+  assert.deepEqual(localInterfaces({}), []);
+  assert.deepEqual(localInterfaces(null), []);
+  assert.ok(Array.isArray(localInterfaces()), 'the host\'s own');
+});
+
+test('FusionNetwork: a stereo\'s new address taken, the one that had it no longer there; what is not an announcement, or comes from elsewhere, ignored', async () => {
+  const udp = fakeUdp();
+  const lines = [];
+  const network = new FusionNetwork({ clock: controlledClock().clock, log: (line) => lines.push(line), createSocket: udp.createSocket, interfaces: () => [] });
+  network.start();
+  await until(() => udp.sockets.length === 1 && udp.sockets[0].sent.length === 1, 'listening');
+  const [socket] = udp.sockets;
+  const seen = [];
+  network.watch((s, kind, sourceId) => seen.push([s.serial, kind, sourceId]));
+  network.watch(() => {
+    throw new Error('a watcher that fails');
+  });
+  socket.hear(announcement(), '192.0.2.10');
+  socket.hear(announcement({ esn: '2222222222', name: 'Flybridge', ip: '192.0.2.11' }), '192.0.2.11');
+  socket.hear(announcement({ ip: '192.0.2.12' }), '192.0.2.12'); // the saloon stereo has moved
+  socket.hear(announcement({ ip: '192.0.2.12', power: 'off' }), '192.0.2.12'); // and gone to standby
+  socket.hear(announcement({ esn: '3333333333', name: 'Galley', ip: '192.0.2.11' }), '192.0.2.11'); // another has the flybridge's
+  assert.deepEqual(Object.fromEntries(network.known.map((s) => [s.serial, s.ip])), { 1234567890: '192.0.2.12', 3333333333: '192.0.2.11' });
+  assert.deepEqual(network.stereos.map((s) => s.serial).sort(), ['1234567890', '2222222222', '3333333333']);
+  assert.equal(network.stereo('1234567890').power, false);
+  assert.deepEqual(seen.map(([serial]) => serial), ['1234567890', '2222222222', '1234567890', '1234567890', '3333333333']);
+  assert.ok(seen.every(([, kind, sourceId]) => kind === 'announcement' && sourceId === null));
+  assert.deepEqual(lines.filter((line) => !line.endsWith('a watcher that fails')), [
+    'Fusion: stereo 1234567890 (Saloon, Test Model) at 192.0.2.10',
+    'Fusion: stereo 2222222222 (Flybridge, Test Model) at 192.0.2.11',
+    'Fusion: stereo 1234567890 (Saloon, Test Model) at 192.0.2.12',
+    'Fusion: stereo 3333333333 (Galley, Test Model) at 192.0.2.11',
+  ]);
+  assert.equal(lines.filter((line) => line === 'Fusion: a watcher that fails').length, 5);
+
+  seen.length = 0;
+  socket.hear(announcement({ esn: '4444444444' }), '192.0.2.99'); // claims 192.0.2.10
+  socket.hear(Buffer.alloc(5000, 0x3c), '192.0.2.10');
+  socket.hear(PROBE, '192.0.2.20'); // another client looking for stereos
+  socket.hear(Buffer.alloc(0), '192.0.2.10');
+  assert.deepEqual(seen, []);
+  assert.equal(network.stereos.length, 3);
+
+  // A flood of stereos: no more than MAX_STEREOS kept, those kept still heard.
+  for (let i = 0; i < 40; i++) socket.hear(announcement({ esn: `S${i}`, ip: `192.0.2.${100 + i}` }), `192.0.2.${100 + i}`);
+  assert.equal(network.stereos.length, MAX_STEREOS);
+  socket.hear(announcement({ ip: '192.0.2.13' }), '192.0.2.13');
+  assert.equal(network.stereo('1234567890').ip, '192.0.2.13');
+  network.stop();
+});
+
+test('FusionNetwork: UDP port 9630 taken: logged once, tried again at each probe, and logged once it listens', async () => {
+  let taken = true;
+  const udp = fakeUdp({ fails: () => (taken ? 'EADDRINUSE' : null) });
+  const lines = [];
+  const network = new FusionNetwork({
+    clock: controlledClock().clock, log: (line) => lines.push(line), createSocket: udp.createSocket, interfaces: () => [], timing: { probeEveryMs: 30 },
+  });
+  network.start();
+  await until(() => udp.sockets.length >= 3, 'tried again');
+  assert.deepEqual(lines, [
+    'Fusion: cannot listen on UDP port 9630 (EADDRINUSE): stereos are not found on the network, and one found before is reached at its last address',
+  ]);
+  assert.ok(udp.sockets.slice(0, 2).every((s) => s.closed && s.sent.length === 0), 'each closed, nothing sent');
+  taken = false;
+  await until(() => udp.sockets.some((s) => s.sent.length > 0), 'probing');
+  assert.deepEqual(lines.slice(1), ['Fusion: listening for stereos on UDP port 9630']);
+  network.stop();
+});
+
+test('FusionNetwork.missing: no stereo heard for missingMs, three probes\' time, counted from start()', async () => {
+  const udp = fakeUdp();
+  const { clock, time } = controlledClock();
+  const network = new FusionNetwork({ clock, createSocket: udp.createSocket, interfaces: () => [] });
+  assert.equal(network.missing(), true, 'not started, nothing heard');
+  network.start();
+  assert.ok(TIMING.missingMs > 3 * TIMING.probeEveryMs);
+  assert.equal(network.missing(), false, 'just started');
+  time.advance(TIMING.missingMs - 1);
+  assert.equal(network.missing(), false);
+  time.advance(1);
+  assert.equal(network.missing(), true);
+  await until(() => udp.sockets[0].bound, 'listening');
+  udp.sockets[0].hear(announcement({ power: 'off' }), '192.0.2.10');
+  assert.equal(network.missing(), false, 'heard, in standby');
+  time.advance(TIMING.missingMs);
+  assert.equal(network.missing(), true);
+  network.stop();
+});
+
+test('Stereo: commands sent as frames once its connection opens, after a status request; none kept once disconnected; values that are not bytes refused', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan }).start();
+  const network = new FusionNetwork({ ...lan.networkOptions, controlPort: fake.port });
+  t.after(async () => {
+    network.detach();
+    network.stop();
+    await fake.close();
+    await lan.close();
+  });
+  network.attach();
+  const stereo = network.remember('1234567890', '127.0.0.1');
+  assert.equal(network.remember('1234567890', '192.0.2.10').ip, '127.0.0.1', 'an address it has kept');
+  stereo.setMute(true); // not connected: dropped
+  stereo.connect();
+  stereo.setZoneVolume(1, 9); // sent once it opens
+  stereo.setSource(AUX);
+  await until(() => fake.received.length === 3, 'three commands');
+  assert.deepEqual(fake.frames, ['0100', '18000109', '020006']);
+  assert.equal(fake.bad, 0);
+  await until(() => stereo.reportedSince(0, 'power', 'mute', 'source', 'volumes') && stereo.source === AUX && stereo.volumes[1] === 9, 'its status');
+  assert.equal(stereo.connected, true);
+  assert.throws(() => stereo.setZoneVolume(0, 256), /volume: 256 is not a byte/);
+  assert.throws(() => stereo.setSource(-1), /source: -1 is not a byte/);
+  assert.throws(() => stereo.setZoneVolume(1.5, 3), /zone: 1.5 is not a byte/);
+
+  stereo.disconnect();
+  stereo.setPower(false);
+  await until(() => fake.clients.size === 0, 'closed');
+  await sleep(100);
+  assert.equal(fake.received.length, 3, 'nothing sent once disconnected');
+  assert.equal(fake.connections, 1, 'not opened again');
+  assert.equal(stereo.connected, false);
+});
+
+test('Stereo: while its connection is open, its power as the connection reports it, not as an older announcement has it', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, heartbeatMs: 0 }).start();
+  const network = new FusionNetwork({ ...lan.networkOptions, controlPort: fake.port });
+  t.after(async () => {
+    network.detach();
+    network.stop();
+    await fake.close();
+    await lan.close();
+  });
+  const announced = [];
+  network.watch((s, kind) => {
+    if (kind === 'announcement') announced.push(s.power);
+  });
+  network.attach();
+  network.probe();
+  await until(() => announced.length === 1, 'the stereo heard');
+  const stereo = network.stereo(fake.serial);
+  stereo.connect();
+  await until(() => stereo.connected && stereo.reportedSince(0, 'mute'), 'its status, on its connection');
+
+  lan.send(fake.announcement({ power: false })); // sent before it woke, heard after
+  await until(() => announced.length === 2, 'the older announcement heard');
+  assert.equal(stereo.power, true, 'as its connection reports');
+
+  stereo.disconnect();
+  lan.send(fake.announcement({ power: false }));
+  await until(() => announced.length === 3, 'heard again, no connection open');
+  assert.equal(stereo.power, false, 'as announced');
+});
+
+test('Stereo: a connection that cannot open, or goes silent, logged once and opened again until the stereo is heard, probing meanwhile', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, heartbeatMs: 50, hidden: true }).start();
+  const lines = [];
+  const network = new FusionNetwork({
+    ...lan.networkOptions,
+    controlPort: await freePort(),
+    log: (line) => lines.push(line),
+    timing: { connectMs: 1000, reconnectMs: 30, deadMs: 200 },
+  });
+  t.after(async () => {
+    network.detach();
+    await fake.close();
+    await lan.close();
+  });
+  network.attach();
+  const stereo = network.remember('1234567890', '127.0.0.1');
+  stereo.connect();
+  await sleep(200);
+  assert.deepEqual(lines, ['Fusion: stereo 1234567890 at 127.0.0.1: ECONNREFUSED; connecting again']);
+  assert.ok(lan.probes.length >= 2, 'probing while it fails, for where it is now');
+
+  fake.hidden = false; // it answers the next probe, with its port
+  await until(() => lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: connected again'), 'connected at the port it announced');
+  assert.equal(stereo.port, fake.port);
+  assert.equal(stereo.connected, true);
+
+  fake.stalled = true;
+  await until(() => lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: nothing heard for 0.2 s; connecting again'), 'the silent connection ended');
+  const connections = fake.connections;
+  await until(() => fake.connections >= connections + 2, 'opened again, and again');
+  assert.equal(lines.filter((line) => line.includes('connecting again')).length, 2, 'each failure logged once');
+  fake.stalled = false;
+  await until(() => lines.filter((line) => line.endsWith('connected again')).length === 2, 'heard again');
+});
+
+test('Stereo: after disconnect(), the next connect() logs its own first failure', async (t) => {
+  const lan = await new FakeLan().start();
+  const lines = [];
+  const network = new FusionNetwork({
+    ...lan.networkOptions,
+    controlPort: await freePort(),
+    log: (line) => lines.push(line),
+    timing: { connectMs: 1000, reconnectMs: 30 },
+  });
+  t.after(async () => {
+    network.detach();
+    await lan.close();
+  });
+  network.attach();
+  const stereo = network.remember('1234567890', '127.0.0.1');
+  const refused = () => lines.filter((line) => line === 'Fusion: stereo 1234567890 at 127.0.0.1: ECONNREFUSED; connecting again').length;
+  stereo.connect();
+  await until(() => refused() === 1, 'the first failure logged');
+  await sleep(150);
+  assert.equal(refused(), 1, 'logged once while it keeps failing');
+  stereo.disconnect();
+  stereo.connect();
+  await until(() => refused() === 2, 'the next connection\'s failure logged');
+  await sleep(150);
+  assert.equal(refused(), 2, 'and once only');
+  assert.equal(lines.some((line) => line.endsWith('connected again')), false, 'never connected');
+});
+
+test('Stereo: a connection whose bytes cannot be read, after the start of a frame that never ends: dropped once deadMs pass, and opened again', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, heartbeatMs: 20 }).start();
+  const lines = [];
+  const network = new FusionNetwork({
+    ...lan.networkOptions,
+    controlPort: fake.port,
+    log: (line) => lines.push(line),
+    timing: { connectMs: 1000, reconnectMs: 30, deadMs: 200 },
+  });
+  t.after(async () => {
+    network.detach();
+    await fake.close();
+    await lan.close();
+  });
+  network.attach();
+  const stereo = network.remember('1234567890', '127.0.0.1');
+  stereo.connect();
+  await until(() => stereo.connected && stereo.power === true, 'connected');
+  // A frame of 8000 bytes begins: the heartbeats after it are read as its payload, for minutes.
+  for (const client of fake.clients) client.write(Buffer.from([0xff, 0x40, 0x1f]));
+  await until(() => lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: nothing heard for 0.2 s; connecting again'), 'dropped');
+  await until(() => lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: connected again'), 'opened again, and read');
+  assert.equal(fake.connections, 2);
+});
+
+test('Stereo: wanted, its address taken by another stereo: probing until it is found where it is now, and connected there', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan }).start();
+  const network = new FusionNetwork(lan.networkOptions);
+  t.after(async () => {
+    network.detach();
+    await fake.close();
+    await lan.close();
+  });
+  network.attach();
+  network.probe();
+  await until(() => network.stereos.length === 1, 'heard');
+  const stereo = network.stereo(fake.serial);
+  stereo.connect();
+  await until(() => stereo.connected && fake.clients.size === 1, 'connected');
+
+  // It moves without a word, and another stereo announces the address it had.
+  fake.hidden = true;
+  const old = fake.port;
+  await fake.move({ announce: false });
+  lan.send(new FakeStereo({ serial: '2222222222', name: 'Other' }).announcement({ port: old }));
+  await until(() => stereo.ip === null, 'its address taken');
+  const probes = lan.probes.length;
+  await sleep(150);
+  assert.ok(lan.probes.length >= probes + 2, 'probing for it');
+  assert.equal(stereo.connected, false);
+
+  fake.hidden = false; // it answers the next probe, from where it is now
+  await until(() => stereo.connected && stereo.port === fake.port && fake.clients.size === 1, 'connected where it is now');
+  assert.deepEqual([network.stereo('2222222222').ip, network.stereo('2222222222').port], ['127.0.0.1', old]);
 });
 
 // ---- UPnP ----
@@ -328,7 +857,7 @@ test('parseFault and didl: a UPnP error, and metadata escaped for the renderer',
 
 const R = (o) => ({ udn: 'uuid:a', friendlyName: 'Test Stereo', manufacturer: 'Fusion Entertainment', serialNumber: '111', ...o });
 
-test('pairRenderer: the UDN given, else the serial number, else the name, else the only Fusion renderer; never one with another serial number', () => {
+test('pairRenderer: the UDN given, else the serial number, else the address, else the name, else the only Fusion renderer; never one with another serial number', () => {
   const a = R({ udn: 'uuid:a', serialNumber: '111', friendlyName: 'Test Stereo' });
   const b = R({ udn: 'uuid:b', serialNumber: '222', friendlyName: 'Flybridge' });
   const tv = R({ udn: 'uuid:tv', manufacturer: 'Other Maker', serialNumber: '333', friendlyName: 'Television' });
@@ -350,6 +879,19 @@ test('pairRenderer: the UDN given, else the serial number, else the name, else t
   assert.match(pairRenderer([b], { serial: '999', name: 'Flybridge' }).error, /no Fusion renderer/);
   const unnumbered = R({ udn: 'uuid:c', serialNumber: null, friendlyName: 'Helm' });
   assert.deepEqual(pairRenderer([b, unnumbered], { serial: '999' }), { renderer: unnumbered, by: 'only' });
+
+  // At the stereo's address: the only Fusion renderer there without another serial number.
+  const here = R({ udn: 'uuid:h', serialNumber: null, friendlyName: 'Helm', address: '192.0.2.10' });
+  const there = R({ udn: 'uuid:t', serialNumber: null, friendlyName: 'Test Stereo', address: '192.0.2.11' });
+  assert.deepEqual(pairRenderer([here, there], { serial: '999', name: 'Test Stereo', address: '192.0.2.10' }), { renderer: here, by: 'address' });
+  assert.deepEqual(pairRenderer([here, there], { serial: '999', name: 'Test Stereo', address: '192.0.2.12' }), { renderer: there, by: 'name' }, 'none there');
+  const twin = R({ udn: 'uuid:w', serialNumber: null, friendlyName: 'Test Stereo', address: '192.0.2.10' });
+  assert.deepEqual(pairRenderer([here, twin], { name: 'Test Stereo', address: '192.0.2.10' }), { renderer: twin, by: 'name' }, 'two there');
+  const numbered = R({ udn: 'uuid:n', serialNumber: '222', address: '192.0.2.10' });
+  assert.match(pairRenderer([numbered], { serial: '999', address: '192.0.2.10' }).error, /no Fusion renderer/, 'another serial number there');
+  assert.deepEqual(pairRenderer([a, numbered], { serial: '222', address: '192.0.2.99' }), { renderer: numbered, by: 'serial' }, 'the serial number first');
+  const tvHere = R({ udn: 'uuid:tv3', manufacturer: 'Other Maker', serialNumber: null, address: '192.0.2.10' });
+  assert.deepEqual(pairRenderer([tvHere, there], { address: '192.0.2.10' }), { renderer: there, by: 'only' }, 'Fusion renderers only');
 });
 
 test('Upnp.find: renderers found by SSDP on the target given, paired; with a UDN, found again wherever it moved', async (t) => {
@@ -504,115 +1046,114 @@ test('the loopback guard of these tests', () => {
 
 // ---- The alarm ----
 
-test('FusionAlarm: nothing listens and nothing is sent before an alarm sounds; a file or an address it cannot use, or a Signal K before 2.15, is refused', async (t) => {
-  const app = new FusionApp();
-  const fusion = new FusionAlarm(app, { upnp: { addresses: () => [], target: { address: '127.0.0.1', port: 9 } }, timing: FAST });
+test('FusionAlarm: nothing listens and nothing is sent before an alarm sounds; a file, a volume or a stereo it cannot use is refused', async (t) => {
+  const lan = await new FakeLan().start();
+  t.after(() => lan.close());
+  const app = {};
+  const fusion = new FusionAlarm(app, { network: lan.networkOptions, upnp: NO_UPNP, timing: FAST });
   const dir = tmpdir(t);
   fs.writeFileSync(path.join(dir, 'alarm.ogg'), SOUND);
-  assert.equal(app.listenerCount('N2KAnalyzerOut'), 0);
   assert.throws(() => fusion.sound({ file: path.join(dir, 'alarm.ogg') }), /cannot play \.ogg/);
   assert.throws(() => fusion.sound({ file: path.join(dir, 'missing.mp3') }), /no sound file/);
   fs.mkdirSync(path.join(dir, 'folder.mp3'));
   assert.throws(() => fusion.sound({ file: path.join(dir, 'folder.mp3') }), /is not a file/);
   assert.throws(() => fusion.sound({}), /no sound file given/);
   assert.throws(() => fusion.sound({ file: soundIn(t), volume: 'loud' }), /volume/);
-  for (const stereo of [254, 255, -1, 1.5, NaN]) {
-    assert.throws(() => new FusionAlarm(app, { stereo }), /0 to 253/);
+  for (const stereo of [-1, 1.5, NaN, true, {}, ['1234567890']]) {
+    assert.throws(() => new FusionAlarm(app, { stereo }), /is not a serial number or a unit name/);
   }
-  assert.equal(new FusionAlarm(app, { stereo: 0 }).stereo, 0);
-  for (const version of ['1.46.3', '2.14.3', '2.0.0']) {
-    assert.throws(() => new FusionAlarm(Object.assign(new FusionApp(), { config: { version } })), /Signal K 2\.15 or later/);
+  assert.equal(new FusionAlarm(app, { stereo: 1234567890 }).stereo, '1234567890');
+  assert.equal(new FusionAlarm(app, { stereo: ' Saloon ' }).stereo, 'Saloon');
+  assert.equal(new FusionAlarm(app, { stereo: ' ' }).stereo, null);
+  // Whatever the Signal K server's version: the stereo is not reached through it.
+  for (const version of ['1.46.3', '2.14.3', '2.38.0', undefined]) {
+    assert.ok(new FusionAlarm({ config: { version } }));
   }
-  for (const version of ['2.15.0', '2.15.0-beta.1', '2.38.0', '3.0.0', undefined]) {
-    assert.ok(new FusionAlarm(Object.assign(new FusionApp(), { config: { version } })));
-  }
-  assert.equal(app.listenerCount('N2KAnalyzerOut'), 0);
-  assert.equal(app.sent.length, 0);
+  await sleep(50);
+  assert.equal(lan.probes.length, 0, 'no probe');
+  assert.equal(fusion.network.attached, false);
   assert.equal(fusion.alarm, null);
   assert.ok(BUILT_IN.get('anchor').file.endsWith(path.join('sounds', 'anchor-alarm.mp3')));
   await fusion.close();
 });
 
-for (const format of [3, 4]) {
-  test(`a stereo that is on: the alarm confirmed from its status, then everything put back (canboatjs ${format})`, async (t) => {
-    const { app, stereo, renderer, fusion, sound } = await rig(t, { format, stereo: { mute: true, volumes: [6, 3, 0, 1], source: BT } });
-    const before = stereo.state;
-    const states = [];
-    const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', artist: 'Boat & Co', album: 'Anchor dragging', volume: 12, onState: (s) => states.push(s) });
-    assert.equal(app.listenerCount('N2KAnalyzerOut'), 1);
-    assert.equal(fusion.alarm, alarm);
-    assert.throws(() => fusion.sound({ file: sound }), /already sounding/);
+test('a stereo that is on: the alarm confirmed from its status, then everything put back', async (t) => {
+  const { lan, stereo, renderer, fusion, sound } = await rig(t, { stereo: { mute: true, volumes: [6, 3, 0, 1], source: BT } });
+  const before = stereo.state;
+  const states = [];
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', artist: 'Boat & Co', album: 'Anchor dragging', volume: 12, onState: (s) => states.push(s) });
+  assert.equal(fusion.network.attached, true);
+  assert.equal(fusion.alarm, alarm);
+  assert.throws(() => fusion.sound({ file: sound }), /already sounding/);
 
-    await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
-    assert.deepEqual(stereo.state, { power: true, mute: false, source: UPNP, volumes: [12, 12, 12, 12] });
-    for (const msg of app.sent) {
-      assert.equal(msg.pgn, 126720);
-      assert.equal(msg.dst, 43);
-      assert.equal(msg.prio, 3);
-      assert.equal(msg.fields.manufacturerCode, 419);
-      assert.equal(msg.fields.industryCode, 4);
-    }
-    assert.deepEqual(app.commands().slice(0, 6), [
-      ['fusionRequestStatus', {}],
-      ['fusionSetMute', { command: 2 }],
-      ['fusionSetZoneVolume', { zone: 0, volume: 12 }],
-      ['fusionSetZoneVolume', { zone: 1, volume: 12 }],
-      ['fusionSetZoneVolume', { zone: 2, volume: 12 }],
-      ['fusionSetZoneVolume', { zone: 3, volume: 12 }],
-    ]);
-    assert.deepEqual(app.sent.slice(0, 6).map((m) => m.fields.proprietaryId), [1, 17, 24, 24, 24, 24]);
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual(stereo.state, { power: true, mute: false, source: UPNP, volumes: [12, 12, 12, 12] });
+  assert.ok(lan.probes.length >= 1, 'looked for on the network');
+  assert.equal(stereo.connections, 1, 'one connection');
+  assert.equal(stereo.bad, 0, 'every frame read');
+  assert.deepEqual(stereo.commands().slice(0, 6), [
+    ['requestStatus', {}],
+    ['setMute', { on: false }],
+    ['setZoneVolume', { zone: 0, volume: 12 }],
+    ['setZoneVolume', { zone: 1, volume: 12 }],
+    ['setZoneVolume', { zone: 2, volume: 12 }],
+    ['setZoneVolume', { zone: 3, volume: 12 }],
+  ]);
+  assert.deepEqual(stereo.frames.slice(0, 6), ['0100', '110002', '1800000c', '1800010c', '1800020c', '1800030c']);
 
-    assert.deepEqual(renderer.actions.map((a) => a.action), ['Stop', 'SetAVTransportURI', 'Play']);
-    const [, set, play] = renderer.actions;
-    const levels = stereo.received.filter((c) => c.id !== 'fusionRequestStatus');
-    assert.ok(levels.slice(0, 5).every((c) => c.seq > set.seq && c.seq < play.seq), 'levels set once the renderer has the sound, before Play');
-    assert.deepEqual(levels.slice(5).map((c) => c.seq > play.seq && [c.id, c.zone, c.volume]), [0, 1, 2, 3].map((z) => ['fusionSetZoneVolume', z, 12]), 'the zone levels again once on UPnP');
-    assert.equal(set.title, 'Anchor alarm');
-    assert.match(set.metadata, /<upnp:artist>Boat &amp; Co<\/upnp:artist>/);
-    assert.match(set.metadata, /<upnp:album>Anchor dragging<\/upnp:album>/);
-    assert.match(set.metadata, /protocolInfo="http-get:\*:audio\/mpeg:\*"/);
-    assert.match(set.uri, /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\.mp3$/);
-    assert.deepEqual(renderer.fetches.map((f) => [f.method, f.status, f.type, f.length]), [
-      ['HEAD', 200, 'audio/mpeg', SOUND.length],
-      ['GET', 200, 'audio/mpeg', SOUND.length],
-    ]);
-    const status = alarm.status();
-    assert.equal(status.attempts, 1);
-    assert.equal(status.title, 'Anchor alarm');
-    assert.deepEqual(status.stereo, { address: 43, name: 'Test Stereo' });
-    assert.equal(status.renderer.udn, renderer.udn);
-    assert.equal(status.muted, false);
-    assert.equal(fusion.udn, renderer.udn, 'paired');
+  assert.deepEqual(renderer.actions.map((a) => a.action), ['Stop', 'SetAVTransportURI', 'Play']);
+  const [, set, play] = renderer.actions;
+  const levels = stereo.received.filter((c) => c.name !== 'requestStatus');
+  assert.ok(levels.slice(0, 5).every((c) => c.seq > set.seq && c.seq < play.seq), 'levels set once the renderer has the sound, before Play');
+  assert.deepEqual(levels.slice(5).map((c) => c.seq > play.seq && [c.name, c.zone, c.volume]), [0, 1, 2, 3].map((z) => ['setZoneVolume', z, 12]), 'the zone levels again once on UPnP');
+  assert.equal(set.title, 'Anchor alarm');
+  assert.match(set.metadata, /<upnp:artist>Boat &amp; Co<\/upnp:artist>/);
+  assert.match(set.metadata, /<upnp:album>Anchor dragging<\/upnp:album>/);
+  assert.match(set.metadata, /protocolInfo="http-get:\*:audio\/mpeg:\*"/);
+  assert.match(set.uri, /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\.mp3$/);
+  assert.deepEqual(renderer.fetches.map((f) => [f.method, f.status, f.type, f.length]), [
+    ['HEAD', 200, 'audio/mpeg', SOUND.length],
+    ['GET', 200, 'audio/mpeg', SOUND.length],
+  ]);
+  const status = alarm.status();
+  assert.equal(status.attempts, 1);
+  assert.equal(status.title, 'Anchor alarm');
+  assert.deepEqual(status.stereo, { serial: '1234567890', name: 'Test Stereo' });
+  assert.equal(status.renderer.udn, renderer.udn);
+  assert.equal(status.muted, false);
+  assert.equal(status.reached, null, 'nothing put back yet');
+  assert.equal(fusion.udn, renderer.udn, 'paired');
 
-    const mark = app.sent.length;
-    const final = await alarm.stop();
-    assert.equal(final.state, 'stopped');
-    assert.equal(final.restored, true);
-    assert.deepEqual(final.unrestored, []);
-    assert.deepEqual(stereo.state, before);
-    assert.equal(renderer.actions[renderer.actions.length - 1].action, 'Stop');
-    assert.deepEqual(app.commands(mark).filter(([id]) => id !== 'fusionRequestStatus'), [
-      ['fusionSetZoneVolume', { zone: 0, volume: 6 }],
-      ['fusionSetZoneVolume', { zone: 1, volume: 3 }],
-      ['fusionSetZoneVolume', { zone: 2, volume: 0 }],
-      ['fusionSetZoneVolume', { zone: 3, volume: 1 }],
-      ['fusionSetSource', { sourceId: BT }],
-      ['fusionSetMute', { command: 1 }],
-    ]);
-    await assert.rejects(get(set.uri), /ECONNREFUSED/, 'the sound no longer served');
-    assert.equal(fusion.bus.attached, false, 'no longer listening');
-    assert.deepEqual(states.map((s) => s.state).slice(-2), ['stopping', 'stopped']);
-    assert.ok(states.some((s) => s.state === 'playing' && s.title === 'Anchor alarm'));
-    assert.ok(states.some((s) => s.state === 'confirmed'));
-    assert.equal(fusion.alarm, null);
-  });
-}
+  const mark = stereo.received.length;
+  const final = await alarm.stop();
+  assert.equal(final.state, 'stopped');
+  assert.equal(final.restored, true);
+  assert.deepEqual(final.unrestored, []);
+  assert.equal(final.reached, true, 'it answered as it was put back');
+  assert.deepEqual(stereo.state, before);
+  assert.equal(renderer.actions[renderer.actions.length - 1].action, 'Stop');
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name !== 'requestStatus'), [
+    ['setZoneVolume', { zone: 0, volume: 6 }],
+    ['setZoneVolume', { zone: 1, volume: 3 }],
+    ['setZoneVolume', { zone: 2, volume: 0 }],
+    ['setZoneVolume', { zone: 3, volume: 1 }],
+    ['setSource', { source: BT }],
+    ['setMute', { on: true }],
+  ]);
+  await assert.rejects(get(set.uri), /ECONNREFUSED/, 'the sound no longer served');
+  assert.equal(fusion.network.attached, false, 'no longer listening');
+  await until(() => stereo.clients.size === 0, 'its connection closed');
+  assert.deepEqual(states.map((s) => s.state).slice(-2), ['stopping', 'stopped']);
+  assert.ok(states.some((s) => s.state === 'playing' && s.title === 'Anchor alarm'));
+  assert.ok(states.some((s) => s.state === 'confirmed'));
+  assert.equal(fusion.alarm, null);
+});
 
 test('a stereo that is off: turned on, played again until it reports the attempt\'s title, then turned off', async (t) => {
-  const { app, stereo, renderer, fusion, sound } = await rig(t, { stereo: { power: false }, renderer: { on: false, coldMs: 400, lingerMs: 900 } });
+  const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { power: false }, renderer: { on: false, coldMs: 400, lingerMs: 900 } });
   const alarm = fusion.sound({ file: sound, title: 'Anchor alarm' });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
-  assert.deepEqual(app.commands().slice(0, 2), [['fusionRequestStatus', {}], ['fusionSetPower', { power: 1 }]]);
+  assert.deepEqual(stereo.commands().slice(0, 2), [['requestStatus', {}], ['setPower', { on: true }]]);
   const plays = renderer.plays();
   assert.equal(plays.length, 2);
   assert.deepEqual(plays.map((p) => p.title), ['Anchor alarm', 'Anchor alarm 2']);
@@ -624,19 +1165,52 @@ test('a stereo that is off: turned on, played again until it reports the attempt
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.deepEqual(stereo.state, { power: false, mute: false, source: BT, volumes: [6, 3, 0, 1] });
-  assert.deepEqual(app.commands().filter(([id]) => id === 'fusionSetPower'), [['fusionSetPower', { power: 1 }], ['fusionSetPower', { power: 2 }]]);
+  assert.deepEqual(stereo.commands().filter(([name]) => name === 'setPower'), [['setPower', { on: true }], ['setPower', { on: false }]]);
 });
 
 test('a stereo that is off and reports the rest only a while after it turns on: asked again until it does, and all of it put back', async (t) => {
   // Longer than statusMs, shorter than wakeMs: as an MS-RA770, which takes about 6 s.
-  const { app, stereo, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 600 }, renderer: { on: false } });
+  const { stereo, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 600 }, renderer: { on: false } });
   const alarm = fusion.sound({ file: sound });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
-  assert.ok(levelCommands(app.commands()).length > 0);
+  assert.ok(levelCommands(stereo.commands()).length > 0);
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.deepEqual(final.unrestored, []);
   assert.deepEqual(stereo.state, { power: false, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('an announcement of standby older than the power-on, heard while the connection is down as the stereo wakes: the rest still waited for, and all of it put back', async (t) => {
+  const { lan, stereo, fusion, sound } = await rig(t, {
+    stereo: { power: false, bootMs: 600 }, renderer: { on: false }, network: { timing: { reconnectMs: 300 } },
+  });
+  const alarm = fusion.sound({ file: sound });
+  const heard = fusion.network.stereo(stereo.serial);
+  await until(() => heard.power === true, 'on, as its connection reports');
+  stereo.disconnectAll();
+  await until(() => !heard.connected, 'its connection down');
+  lan.send(stereo.announcement({ power: false }));
+  await until(() => heard.power === false, 'standby, as the older announcement has it');
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
+  const final = await alarm.stop();
+  assert.deepEqual([final.restored, final.unrestored], [true, []]);
+  assert.deepEqual(stereo.state, { power: false, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('a power-on lost with the connection that carried it: sent again once the stereo reports standby on the next, and turned on at the first attempt', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { power: false }, renderer: { on: false } });
+  let powerOns = 0;
+  stereo.drop = (command) => {
+    if (command.name !== 'setPower' || !command.on || powerOns++ > 0) return false;
+    stereo.disconnectAll();
+    return true;
+  };
+  const alarm = fusion.sound({ file: sound });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
+  assert.equal(powerOns, 2, 'sent again');
+  assert.ok(!lines.some((line) => line.includes('did not turn on')), lines.join('\n'));
+  await alarm.stop();
+  assert.equal(stereo.power, false);
 });
 
 test('a stereo it turned on that reports nothing more within wakeMs: the alarm plays all the same, and the stereo is turned off after', async (t) => {
@@ -651,13 +1225,13 @@ test('a stereo it turned on that reports nothing more within wakeMs: the alarm p
 test('stopped while a stereo it turned on has yet to report the rest: turned off again, nothing played', async (t) => {
   const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 60000 }, renderer: { on: false } });
   const alarm = fusion.sound({ file: sound });
-  const sinceOn = () => stereo.received.slice(stereo.received.findIndex((c) => c.id === 'fusionSetPower'));
-  await until(() => stereo.power && sinceOn().filter((c) => c.id === 'fusionRequestStatus').length >= 3, 'asked again while it boots');
+  const sinceOn = () => stereo.received.slice(stereo.received.findIndex((c) => c.name === 'setPower'));
+  await until(() => stereo.power && sinceOn().filter((c) => c.name === 'requestStatus').length >= 3, 'asked again while it boots');
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.equal(stereo.power, false);
   assert.equal(renderer.plays().length, 0);
-  assert.deepEqual(stereo.received.filter((c) => c.id === 'fusionSetPower').map((c) => c.power), [1, 2]);
+  assert.deepEqual(stereo.received.filter((c) => c.name === 'setPower').map((c) => c.on), [true, false]);
 });
 
 test('a FusionAlarm sounding again on a stereo changed and in standby since: what this alarm found put back, and standby again', async (t) => {
@@ -665,7 +1239,7 @@ test('a FusionAlarm sounding again on a stereo changed and in standby since: wha
   const first = fusion.sound({ file: sound });
   await until(() => first.state === 'confirmed', 'the first alarm confirmed');
   await first.stop();
-  // Changed while the alarm listens to nothing, then put in standby.
+  // Changed while the alarm is not connected, then put in standby.
   Object.assign(stereo, { source: AUX, mute: true, volumes: [3, 4, 0, 2] });
   stereo.setPower(false);
   const before = stereo.state;
@@ -677,29 +1251,27 @@ test('a FusionAlarm sounding again on a stereo changed and in standby since: wha
   assert.deepEqual(stereo.state, before);
 });
 
-test('a stereo named in the configuration, in standby: found by the name Signal K lists for it, and turned on', async (t) => {
-  const { app, stereo, fusion, sound } = await rig(t, {
-    sources: sourcesWith({ address: 43, name: 'Galley' }),
+test('a stereo named in the configuration, in standby: found by its unit name, and turned on', async (t) => {
+  const { stereo, fusion, sound } = await rig(t, {
     stereo: { name: 'Galley', power: false },
     renderer: { on: false, name: 'Galley' },
     alarm: { stereo: 'galley' },
   });
   const alarm = fusion.sound({ file: sound });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
-  assert.deepEqual(app.commands().slice(0, 2), [['fusionRequestStatus', {}], ['fusionSetPower', { power: 1 }]]);
-  assert.deepEqual(alarm.status().stereo, { address: 43, name: 'Galley' });
+  assert.deepEqual(stereo.commands().slice(0, 2), [['requestStatus', {}], ['setPower', { on: true }]]);
+  assert.deepEqual(alarm.status().stereo, { serial: '1234567890', name: 'Galley' });
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.equal(stereo.power, false);
 });
 
 test('another source taking the stereo: the alarm taken back with a new title and its volumes set again', async (t) => {
-  const { app, stereo, renderer, fusion, sound } = await rig(t);
+  const { stereo, renderer, fusion, sound } = await rig(t);
   const states = [];
   const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', volume: 12, onState: (s) => states.push(s) });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
-  const mark = app.sent.length;
-  const received = stereo.received.length;
+  const mark = stereo.received.length;
   const played = renderer.plays().length;
   stereo.takeOver(AUX, { zone1: 3 });
   await until(() => renderer.plays().length > played && alarm.state === 'confirmed', 'the alarm taken back');
@@ -708,14 +1280,14 @@ test('another source taking the stereo: the alarm taken back with a new title an
   assert.equal(retake.title, 'Anchor alarm 2');
   assert.equal(stereo.source, UPNP);
   assert.deepEqual(stereo.volumes, [12, 12, 12, 12]);
-  assert.deepEqual(app.commands(mark).slice(0, 5), [
-    ['fusionSetMute', { command: 2 }],
-    ['fusionSetZoneVolume', { zone: 0, volume: 12 }],
-    ['fusionSetZoneVolume', { zone: 1, volume: 12 }],
-    ['fusionSetZoneVolume', { zone: 2, volume: 12 }],
-    ['fusionSetZoneVolume', { zone: 3, volume: 12 }],
+  assert.deepEqual(stereo.commands(mark).slice(0, 5), [
+    ['setMute', { on: false }],
+    ['setZoneVolume', { zone: 0, volume: 12 }],
+    ['setZoneVolume', { zone: 1, volume: 12 }],
+    ['setZoneVolume', { zone: 2, volume: 12 }],
+    ['setZoneVolume', { zone: 3, volume: 12 }],
   ]);
-  assert.ok(stereo.received.slice(received, received + 5).every((c) => c.seq > retake.seq), 'set again once played');
+  assert.ok(stereo.received.slice(mark, mark + 5).every((c) => c.seq > retake.seq), 'set again once played');
   await alarm.stop();
   assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] }, 'the source before the alarm, not the one that took over');
 });
@@ -730,7 +1302,7 @@ test('a Play that switches the stereo to UPnP: its zone levels set again relevel
     }, 5);
   };
   const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { onUpnp } });
-  const zone0 = (from, to = Infinity) => stereo.received.filter((c) => c.id === 'fusionSetZoneVolume' && c.zone === 0 && c.seq > from && c.seq < to).map((c) => c.volume);
+  const zone0 = (from, to = Infinity) => stereo.received.filter((c) => c.name === 'setZoneVolume' && c.zone === 0 && c.seq > from && c.seq < to).map((c) => c.volume);
   const alarm = fusion.sound({ file: sound, volume: [12, null, 12, null] });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
   let [play] = renderer.plays();
@@ -791,9 +1363,9 @@ test('the renderer on a new port between attempts: found again, nothing sent to 
 
 for (const stops of [true, false]) {
   test(`a renderer paired by default: kept only once the stereo confirms an alarm on it, the one played on before ${stops ? 'stopped' : 'reported if it does not stop'}`, async (t) => {
-    // Signal K knows no serial number for the stereo; at first, another stereo's renderer is the only one.
-    const { ssdp, renderer, fusion, sound } = await rig(t, { sources: sourcesWith({ serial: null }), renderer: { on: false } });
-    const other = await new FakeRenderer({ ssdp, udn: 'uuid:00000000-0000-4000-8000-0000000000bb', name: 'Other Stereo', serial: '999' }).start();
+    // At first, the only renderer found is another one at the stereo's address, which tells no serial number.
+    const { ssdp, renderer, fusion, sound } = await rig(t, { renderer: { on: false } });
+    const other = await new FakeRenderer({ ssdp, udn: 'uuid:00000000-0000-4000-8000-0000000000bb', name: 'Other Stereo', serial: '' }).start();
     t.after(() => other.close());
     const alarm = fusion.sound({ file: sound });
     await until(() => other.plays().length >= 1 && alarm.state === 'retrying', 'an attempt on the only renderer found');
@@ -816,7 +1388,7 @@ for (const stops of [true, false]) {
 
 test('an alarm never confirmed: what it changed put back; zone limits kept; zones left out untouched', async (t) => {
   // A renderer whose plays the stereo never reports.
-  const { app, stereo, renderer, fusion, sound } = await rig(t, { stereo: { mute: true, limits: [24, 10, 24, 24] }, renderer: { stereo: null } });
+  const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { mute: true, limits: [24, 10, 24, 24] }, renderer: { stereo: null } });
   const before = stereo.state;
   const alarm = fusion.sound({ file: sound, volume: [14, 14, null, 6] });
   await until(() => alarm.state === 'retrying', 'a failed attempt');
@@ -828,18 +1400,18 @@ test('an alarm never confirmed: what it changed put back; zone limits kept; zone
   assert.ok(final.attempts >= 1);
   assert.deepEqual(stereo.state, before);
   assert.equal(renderer.actions[renderer.actions.length - 1].action, 'Stop');
-  assert.equal(app.commands().filter(([id]) => id === 'fusionSetSource').length, 0, 'the source was never changed');
-  assert.equal(app.commands().filter(([id, f]) => id === 'fusionSetZoneVolume' && f.zone === 2).length, 0);
+  assert.equal(stereo.commands().filter(([name]) => name === 'setSource').length, 0, 'the source was never changed');
+  assert.equal(stereo.commands().filter(([name, f]) => name === 'setZoneVolume' && f.zone === 2).length, 0);
 });
 
 test('stopping while the renderer is given the sound or told to play: no alarm level sent after the stop', async (t) => {
-  const { app, stereo, renderer, fusion, sound } = await rig(t, { stereo: { mute: true }, renderer: { delays: { SetAVTransportURI: 150 } } });
+  const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { mute: true }, renderer: { delays: { SetAVTransportURI: 150 } } });
   const before = stereo.state;
   const first = fusion.sound({ file: sound });
   await until(() => renderer.actions.some((a) => a.action === 'SetAVTransportURI'), 'the renderer given the sound');
   const final = await first.stop();
   assert.equal(final.restored, true);
-  assert.deepEqual(levelCommands(app.commands()), [], 'no level set');
+  assert.deepEqual(levelCommands(stereo.commands()), [], 'no level set');
   assert.equal(renderer.plays().length, 0);
   assert.deepEqual(stereo.state, before);
 
@@ -851,36 +1423,36 @@ test('stopping while the renderer is given the sound or told to play: no alarm l
   const played = renderer.plays().length;
   stereo.takeOver(AUX);
   await until(() => renderer.plays().length > played, 'played again');
-  const mark = app.sent.length;
+  const mark = stereo.received.length;
   await second.stop();
-  const after = app.commands(mark);
-  assert.ok(!after.some(([id, f]) => (id === 'fusionSetMute' && f.command === 2) || (id === 'fusionSetZoneVolume' && f.volume === 12)), 'no alarm level after the stop');
+  const after = stereo.commands(mark);
+  assert.ok(!after.some(([name, f]) => (name === 'setMute' && f.on === false) || (name === 'setZoneVolume' && f.volume === 12)), 'no alarm level after the stop');
   assert.deepEqual(stereo.state, before);
 });
 
 test('a volume not back at first when restoring: sent again, the mute after it', async (t) => {
-  const { app, stereo, fusion, sound } = await rig(t, { stereo: { mute: true } });
+  const { stereo, fusion, sound } = await rig(t, { stereo: { mute: true } });
   const alarm = fusion.sound({ file: sound });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
   let dropped = false;
-  stereo.drop = (msg) => {
-    if (dropped || msg.id !== 'fusionSetZoneVolume' || msg.fields.zone !== 1 || msg.fields.volume !== 3) return false;
+  stereo.drop = (command) => {
+    if (dropped || command.name !== 'setZoneVolume' || command.zone !== 1 || command.volume !== 3) return false;
     dropped = true;
     return true;
   };
-  const mark = app.sent.length;
+  const mark = stereo.received.length;
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.deepEqual(stereo.state, { power: true, mute: true, source: BT, volumes: [6, 3, 0, 1] });
-  assert.deepEqual(app.commands(mark).filter(([id]) => id !== 'fusionRequestStatus'), [
-    ['fusionSetZoneVolume', { zone: 0, volume: 6 }],
-    ['fusionSetZoneVolume', { zone: 1, volume: 3 }],
-    ['fusionSetZoneVolume', { zone: 2, volume: 0 }],
-    ['fusionSetZoneVolume', { zone: 3, volume: 1 }],
-    ['fusionSetSource', { sourceId: BT }],
-    ['fusionSetMute', { command: 1 }],
-    ['fusionSetZoneVolume', { zone: 1, volume: 3 }],
-    ['fusionSetMute', { command: 1 }],
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name !== 'requestStatus'), [
+    ['setZoneVolume', { zone: 0, volume: 6 }],
+    ['setZoneVolume', { zone: 1, volume: 3 }],
+    ['setZoneVolume', { zone: 2, volume: 0 }],
+    ['setZoneVolume', { zone: 3, volume: 1 }],
+    ['setSource', { source: BT }],
+    ['setMute', { on: true }],
+    ['setZoneVolume', { zone: 1, volume: 3 }],
+    ['setMute', { on: true }],
   ]);
 });
 
@@ -937,200 +1509,332 @@ test('a setting the stereo never reported before the alarm: changed, then report
 });
 
 test('a zone left out of the stereo\'s volumes for a later alarm: left as it is, its cached volume never sent', async (t) => {
-  const { app, stereo, fusion, sound } = await rig(t);
+  const { stereo, fusion, sound } = await rig(t);
   const first = fusion.sound({ file: sound });
   await until(() => first.state === 'confirmed', 'the first alarm confirmed');
   assert.equal((await first.stop()).restored, true);
-  // Changed while the alarm listens to nothing; zone 2 left out of its answers from now on.
+  // Changed while the alarm is not connected; zone 2 left out of its answers from now on.
   stereo.volumes = [2, 7, 0, 1];
-  stereo.omit.add('zone2');
+  stereo.omit.add(1);
 
   const second = fusion.sound({ file: sound, volume: 12 });
   await until(() => second.state === 'confirmed', 'the second alarm confirmed');
   assert.deepEqual(stereo.volumes, [12, 7, 12, 12]);
-  const mark = app.sent.length;
+  const mark = stereo.received.length;
   const final = await second.stop();
   assert.equal(final.restored, true);
-  assert.deepEqual(app.commands(mark).filter(([id]) => id === 'fusionSetZoneVolume'), [
-    ['fusionSetZoneVolume', { zone: 0, volume: 2 }],
-    ['fusionSetZoneVolume', { zone: 2, volume: 0 }],
-    ['fusionSetZoneVolume', { zone: 3, volume: 1 }],
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setZoneVolume'), [
+    ['setZoneVolume', { zone: 0, volume: 2 }],
+    ['setZoneVolume', { zone: 2, volume: 0 }],
+    ['setZoneVolume', { zone: 3, volume: 1 }],
   ]);
   assert.deepEqual(stereo.volumes, [2, 7, 0, 1]);
 });
 
 test('zones the stereo leaves out of its volumes: left as they are, the stereo asked once', async (t) => {
-  const { app, stereo, fusion, sound } = await rig(t);
-  stereo.omit.add('zone3').add('zone4');
+  const { stereo, fusion, sound } = await rig(t);
+  stereo.omit.add(2).add(3);
   const alarm = fusion.sound({ file: sound, volume: 12 });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
-  assert.deepEqual(app.commands().slice(0, 4), [
-    ['fusionRequestStatus', {}],
-    ['fusionSetMute', { command: 2 }],
-    ['fusionSetZoneVolume', { zone: 0, volume: 12 }],
-    ['fusionSetZoneVolume', { zone: 1, volume: 12 }],
+  assert.deepEqual(stereo.commands().slice(0, 4), [
+    ['requestStatus', {}],
+    ['setMute', { on: false }],
+    ['setZoneVolume', { zone: 0, volume: 12 }],
+    ['setZoneVolume', { zone: 1, volume: 12 }],
   ]);
-  assert.equal(app.commands().filter(([id, f]) => id === 'fusionSetZoneVolume' && f.zone > 1).length, 0);
+  assert.equal(stereo.commands().filter(([name, f]) => name === 'setZoneVolume' && f.zone > 1).length, 0);
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.deepEqual(stereo.volumes, [6, 3, 0, 1]);
 });
 
-test('several stereos: the one at the lowest address unless one is named; the one named played on, its renderer paired by serial number', async (t) => {
-  const sources = sourcesWith(
-    { address: 43, serial: '1111111111', name: 'Galley' },
-    { address: 45, serial: '2222222222', name: 'Flybridge' },
-    { address: 52, serial: '3333333333', name: 'Controller', deviceFunction: 140 },
-  );
-  const app = new FusionApp({ sources });
-  const galley = new FakeStereo(app, { address: 43, name: 'Galley' });
-  const flybridge = new FakeStereo(app, { address: 45, name: 'Flybridge' });
+test('several stereos: the one with the lowest serial number unless one is named, by unit name or serial number; the one named played on, its renderer paired by serial number', async (t) => {
+  const lan = await new FakeLan().start();
+  const galley = await new FakeStereo({ lan, serial: '1111111111', name: 'Galley' }).start();
+  const flybridge = await new FakeStereo({ lan, serial: '2222222222', name: 'Flybridge' }).start();
   const ssdp = await new FakeSsdp().start();
-  const galleyRenderer = await new FakeRenderer({ stereo: galley, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000043', name: 'Galley', serial: '1111111111' }).start();
+  const galleyRenderer = await new FakeRenderer({ stereo: galley, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000011', name: 'Galley', serial: '1111111111' }).start();
   // A name that does not match: paired by serial number.
-  const flybridgeRenderer = await new FakeRenderer({ stereo: flybridge, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000045', name: 'Upper deck', serial: '2222222222' }).start();
+  const flybridgeRenderer = await new FakeRenderer({ stereo: flybridge, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000022', name: 'Upper deck', serial: '2222222222' }).start();
   const sound = soundIn(t);
-  const either = new FusionAlarm(app, { upnp: ssdp.upnpOptions, timing: FAST });
-  const named = new FusionAlarm(app, { upnp: ssdp.upnpOptions, timing: FAST, stereo: 'flybridge' });
+  const app = {};
+  const lines = [];
+  const fusionFor = (stereo) => new FusionAlarm(app, { log: (line) => lines.push([Date.now(), line]), network: lan.networkOptions, upnp: ssdp.upnpOptions, timing: FAST, stereo });
+  const either = fusionFor(null);
+  const byName = fusionFor('flybridge');
+  const bySerial = fusionFor(2222222222);
   t.after(async () => {
-    await either.close();
-    await named.close();
-    galley.close();
-    flybridge.close();
+    for (const fusion of [either, byName, bySerial]) await fusion.close();
+    await galley.close();
+    await flybridge.close();
     await galleyRenderer.close();
     await flybridgeRenderer.close();
     await ssdp.close();
+    await lan.close();
   });
 
   const first = either.sound({ file: sound });
   await until(() => first.state === 'confirmed', 'the first alarm confirmed');
-  assert.deepEqual(first.status().stereo, { address: 43, name: 'Galley' });
+  assert.deepEqual(first.status().stereo, { serial: '1111111111', name: 'Galley' });
+  assert.ok(lines.some(([, line]) => line === 'Fusion: stereo 1111111111 at 127.0.0.1 (Galley), the lowest serial number of 2 on the network'));
   assert.equal(either.udn, galleyRenderer.udn);
   assert.equal(flybridgeRenderer.actions.length, 0);
-  assert.deepEqual([...new Set(app.sent.filter((m) => m.dst === 45).map((m) => m.id))], ['fusionRequestStatus'], 'the other only asked for its status');
+  assert.equal(flybridge.connections, 0, 'the other not even connected');
   await first.stop();
   await either.close();
   assert.deepEqual(galley.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 
-  const mark = app.sent.length;
+  const galleyReceived = galley.received.length;
   const galleyActions = galleyRenderer.actions.length;
-  const alarm = named.sound({ file: sound });
-  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
-  assert.deepEqual(alarm.status().stereo, { address: 45, name: 'Flybridge' });
-  assert.equal(named.udn, flybridgeRenderer.udn);
+  const second = byName.sound({ file: sound });
+  await until(() => second.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual(second.status().stereo, { serial: '2222222222', name: 'Flybridge' });
+  assert.equal(byName.udn, flybridgeRenderer.udn);
   assert.equal(galleyRenderer.actions.length, galleyActions);
-  assert.equal(app.sent.filter((m) => m.dst === 52).length, 0, 'nothing to the controller');
-  assert.deepEqual([...new Set(app.sent.slice(mark).filter((m) => m.id !== 'fusionRequestStatus').map((m) => m.dst))], [45]);
-  await alarm.stop();
+  assert.equal(galley.received.length, galleyReceived, 'nothing sent to the other');
+  await second.stop();
+  await byName.close();
   assert.deepEqual(flybridge.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+
+  // By serial number: taken as soon as it answers.
+  const start = Date.now();
+  const third = bySerial.sound({ file: sound });
+  await until(() => third.state === 'confirmed', 'the third alarm confirmed');
+  const [at] = lines.find(([when, line]) => when >= start && line.startsWith('Fusion: stereo 2222222222 at 127.0.0.1 (Flybridge)'));
+  assert.ok(at - start < FAST.findMs, `found in ${at - start} ms`);
+  assert.equal(galley.received.length, galleyReceived);
+  await third.stop();
 });
 
-test('a renderer paired with one stereo: not played on for another at a lower address that comes on later', async (t) => {
-  const app = new FusionApp({ sources: sourcesWith({ address: 43, serial: '1111111111', name: 'Galley' }) });
-  const galley = new FakeStereo(app, { address: 43, name: 'Galley' });
+test('a renderer paired with one stereo: not played on for another, with a lower serial number, found later', async (t) => {
+  const lan = await new FakeLan().start();
+  const galley = await new FakeStereo({ lan, serial: '5555555555', name: 'Galley' }).start();
   const ssdp = await new FakeSsdp().start();
-  const galleyRenderer = await new FakeRenderer({ stereo: galley, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000043', name: 'Galley', serial: '1111111111' }).start();
-  const fusion = new FusionAlarm(app, { upnp: ssdp.upnpOptions, timing: FAST });
+  const galleyRenderer = await new FakeRenderer({ stereo: galley, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000055', name: 'Galley', serial: '5555555555' }).start();
+  const fusion = new FusionAlarm({}, { network: lan.networkOptions, upnp: ssdp.upnpOptions, timing: FAST });
   const sound = soundIn(t);
   let saloon = null;
   let saloonRenderer = null;
   t.after(async () => {
     await fusion.close();
-    galley.close();
-    if (saloon) saloon.close();
+    await galley.close();
+    if (saloon) await saloon.close();
     await galleyRenderer.close();
     if (saloonRenderer) await saloonRenderer.close();
     await ssdp.close();
+    await lan.close();
   });
   const first = fusion.sound({ file: sound });
   await until(() => first.state === 'confirmed', 'the first alarm confirmed');
-  assert.deepEqual([fusion.udn, fusion.udnFor], [galleyRenderer.udn, 43]);
+  assert.deepEqual([fusion.udn, fusion.udnFor], [galleyRenderer.udn, '5555555555']);
   await first.stop();
 
-  app.sourcesTree = sourcesWith({ address: 43, serial: '1111111111', name: 'Galley' }, { address: 40, serial: '4444444444', name: 'Saloon' });
-  saloon = new FakeStereo(app, { address: 40, name: 'Saloon' });
-  saloonRenderer = await new FakeRenderer({ stereo: saloon, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000040', name: 'Saloon', serial: '4444444444' }).start();
+  saloon = await new FakeStereo({ lan, serial: '4444444444', name: 'Saloon' }).start();
+  saloonRenderer = await new FakeRenderer({ stereo: saloon, ssdp, udn: 'uuid:00000000-0000-4000-8000-000000000044', name: 'Saloon', serial: '4444444444' }).start();
+  // Found as the discovery between alarms probes.
+  fusion.network.start();
+  await until(() => fusion.network.stereos.length === 2, 'the other stereo found');
   const galleyActions = galleyRenderer.actions.length;
+  const galleyReceived = galley.received.length;
   const second = fusion.sound({ file: sound });
   await until(() => second.state === 'confirmed', 'the second alarm confirmed');
-  assert.deepEqual(second.status().stereo, { address: 40, name: 'Saloon' });
+  assert.deepEqual(second.status().stereo, { serial: '4444444444', name: 'Saloon' });
   assert.equal(saloonRenderer.plays().length, 1);
   assert.equal(galleyRenderer.actions.length, galleyActions, 'nothing sent to the galley stereo\'s renderer');
-  assert.deepEqual([fusion.udn, fusion.udnFor], [saloonRenderer.udn, 40]);
+  assert.deepEqual([fusion.udn, fusion.udnFor], [saloonRenderer.udn, '4444444444']);
+  assert.deepEqual(galley.commands(galleyReceived), [['requestStatus', {}]], 'the other asked for its status, then left');
   await second.stop();
 });
 
 test('two stereos in standby with the name configured, one answering later: neither chosen nor turned on', async (t) => {
-  const app = new FusionApp({ sources: sourcesWith({ address: 43, name: 'Deck' }, { address: 45, name: 'Deck' }) });
-  const one = new FakeStereo(app, { address: 43, power: false });
-  const two = new FakeStereo(app, { address: 45, power: false, replyMs: 150 });
-  const fusion = new FusionAlarm(app, { upnp: { addresses: () => [], target: { address: '127.0.0.1', port: 9 } }, timing: FAST, stereo: 'deck' });
+  const lan = await new FakeLan().start();
+  const one = await new FakeStereo({ lan, serial: '1111111111', name: 'Deck', power: false }).start();
+  const two = await new FakeStereo({ lan, serial: '2222222222', name: 'Deck', power: false, hidden: true }).start();
+  const fusion = new FusionAlarm({}, { network: lan.networkOptions, upnp: NO_UPNP, timing: FAST, stereo: 'deck' });
   t.after(async () => {
     await fusion.close();
-    one.close();
-    two.close();
+    await one.close();
+    await two.close();
+    await lan.close();
   });
+  const later = setTimeout(() => {
+    two.hidden = false;
+  }, 150);
+  t.after(() => clearTimeout(later));
   const alarm = fusion.sound({ file: soundIn(t) });
   await until(() => alarm.state === 'retrying', 'a failed attempt');
-  assert.equal(alarm.status().reason, 'several Fusion stereos named deck on NMEA 2000');
+  assert.equal(alarm.status().reason, 'several Fusion stereos named deck on the network');
   await alarm.stop();
-  assert.deepEqual([...new Set(app.commands().map(([id]) => id))], ['fusionRequestStatus']);
+  assert.ok([...one.commands(), ...two.commands()].every(([name]) => name === 'requestStatus'), 'only asked for their status');
+  assert.deepEqual([one.power, two.power], [false, false]);
 });
 
-test('no stereo listed or heard before: all those reporting within findMs counted, the one at the lowest address taken', async (t) => {
-  const app = new FusionApp();
-  const one = new FakeStereo(app, { address: 58, announceMs: 30 });
-  const two = new FakeStereo(app, { address: 43, announceMs: 200 });
-  const fusion = new FusionAlarm(app, { upnp: { addresses: () => [], target: { address: '127.0.0.1', port: 9 } }, timing: FAST });
+test('no stereo heard before: all those answering within findMs counted, the one with the lowest serial number taken', async (t) => {
+  const lan = await new FakeLan().start();
+  const one = await new FakeStereo({ lan, serial: '1000000000' }).start();
+  const two = await new FakeStereo({ lan, serial: '900000001', hidden: true }).start();
+  const fusion = new FusionAlarm({}, { network: lan.networkOptions, upnp: NO_UPNP, timing: FAST });
   t.after(async () => {
     await fusion.close();
-    one.close();
-    two.close();
+    await one.close();
+    await two.close();
+    await lan.close();
   });
+  const later = setTimeout(() => {
+    two.hidden = false;
+  }, 200);
+  t.after(() => clearTimeout(later));
   const alarm = fusion.sound({ file: soundIn(t) });
   await until(() => alarm.state === 'retrying', 'a failed attempt');
-  assert.equal(alarm.status().stereo.address, 43);
+  assert.equal(alarm.status().stereo.serial, '900000001', 'the lowest, its digits read as a number');
   await alarm.stop();
 });
 
-test('putBack: what an earlier alarm found set back once on the stereo at its address, what it does not know left as it is; no alarm meanwhile', async (t) => {
-  const { app, stereo, fusion } = await rig(t, { stereo: { source: UPNP, volumes: [12, 12, 12, 12] } });
+test('putBack: what an earlier alarm found set back once on the stereo found by its serial number, what it does not know left as it is; no alarm meanwhile', async (t) => {
+  const { stereo, fusion } = await rig(t, { stereo: { source: UPNP, volumes: [12, 12, 12, 12] } });
   const states = [];
-  const alarm = fusion.putBack({ address: 43, before: { power: false, mute: true, source: AUX, volumes: [6, null, 0, 1] } }, { onState: (s) => states.push(s.state) });
+  const before = { power: false, mute: true, source: AUX, volumes: [6, null, 0, 1] };
+  const alarm = fusion.putBack({ serial: '1234567890', ip: '127.0.0.1', before }, { onState: (s) => states.push(s.state) });
   assert.throws(() => fusion.sound({ file: 'anchor' }), /already sounding/);
   await alarm.finished;
   assert.equal(alarm.status().restored, true);
   assert.deepEqual(stereo.state, { power: false, mute: true, source: AUX, volumes: [6, 12, 0, 1] });
-  assert.deepEqual(app.commands().filter(([id]) => id !== 'fusionRequestStatus'), [
-    ['fusionSetZoneVolume', { zone: 0, volume: 6 }],
-    ['fusionSetZoneVolume', { zone: 2, volume: 0 }],
-    ['fusionSetZoneVolume', { zone: 3, volume: 1 }],
-    ['fusionSetSource', { sourceId: AUX }],
-    ['fusionSetMute', { command: 1 }],
-    ['fusionSetPower', { power: 2 }],
+  assert.deepEqual(stereo.commands().filter(([name]) => name !== 'requestStatus'), [
+    ['setZoneVolume', { zone: 0, volume: 6 }],
+    ['setZoneVolume', { zone: 2, volume: 0 }],
+    ['setZoneVolume', { zone: 3, volume: 1 }],
+    ['setSource', { source: AUX }],
+    ['setMute', { on: true }],
+    ['setPower', { on: false }],
   ]);
   assert.deepEqual(states, ['stopped']);
   assert.equal(fusion.alarm, null);
-  assert.equal(fusion.bus.attached, false);
+  assert.equal(fusion.network.attached, false);
 });
 
-test('a stereo heard during an earlier alarm and silent since: asked, then left out', async (t) => {
-  const { app, stereo, fusion, sound } = await rig(t);
+test('putBack: the stereo found by its serial number at the port it announces, its last one closed', async (t) => {
+  const { stereo, fusion } = await rig(t, { network: { controlPort: await freePort() } });
+  const alarm = fusion.putBack({ serial: '1234567890', ip: '127.0.0.1', before: { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] } });
+  await alarm.finished;
+  assert.equal(alarm.status().restored, true);
+  assert.deepEqual(stereo.state, { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] });
+});
+
+test('putBack: another stereo announcing the address kept, the one kept not answering: the stereo there left as it is, nothing connected', async (t) => {
+  const { stereo, fusion, lines } = await rig(t);
+  const alarm = fusion.putBack({ serial: '9999999999', ip: '127.0.0.1', before: { power: false, mute: true, source: AUX, volumes: [1, 2, 3, 4] } });
+  await alarm.finished;
+  assert.equal(alarm.status().restored, false);
+  assert.deepEqual(alarm.status().unrestored, ['the stereo, not found']);
+  assert.equal(alarm.status().reached, false);
+  assert.ok(lines.includes('Fusion: no Fusion stereo 9999999999 answered on the network'));
+  assert.equal(stereo.connections, 0);
+  assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('an alarm given what an earlier one found on a stereo it could not put back: on that stereo, that put back, a zone it left out left as it is; on another, what it finds', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { power: false } });
+  // As the earlier alarm left it: on, on UPnP, unmuted and loud.
+  stereo.takeOver(UPNP, { zone1: 20 });
+  stereo.power = true;
+  stereo.mute = false;
+  const earlier = { serial: stereo.serial, before: { power: false, mute: true, source: AUX, volumes: [1, 2, 3, null] } };
+  const snapshots = [];
+  const alarm = fusion.sound({ file: sound, earlier, onSnapshot: (record) => snapshots.push(record) });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual(snapshots, [{ serial: stereo.serial, ip: '127.0.0.1', before: earlier.before }], 'kept as the earlier alarm found it');
+  assert.ok(lines.includes(`Fusion: before the alarm, as an earlier one found it: ${JSON.stringify(earlier.before)}`));
+  assert.deepEqual(stereo.volumes, [12, 12, 12, 1], 'zone 4 not set');
+  const final = await alarm.stop();
+  assert.deepEqual([final.restored, final.reached, final.unrestored], [true, true, []]);
+  assert.deepEqual(stereo.state, { power: false, mute: true, source: AUX, volumes: [1, 2, 3, 1] }, 'what that alarm found');
+  assert.ok(stereo.commands().every(([name, f]) => name !== 'setZoneVolume' || f.zone !== 3), 'zone 4 never set');
+
+  const now = stereo.state;
+  const other = fusion.sound({ file: sound, earlier: { serial: '9999999999', before: earlier.before } });
+  await until(() => other.state === 'confirmed', 'the next alarm confirmed');
+  assert.ok(lines.includes('Fusion: stereo 9999999999, which an earlier alarm could not put back, is left as it is'));
+  await other.stop();
+  assert.deepEqual(stereo.state, now, 'what it found put back');
+});
+
+test('UDP port 9630 taken: logged once, and the stereo still reached at its last address, to put it back and for an alarm', async (t) => {
+  const udp = fakeUdp({ fails: () => 'EADDRINUSE' });
+  const { stereo, fusion, sound, lines } = await rig(t, { network: { createSocket: udp.createSocket } });
+  const putBack = fusion.putBack({ serial: '1234567890', ip: '127.0.0.1', before: { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] } });
+  await putBack.finished;
+  assert.equal(putBack.status().restored, true);
+  assert.deepEqual(stereo.state, { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] });
+
+  const alarm = fusion.sound({ file: sound });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.deepEqual(stereo.state, { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] });
+  assert.equal(lines.filter((line) => line.startsWith('Fusion: cannot listen on UDP port')).length, 1);
+  assert.ok(udp.sockets.every((s) => s.sent.length === 0), 'no probe');
+});
+
+test('a stereo heard during an earlier alarm and gone since: tried, then left out', async (t) => {
+  const { lan, stereo, fusion, sound, lines } = await rig(t);
   const first = fusion.sound({ file: sound });
   await until(() => first.state === 'confirmed', 'the first alarm confirmed');
-  app.emit('N2KAnalyzerOut', statusMessage('power', { state: 'On' }, { src: 53 }));
+  // Another stereo, with a lower serial number, at a port where nothing answers.
+  const gone = new FakeStereo({ serial: '0000000001', name: 'Gone' });
+  lan.send(gone.announcement({ port: await freePort() }));
+  await until(() => fusion.network.stereos.length === 2, 'the other stereo heard');
   await first.stop();
 
-  const mark = app.sent.length;
   const second = fusion.sound({ file: sound });
   await until(() => second.state === 'confirmed', 'the second alarm confirmed');
-  assert.equal(second.status().stereo.address, stereo.address);
-  assert.deepEqual(app.sent.slice(mark).filter((m) => m.dst === 53).map((m) => m.id), ['fusionRequestStatus']);
+  assert.equal(second.status().stereo.serial, stereo.serial);
+  assert.ok(lines.includes('Fusion: stereo 0000000001 at 127.0.0.1: ECONNREFUSED; connecting again'), 'tried');
   await second.stop();
 });
 
-test('a stereo known from its own status only, another renderer with its name: played on the only Fusion renderer, an escaped title read back as sent', async (t) => {
-  const { ssdp, stereo, renderer, fusion, sound } = await rig(t, { sources: null, stereo: { name: 'Main', announceMs: 50 }, renderer: { name: 'Helm', serial: '555' } });
+test('a connection that drops, or goes silent, during an alarm: opened again, the stereo asked for its status, and the alarm goes on', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { heartbeatMs: 100 }, network: { timing: { deadMs: 300 } } });
+  const alarm = fusion.sound({ file: sound });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const asked = () => stereo.commands().filter(([name]) => name === 'requestStatus').length;
+  const again = () => lines.filter((line) => line === 'Fusion: stereo 1234567890 at 127.0.0.1: connected again').length;
+  const before = asked();
+  stereo.disconnectAll();
+  await until(() => stereo.connections === 2 && asked() > before && again() === 1, 'connected again, asked, and heard');
+  assert.ok(lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: the connection closed; connecting again'));
+
+  stereo.stalled = true;
+  await until(() => lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: nothing heard for 0.3 s; connecting again'), 'the silent connection ended');
+  stereo.stalled = false;
+  await until(() => again() === 2, 'heard again');
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed again');
+  const played = renderer.plays().length;
+  stereo.takeOver(AUX);
+  await until(() => renderer.plays().length > played && alarm.state === 'confirmed', 'the alarm taken back');
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('a stereo that moves during an alarm: connected where it announces itself, and the alarm goes on', async (t) => {
+  const { stereo, renderer, fusion, sound } = await rig(t);
+  const alarm = fusion.sound({ file: sound });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const port = stereo.port;
+  await stereo.move();
+  assert.notEqual(stereo.port, port);
+  await until(() => stereo.connections === 2 && stereo.clients.size === 1, 'connected again');
+  assert.equal(fusion.network.stereo('1234567890').port, stereo.port);
+  const played = renderer.plays().length;
+  stereo.takeOver(AUX);
+  await until(() => renderer.plays().length > played && alarm.state === 'confirmed', 'the alarm taken back');
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('a renderer without a serial number, and another maker\'s with the stereo\'s name: played on the Fusion one at the stereo\'s address, an escaped title read back as sent', async (t) => {
+  const { ssdp, stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { name: 'Main' }, renderer: { name: 'Helm', serial: '' } });
   const tv = await new FakeRenderer({ ssdp, udn: 'uuid:00000000-0000-4000-8000-0000000000aa', name: 'Main', manufacturer: 'Other Maker', serial: 'TV1' }).start();
   t.after(() => tv.close());
   const alarm = fusion.sound({ file: sound, title: 'Drag <alarm> & more' });
@@ -1138,20 +1842,25 @@ test('a stereo known from its own status only, another renderer with its name: p
   assert.equal(stereo.played[0].title, 'Drag <alarm> & more');
   assert.equal(tv.actions.length, 0, 'the other renderer, though it has the stereo\'s name, untouched');
   assert.equal(renderer.plays().length, 1);
+  assert.ok(lines.includes(`Fusion: paired with renderer ${renderer.udn} (Helm), by address`));
   await alarm.stop();
 });
 
 test('stopping while the stereo turns on: turned off again', async (t) => {
-  const { app, stereo, fusion, sound } = await rig(t, { stereo: { power: false }, renderer: { on: false } });
+  const { stereo, fusion, sound } = await rig(t, { stereo: { power: false }, renderer: { on: false } });
   stereo.setPower = function slow(on) {
     // Never reports the change.
     this.power = this.power && on;
   };
   const alarm = fusion.sound({ file: sound });
-  await until(() => app.commands().some(([id]) => id === 'fusionSetPower'), 'power on sent');
+  const power = () => stereo.commands().filter(([name]) => name === 'setPower');
+  await until(() => power().length === 1, 'power on sent');
   const final = await alarm.stop();
   assert.equal(final.state, 'stopped');
-  assert.deepEqual(app.commands().filter(([id]) => id === 'fusionSetPower'), [['fusionSetPower', { power: 1 }], ['fusionSetPower', { power: 2 }]]);
+  // Its connection ended with the alarm: what was sent last still arrives.
+  await until(() => power().length >= 2, 'power off received');
+  await sleep(50);
+  assert.deepEqual(power(), [['setPower', { on: true }], ['setPower', { on: false }]]);
 });
 
 test('an onState that fails, or whose promise fails: logged, the alarm going on', async (t) => {
@@ -1195,7 +1904,7 @@ test('close() while another alarm starts: the new alarm left listening', async (
   });
   await fusion.close();
   assert.ok(next, 'sounding');
-  assert.equal(fusion.bus.attached, true);
+  assert.equal(fusion.network.attached, true);
   await until(() => next.state === 'confirmed', 'the new alarm confirmed');
   await next.stop();
 });
@@ -1210,9 +1919,9 @@ test('a title of 48 characters ending in an emoji: kept whole, and confirmed', a
   await alarm.stop();
 });
 
-test('FusionAlarm: one listener for each app, the alarm sounding last receiving', async (t) => {
-  const { app, fusion, sound, ssdp } = await rig(t);
-  const other = new FusionAlarm(app, { upnp: ssdp.upnpOptions, timing: FAST });
+test('two FusionAlarms on one server: one alarm at a time, each on a connection of its own, closed with it', async (t) => {
+  const { app, lan, stereo, fusion, sound, ssdp } = await rig(t);
+  const other = new FusionAlarm(app, { network: { ...lan.networkOptions, controlPort: stereo.port }, upnp: ssdp.upnpOptions, timing: FAST });
   t.after(() => other.close());
   const one = fusion.sound({ file: sound });
   await until(() => one.state === 'confirmed', 'the first alarm confirmed');
@@ -1220,10 +1929,10 @@ test('FusionAlarm: one listener for each app, the alarm sounding last receiving'
   await one.stop();
   const two = other.sound({ file: sound });
   await until(() => two.state === 'confirmed', 'the second alarm confirmed');
-  assert.equal(app.listenerCount('N2KAnalyzerOut'), 1);
+  assert.equal(stereo.clients.size, 1, 'the first alarm\'s connection closed');
   await two.stop();
   await fusion.close();
   const three = other.sound({ file: sound });
-  await until(() => three.state === 'confirmed', 'still receiving');
+  await until(() => three.state === 'confirmed', 'the third alarm confirmed');
   await three.stop();
 });
