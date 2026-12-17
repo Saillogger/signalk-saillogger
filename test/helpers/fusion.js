@@ -97,7 +97,20 @@ const messages = {
   progress: (sourceId, ms) => status(0x09, sourceId, u32(ms)),
   media: (sourceId, state, lengthMs = 0, positionMs = 0) => status(0x04, sourceId, state & 0xff, state >> 8, u32(0), u32(0), u32(lengthMs), u32(positionMs)),
   name: (value) => status(0x21, text(value)),
+  // A track's picture, as frames: in pieces of 1 KB at most, each numbered at [10..11] (big-endian), the
+  // first one's data starting with 9 bytes that give the picture's size at [5..8]. None: the source, then two zero bytes.
+  picture: (sourceId, image = null) => {
+    if (!image) return [status(0x08, sourceId, 0, 0)];
+    const pieces = [];
+    for (let n = 0; n * 1024 < image.length; n++) {
+      const size = n === 0 ? [0, 0, 0, 0, 0, ...u32(image.length).reverse()] : [];
+      pieces.push(status(0x08, sourceId, new Array(9).fill(0), n >> 8, n & 0xff, size, [...image.subarray(n * 1024, (n + 1) * 1024)]));
+    }
+    return pieces;
+  },
 };
+// The picture of the tracks the stand-in stereo plays: a JPEG's first bytes, in two pieces.
+const PICTURE = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1500, 0x5a)]);
 
 /** The commands the plugin sends, by message id, as a stand-in stereo reads them. */
 function readCommand(id, args) {
@@ -204,11 +217,12 @@ class FakeLan {
  * itself on its FakeLan, takes connections on a TCP port of its own,
  * applies the commands sent to it, and sends its status to every client,
  * and its power every heartbeatMs. A status request gets everything while
- * on, its power alone in standby or for bootMs after it turns on; with
- * dropsWhileBooting, the settings sent to it then are lost too. A
- * renderer's Play makes it switch to UPnP and report the track: its title
- * (unless played untitled), then its progress, one second every tickMs,
- * until trackSeconds, when the track ends; with titleOnSet, the title is
+ * on, the track's picture too, its power alone in standby or for bootMs
+ * after it turns on; with dropsWhileBooting, the settings sent to it then
+ * are lost too. A renderer's Play makes it switch to UPnP and report the
+ * track: its title and its picture (unless played untitled; none without
+ * `pictures`, or played without), then its progress, one second every
+ * tickMs, until trackSeconds, when the track ends; with titleOnSet, the title is
  * reported as the renderer's SetAVTransportURI sets the track, and not as
  * it plays. Every command is kept in
  * `received`; `drop(command)` true ignores one. `silent` lists kinds of
@@ -222,11 +236,11 @@ class FakeStereo {
     lan = null, serial = '1234567890', name = 'Test Stereo', model = 'Test Model', ip = '127.0.0.1', power = true, mute = false,
     volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
     tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, heartbeatMs = 1000, silent = [],
-    onUpnp = null, bootMs = 0, dropsWhileBooting = false, hidden = false, titleOnSet = false,
+    onUpnp = null, bootMs = 0, dropsWhileBooting = false, hidden = false, titleOnSet = false, pictures = true,
   } = {}) {
     Object.assign(this, {
       lan, serial, name, model, ip, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs, dropsWhileBooting,
-      hidden, titleOnSet,
+      hidden, titleOnSet, pictures,
     });
     this.booting = false; // just turned on: for bootMs, it answers a status request with its power alone
     this.stalled = false;
@@ -242,7 +256,7 @@ class FakeStereo {
     this.bad = 0; // bytes or frames it could not read
     this.connections = 0; // ever accepted
     this.clients = new Set();
-    this.played = []; // { title, titled }
+    this.played = []; // { title, titled, picture }
     this.track = { title: '', progress: 0, playing: false };
     this._timers = new Set();
     this._ticker = null;
@@ -359,6 +373,8 @@ class FakeStereo {
         return [messages.sourceCount(this.sources.length), ...this.sources.map((s) => messages.source(s, this.source))];
       case 'title':
         return [messages.title(UPNP, this.track.title)];
+      case 'picture':
+        return messages.picture(UPNP, this.track.picture ? PICTURE : null);
       case 'progress':
         return [messages.progress(UPNP, Math.round(this.track.progress * 1000))];
       case 'media':
@@ -388,7 +404,7 @@ class FakeStereo {
   dump(client) {
     if (this.power && !this.booting) {
       for (const kind of ['name', 'mute', 'limits', 'volumes']) this.report(kind, client);
-      if (this.source === UPNP) for (const kind of ['media', 'title', 'progress']) this.report(kind, client);
+      if (this.source === UPNP) for (const kind of ['media', 'title', 'picture', 'progress']) this.report(kind, client);
       this.report('source', client);
     }
     this.report('power', client);
@@ -439,17 +455,18 @@ class FakeStereo {
   }
 
   /** From a renderer's Play. */
-  play(title, { titled = true, stopAfter = null } = {}) {
+  play(title, { titled = true, stopAfter = null, picture = this.pictures } = {}) {
     this._stopTicking();
-    this.played.push({ title, titled });
+    this.played.push({ title, titled, picture: titled && picture });
     this._later(() => {
       if (!this.power) return;
       const switched = this.source !== UPNP;
-      this.track = { title: titled ? title : this.track.title, progress: 0, playing: true };
+      this.track = { title: titled ? title : this.track.title, progress: 0, playing: true, picture: titled && picture };
       this.source = UPNP;
       this.report('source');
       if (switched && this.onUpnp) this.onUpnp(this);
       if (titled && !this.titleOnSet) this.report('title');
+      if (titled) this.report('picture');
       this.report('media');
       this.report('progress');
       let ticks = 0;
@@ -599,10 +616,12 @@ function fetch(url, method) {
  * its Content-Type is the one for the URL's extension; Play fetches it with
  * GET, then has its stereo, if any, play it. Each start, restart or power-on
  * listens on a new port. In the power-on scenario, the first port plays
- * without a title and stops after three seconds of progress; coldMs later a
+ * without a title and stops after three seconds of progress, or with
+ * coldTitled, plays with its title and stops after a moment; coldMs later a
  * second port takes over, the first closing lingerMs after that. With
  * lateMs, a power-on listens only that long after, on one port that plays
- * with its title: a player slow to answer.
+ * with its title: a player slow to answer. With noPictureAfterWake, the
+ * first track played after a power-on has no picture.
  * `faults` lists the actions that fault, `delays` delays an action's answer,
  * and `broken` makes its description fail.
  */
@@ -610,10 +629,11 @@ class FakeRenderer {
   constructor({
     stereo = null, ssdp, udn = 'uuid:00000000-0000-4000-8000-00000000f001', name = 'Test Stereo',
     manufacturer = 'Fusion Entertainment', serial = '1234567890', model = 'Test Model',
-    coldMs = 400, lingerMs = 800, lateMs = 0, on = true, delays = {},
+    coldMs = 400, lingerMs = 800, lateMs = 0, on = true, delays = {}, coldTitled = false, noPictureAfterWake = false,
   } = {}) {
-    Object.assign(this, { stereo, udn, name, manufacturer, serial, model, coldMs, lingerMs, lateMs, delays });
-    this.listeners = []; // { server, port, untitled }
+    Object.assign(this, { stereo, udn, name, manufacturer, serial, model, coldMs, lingerMs, lateMs, delays, coldTitled, noPictureAfterWake });
+    this.listeners = []; // { server, port, cold }
+    this._unpictured = false; // the next track played has no picture
     this.actions = []; // { seq, action, port, title, uri, metadata }
     this.fetches = []; // { method, status, type, length }
     this.faults = new Set();
@@ -639,8 +659,8 @@ class FakeRenderer {
     return this;
   }
 
-  async _listen(untitled) {
-    const entry = { server: null, port: null, untitled };
+  async _listen(cold) {
+    const entry = { server: null, port: null, cold };
     entry.server = http.createServer((req, res) => this._handle(req, res, entry));
     await new Promise((resolve) => entry.server.listen(0, '127.0.0.1', resolve));
     entry.port = entry.server.address().port;
@@ -675,6 +695,7 @@ class FakeRenderer {
   }
 
   powerOn() {
+    this._unpictured = this.noPictureAfterWake;
     if (this.lateMs) {
       this._after(this.lateMs, () => this._listen(false));
       return;
@@ -762,8 +783,9 @@ class FakeRenderer {
       const type = head && head.headers['content-type'];
       this.fetches.push({ method: 'HEAD', status: head ? head.status : 0, type, length: head ? Number(head.headers['content-length']) : null });
       if (!head || head.status !== 200 || type !== TYPES[record.uri.split('.').pop()]) return fault(402, 'Invalid Args');
-      this.loaded = { uri: record.uri, title: record.title, untitled: entry.untitled };
-      if (this.stereo && !entry.untitled && this.stereo.trackSet(record.title)) await sleep(20); // answered once the title is reported
+      this.loaded = { uri: record.uri, title: record.title, cold: entry.cold };
+      const titled = !entry.cold || this.coldTitled;
+      if (this.stereo && titled && this.stereo.trackSet(record.title)) await sleep(20); // answered once the title is reported
       return ok;
     }
     if (action === 'Play') {
@@ -771,10 +793,13 @@ class FakeRenderer {
       this.playing = true;
       const loaded = this.loaded;
       record.title = loaded.title;
+      const options = !loaded.cold ? {} : this.coldTitled ? { stopAfter: 1 } : { titled: false, stopAfter: 3 };
+      if (this._unpictured) options.picture = false;
+      this._unpictured = false;
       this._after(5, () => {
         fetch(loaded.uri, 'GET').then((got) => {
           this.fetches.push({ method: 'GET', status: got.status, type: got.headers['content-type'], length: got.body.length });
-          if (this.stereo && this.playing) this.stereo.play(loaded.title, loaded.untitled ? { titled: false, stopAfter: 3 } : {});
+          if (this.stereo && this.playing) this.stereo.play(loaded.title, options);
         }).catch(() => {});
       });
       return ok;

@@ -96,9 +96,9 @@ async function rig(t, { stereo = {}, renderer = {}, alarm = {}, network = {} } =
   return { app, lan, stereo: fake, ssdp, renderer: rend, fusion, sound, lines };
 }
 
-function get(url, method = 'GET') {
+function get(url, method = 'GET', headers = {}) {
   return new Promise((resolve, reject) => {
-    const req = require('http').request(url, { method, agent: false }, (res) => {
+    const req = require('http').request(url, { method, agent: false, headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -256,8 +256,8 @@ test('Deframer: bytes before an FF, a frame whose check fails, and a length no f
   assert.equal(big.push(good).length, 1);
 });
 
-test('Stereo: its state from its status, the track\'s too', () => {
-  const { stereo } = heard(...PLAYING);
+test('Stereo: its state from its status, the track\'s too, its picture whole once its last piece comes', () => {
+  const { network, stereo } = heard(...PLAYING);
   assert.equal(stereo.serial, '1234567890');
   assert.equal(stereo.power, true);
   assert.equal(stereo.mute, false);
@@ -272,7 +272,18 @@ test('Stereo: its state from its status, the track\'s too', () => {
   assert.equal(track.state, 'playing');
 
   for (const bytes of ENDED) stereo.receive(bytes);
-  assert.deepEqual(stereo.track(UPNP), { title: '', progress: 0, state: 'paused' }, 'the track ended');
+  assert.deepEqual(stereo.track(UPNP), { title: '', progress: 0, state: 'paused', picture: null }, 'the track ended');
+
+  const seen = [];
+  network.watch((s, kind, sourceId) => seen.push(sourceId));
+  const [first, last] = messages.picture(UPNP, Buffer.alloc(1500, 0x5a));
+  stereo.receive(first);
+  assert.equal(stereo.track(UPNP).picture, false, 'not yet whole');
+  stereo.receive(last);
+  assert.equal(stereo.track(UPNP).picture, true, 'whole');
+  stereo.receive(messages.picture(UPNP)[0]);
+  assert.equal(stereo.track(UPNP).picture, false, 'none');
+  assert.deepEqual(seen, [null, UPNP, UPNP], 'told once whole, or none');
 });
 
 test('Stereo: a progress without a position concerns no source; commands, network status and messages it does not read change nothing', () => {
@@ -1046,15 +1057,19 @@ test('MediaServer: only the address it was given', async (t) => {
   assert.equal(await localAddressFor('127.0.0.1'), '127.0.0.1', 'the local address that reaches loopback');
 });
 
-test('MediaServer: a sound from memory, with the Content-Type of the name it is given', async () => {
+test('MediaServer: a sound from memory, with the Content-Type of the name it is given; each request logged, with the range asked for, the whole sent', async (t) => {
   const data = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(100, 0x11)]);
-  const server = new MediaServer({ file: 'silenced.mp3', data });
+  const lines = [];
+  const server = new MediaServer({ file: 'silenced.mp3', data, log: (line) => lines.push(line) });
   const url = await server.start('127.0.0.1');
+  t.after(() => server.close());
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\.mp3$/);
   const body = await get(url);
   assert.equal(body.headers['content-type'], 'audio/mpeg');
   assert.ok(body.body.equals(data));
-  await server.close();
+  const part = await get(url, 'GET', { Range: 'bytes=0-9' });
+  assert.deepEqual([part.status, part.body.length], [200, data.length]);
+  assert.deepEqual(lines, ['Fusion: GET of the sound from 127.0.0.1', 'Fusion: GET of the sound from 127.0.0.1, Range: bytes=0-9']);
 });
 
 test('the silent track: six minutes of MPEG frames with nothing to play, tagged with the album and the alarm sound\'s picture, as it is', () => {
@@ -1208,7 +1223,7 @@ test('a stereo that is off: turned on, played again until it reports the attempt
   assert.equal(plays.length, 2);
   assert.deepEqual(plays.map((p) => p.title), ['Anchor alarm', 'Anchor alarm 2']);
   assert.notEqual(plays[0].port, plays[1].port, 'played on the second port');
-  assert.deepEqual(stereo.played, [{ title: 'Anchor alarm', titled: false }, { title: 'Anchor alarm 2', titled: true }]);
+  assert.deepEqual(stereo.played, [{ title: 'Anchor alarm', titled: false, picture: false }, { title: 'Anchor alarm 2', titled: true, picture: true }]);
   assert.equal(alarm.status().attempts, 2);
   assert.equal(alarm.status().title, 'Anchor alarm 2');
 
@@ -2023,7 +2038,7 @@ test('a quiet show that wakes the stereo: its player, slow to answer, looked for
   const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
   await until(() => stereo.track.title === 'Silenced until 14:05' && stereo.track.playing, 'shown once its player answered');
   assert.deepEqual(stereo.commands().filter(([name]) => name === 'setPower'), [['setPower', { on: true }]], 'woken');
-  assert.ok(lines.includes('Fusion: no Fusion renderer found; looking again in 0.0 s, as the stereo wakes'), 'looked for again');
+  assert.ok(lines.includes('Fusion: no Fusion renderer found; showing it again in 0.0 s'), 'looked for again');
   assert.deepEqual(renderer.plays().map((p) => p.title), ['Silenced until 14:05']);
   assert.equal(alarm.state, 'quiet');
   const final = await alarm.stop();
@@ -2035,7 +2050,7 @@ test('a quiet show looking for the player of the stereo it woke: given up at onc
   const { stereo, renderer, fusion, sound, lines } = await rig(t, {
     stereo: { power: false }, renderer: { on: false, lateMs: 1500 }, alarm: { timing: { ...FAST, retryMs: [1000, 40, 80] } },
   });
-  const looking = () => lines.filter((line) => line.endsWith('; looking again in 1.0 s, as the stereo wakes')).length;
+  const looking = () => lines.filter((line) => line.endsWith('; showing it again in 1.0 s')).length;
   const shows = () => renderer.actions.filter((a) => a.action === 'SetAVTransportURI' && a.title.startsWith('Silenced')).length;
   let alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
   await until(() => looking() > 0, 'looking for its player');
@@ -2138,14 +2153,14 @@ test('the stereo muted to silence the alarm, not reporting the title it shows: p
   stereo.mute = true;
   stereo.report('mute');
   await until(() => renderer.plays().filter((p) => p.title === 'Silenced until 14:05').length === 2, 'played again');
-  assert.ok(lines.includes('Fusion: the stereo did not report "Silenced until 14:05"; looking again in 0.0 s'));
+  assert.ok(lines.includes('Fusion: the stereo does not show "Silenced until 14:05" playing; showing it again in 0.0 s'));
   assert.deepEqual([alarm.state, stereo.mute], ['quiet', true], 'left muted');
   assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setMute'), []);
   await alarm.stop();
 });
 
 test('the first title reported in the same read as another source taking the stereo: left muted, on that source', async (t) => {
-  const { stereo, renderer, fusion, sound } = await rig(t);
+  const { stereo, renderer, fusion, sound, lines } = await rig(t);
   const heard = fusion.network.stereo(stereo.serial);
   const alarm = silenceable(fusion, sound);
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
@@ -2164,6 +2179,7 @@ test('the first title reported in the same read as another source taking the ste
   const plays = renderer.plays().length;
   await sleep(FAST.confirmMs + 100);
   assert.deepEqual([alarm.state, stereo.mute, stereo.source, renderer.plays().length], ['quiet', true, BT, plays], 'shown: left muted, on that source');
+  assert.ok(lines.includes('Fusion: another source took over: left as it is, until the next title'));
   assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setMute'), []);
   await alarm.stop();
 });
@@ -2193,7 +2209,7 @@ test('the first title reported on a connection opened since Play, ahead of the s
 });
 
 test('the stereo muted as the first show of a silence from the phones waits for its title: left muted', async (t) => {
-  const { stereo, renderer, fusion, sound } = await rig(t);
+  const { stereo, renderer, fusion, sound, lines } = await rig(t);
   const heard = fusion.network.stereo(stereo.serial);
   const alarm = fusion.sound({ file: sound });
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
@@ -2209,6 +2225,7 @@ test('the stereo muted as the first show of a silence from the phones waits for 
   const plays = renderer.plays().length;
   await sleep(FAST.confirmMs + 100);
   assert.deepEqual([alarm.state, stereo.mute, renderer.plays().length], ['quiet', true, plays], 'shown: left muted');
+  assert.ok(lines.includes('Fusion: the stereo was muted: left as it is, until the next title'));
   assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setMute'), []);
   await alarm.stop();
 });
@@ -2245,6 +2262,68 @@ test('the stereo muted again during the silence, once unmuted to show it: left m
   await sleep(FAST.confirmMs + 100);
   assert.deepEqual([alarm.state, stereo.mute], ['quiet', true], 'left muted');
   assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setMute'), []);
+  await alarm.stop();
+});
+
+test('the stereo muted, or on another source, between a silence\'s shows: left as it is, not shown again; another title not shown on that source either', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { silent: ['title'] }, alarm: { timing: { ...FAST, retryMs: [300] } } });
+  const heard = fusion.network.stereo(stereo.serial);
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
+  const failed = () => lines.filter((line) => line.includes('; showing it again in ')).length;
+  const left = (why) => lines.filter((line) => line === `Fusion: ${why}: left as it is, until the next title`).length;
+  const sets = () => renderer.actions.filter((a) => a.action === 'SetAVTransportURI').length;
+  await until(() => failed() === 1, 'not shown, to be shown again');
+  let set = sets();
+  stereo.mute = true;
+  stereo.report('mute');
+  await until(() => left('the stereo was muted') === 1, 'left muted');
+  assert.equal(sets(), set, 'not shown again');
+
+  stereo.mute = false;
+  stereo.report('mute');
+  await until(() => heard.mute === false, 'unmuted, as the alarm hears');
+  alarm.quiet('Silenced until 14:10');
+  await until(() => failed() === 2, 'not shown, to be shown again');
+  set = sets();
+  stereo.takeOver(AUX);
+  await until(() => left('another source took over') === 1, 'left on that source');
+  alarm.quiet('Silenced until 14:15');
+  await until(() => left('another source took over') === 2, 'the next title left on that source');
+  await sleep(100);
+  assert.deepEqual([sets(), stereo.source, alarm.state], [set, AUX, 'quiet'], 'not shown again');
+  assert.deepEqual(stereo.commands().filter(([name]) => name === 'setMute'), [], 'never unmuted');
+  await alarm.stop();
+});
+
+test('another source chosen at the stereo as a show stops its player, to set its track again: left as it is, the track neither set nor played', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t);
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
+  await until(() => lines.some((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')), 'shown');
+  const actions = renderer.actions.length;
+  renderer.delays.Stop = 200;
+  stereo.endTrack();
+  await until(() => renderer.actions.slice(actions).some((a) => a.action === 'Stop'), 'its player being stopped');
+  stereo.takeOver(AUX);
+  await until(() => lines.includes('Fusion: another source took over: left as it is, until the next title'), 'left on that source');
+  await sleep(100);
+  assert.deepEqual(renderer.actions.slice(actions).map((a) => a.action), ['Stop'], 'neither set nor played');
+  assert.deepEqual([stereo.source, alarm.state], [AUX, 'quiet']);
+  await alarm.stop();
+});
+
+test('an unmute to show the title that the stereo loses: the show not counted, and the stereo unmuted again as it is shown again', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t);
+  const alarm = silenceable(fusion, sound);
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const mark = stereo.received.length;
+  let unmutes = 0;
+  stereo.drop = (command) => command.name === 'setMute' && unmutes++ === 0;
+  stereo.mute = true;
+  stereo.report('mute');
+  await until(() => lines.some((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')), 'shown');
+  assert.ok(lines.some((line) => line.startsWith('Fusion: the stereo stays muted over "Silenced until 14:05"; showing it again in ')));
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setMute'), [['setMute', { on: false }], ['setMute', { on: false }]], 'unmuted again');
+  assert.deepEqual([alarm.state, stereo.mute], ['quiet', false]);
   await alarm.stop();
 });
 
@@ -2322,8 +2401,8 @@ test('a hold of the power button: the stereo muted, then in standby after a quic
   assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 });
 
-test('the stereo muted, then in standby as the first show sets its track: woken again, the title shown, and unmuted', async (t) => {
-  const { stereo, renderer, fusion, sound } = await rig(t, { renderer: { lateMs: 300 } });
+test('the stereo muted, then put in standby as the first show, which found it on, sets its track: left in standby', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t);
   const alarm = silenceable(fusion, sound);
   await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
   const mark = stereo.received.length;
@@ -2333,55 +2412,181 @@ test('the stereo muted, then in standby as the first show sets its track: woken 
   stereo.report('mute');
   await until(() => renderer.actions.slice(actions).some((a) => a.action === 'SetAVTransportURI'), 'its track being set');
   stereo.setPower(false);
-  delete renderer.delays.SetAVTransportURI;
-  await until(() => stereo.track.title === 'Silenced until 14:05' && stereo.mute === false, 'woken, shown, and unmuted');
-  assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setPower'), [['setPower', { on: true }]], 'woken');
-  assert.equal(alarm.state, 'quiet');
+  await until(() => lines.includes('Fusion: the stereo is in standby: left as it is, until the next title'), 'left in standby');
+  await sleep(FAST.confirmMs);
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setPower' || name === 'setMute'), [], 'not woken, nor unmuted');
+  assert.deepEqual([stereo.power, alarm.state], [false, 'quiet']);
   await alarm.stop();
 });
 
-test('a first show on a stereo it wakes, whose paired player plays its first track untitled on a port that lingers: that port avoided next, and the title shown in time', async (t) => {
-  const playerMs = 2000;
+test('a hold of the power button: the stereo woken, and woken again as it reports standby while it starts; put in standby once it reports more than its power: left so', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { bootMs: 1500, heartbeatMs: 0 }, alarm: { timing: { ...FAST, retryMs: [100] } } });
+  const alarm = silenceable(fusion, sound);
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const mark = stereo.received.length;
+  const woken = () => stereo.commands(mark).filter(([name, { on }]) => name === 'setPower' && on).length;
+  const failed = () => lines.filter((line) => line.includes('; showing it again in ')).length;
+  renderer.broken = true; // never found once woken: shown again and again
+  stereo.setPower(false);
+  await until(() => woken() === 1 && failed() === 1, 'woken, and not shown');
+  stereo.write(messages.power(false)); // as it starts, answering with its power alone
+  await until(() => woken() === 2 && failed() === 2, 'woken again');
+  for (const kind of ['mute', 'volumes', 'source']) stereo.report(kind); // started
+  stereo.setPower(false);
+  await until(() => lines.includes('Fusion: the stereo is in standby: left as it is, until the next title'), 'left in standby');
+  assert.deepEqual([woken(), stereo.power, alarm.state], [2, false, 'quiet'], 'not woken again');
+  await alarm.stop();
+});
+
+test('a silence on a stereo in standby: woken; put in standby once it has started, reporting more than its power: left so, at once', async (t) => {
   const { stereo, renderer, fusion, sound, lines } = await rig(t, {
-    stereo: { power: false }, renderer: { on: false, lingerMs: 5000 }, alarm: { timing: { ...FAST, playerMs } },
+    stereo: { power: false, bootMs: 300, heartbeatMs: 0 }, renderer: { on: false }, alarm: { timing: { ...FAST, wakeMs: 5000, retryMs: [100] } },
   });
+  renderer.broken = true; // never found: shown again and again
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
+  const woken = () => stereo.commands().filter(([name, { on }]) => name === 'setPower' && on).length;
+  const failed = () => lines.filter((line) => line.includes('; showing it again in ')).length;
+  await until(() => failed() === 1, 'woken, and not shown');
+  stereo.setPower(false);
+  await until(() => lines.includes('Fusion: the stereo is in standby: left as it is, until the next title'), 'left in standby');
+  assert.deepEqual([woken(), stereo.power, alarm.state], [1, false, 'quiet'], 'not woken again');
+  await alarm.stop();
+});
+
+test('a first show on a stereo it wakes, whose paired player plays its first track untitled on a port that lingers: that port avoided next, and the title shown', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { power: false }, renderer: { on: false, lingerMs: 5000 } });
   fusion.udn = renderer.udn; // paired: a search for it takes its first answer
   const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
   await until(() => stereo.track.title === 'Silenced until 14:05' && stereo.track.playing, 'the title shown');
   const [cold, next] = renderer.plays();
   assert.deepEqual(stereo.played.map((p) => p.titled), [false, true], 'untitled at first');
   assert.ok(next.port !== cold.port && renderer.listeners.some((l) => l.port === cold.port), 'then on another port, the first still answering');
-  assert.ok(lines.includes('Fusion: the stereo did not report "Silenced until 14:05"; looking again in 0.0 s, as the stereo wakes'));
+  assert.ok(lines.includes('Fusion: the stereo does not show "Silenced until 14:05" playing; showing it again in 0.0 s'));
   assert.equal(alarm.state, 'quiet');
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.equal(stereo.power, false, 'back in standby');
 });
 
-test('a first show whose player is never found: given up playerMs after its first wake of the stereo, a wake again meanwhile moving nothing', async (t) => {
-  const playerMs = 1500;
-  const { stereo, renderer, ssdp, fusion, sound, lines } = await rig(t, {
-    stereo: { power: false }, renderer: { on: false }, alarm: { timing: { ...FAST, playerMs } },
+test('a show whose player is never found: looked for again with the alarm\'s backoff, without end', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, {
+    stereo: { power: false }, renderer: { on: false }, alarm: { timing: { ...FAST, retryMs: [100, 200, 300] } },
   });
   renderer.broken = true; // its description fails: never found
-  const wakes = [];
-  stereo.drop = (command) => {
-    if (command.name === 'setPower' && command.on) wakes.push(Date.now());
-    return false;
-  };
   const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
-  await until(() => wakes.length > 0, 'woken');
-  await sleep(playerMs * 0.6);
-  const standbyAt = Date.now();
-  stereo.setPower(false); // in standby again, as a hold puts it
-  await until(() => wakes.some((at) => at > standbyAt), 'woken again');
-  await until(() => lines.some((line) => line.startsWith('Fusion: showing "Silenced until 14:05": ')), 'given up');
-  const gaveUpAt = Date.now();
-  assert.ok(gaveUpAt - wakes[0] >= playerMs, 'not before playerMs after its first wake');
-  assert.ok(gaveUpAt < wakes.find((at) => at > standbyAt) + playerMs, 'not moved by the wake again');
-  const searches = ssdp.searches.length;
-  await sleep(300);
-  assert.deepEqual([ssdp.searches.length, alarm.state], [searches, 'quiet'], 'no longer looked for');
+  const delays = () => lines.map((line) => /; showing it again in (\d+\.\d) s$/.exec(line)).filter(Boolean).map((m) => m[1]);
+  await until(() => delays().length >= 4, 'looked for again');
+  assert.deepEqual(delays().slice(0, 4), ['0.1', '0.2', '0.3', '0.3']);
+  assert.deepEqual([alarm.state, renderer.plays().length], ['quiet', 0]);
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.equal(stereo.power, false, 'back in standby');
+});
+
+test('a silence on a stereo in standby, whose first track after a wake has no picture: woken, and the title shown again until the stereo has its picture', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { power: false }, renderer: { on: false, lateMs: 300, noPictureAfterWake: true } });
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
+  await until(() => lines.some((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')), 'shown');
+  assert.ok(lines.some((line) => /^Fusion: "Silenced until 14:05" shown \d+\.\d s after Play$/.test(line)), 'with its picture');
+  assert.deepEqual(stereo.played.map((p) => p.picture), [false, true], 'its picture the second time');
+  assert.ok(lines.some((line) => line.startsWith('Fusion: the stereo shows "Silenced until 14:05" without its picture; showing it again in ')));
+  assert.deepEqual(stereo.commands().filter(([name]) => name === 'setPower'), [['setPower', { on: true }]], 'woken');
+  await sleep(FAST.confirmMs + FAST.stallMs);
+  assert.deepEqual([alarm.state, renderer.plays().length], ['quiet', 2], 'then kept');
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.equal(stereo.power, false, 'back in standby');
+});
+
+test('the stereo put in standby to silence the alarm, its player playing the first show on a cold port that drops it at once: not counted, shown again as soon as the title is cleared, and counted on the next port', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { renderer: { coldTitled: true, lingerMs: 5000 }, alarm: { timing: { ...FAST, confirmMs: 3000 } } });
+  fusion.udn = renderer.udn; // paired: a search for it takes its first answer
+  const alarm = silenceable(fusion, sound);
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const mark = stereo.received.length;
+  stereo.setPower(false);
+  const shows = () => renderer.plays().filter((p) => p.title === 'Silenced until 14:05');
+  await until(() => shows().length > 0, 'played');
+  const playedAt = Date.now();
+  await until(() => lines.some((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')), 'shown');
+  assert.ok(Date.now() - playedAt < 2000, 'not confirmMs later');
+  assert.ok(stereo.played.filter((p) => p.title === 'Silenced until 14:05').every((p) => p.titled && p.picture), 'titled, with its picture, every time');
+  assert.notEqual(shows().at(-1).port, shows()[0].port, 'counted on the next port');
+  assert.ok(lines.includes('Fusion: the stereo does not show "Silenced until 14:05" playing; showing it again in 0.0 s'));
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name === 'setPower'), [['setPower', { on: true }]], 'woken');
+  assert.deepEqual([alarm.state, stereo.track.title, stereo.track.playing], ['quiet', 'Silenced until 14:05', true]);
+  await alarm.stop();
+});
+
+test('during a silence, what is done at the stereo left as it is until the next title: a mute, another source, another track, standby', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t);
+  const heard = fusion.network.stereo(stereo.serial);
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:00' });
+  const left = (why) => lines.filter((line) => line === `Fusion: ${why}: left as it is, until the next title`).length;
+  const steps = [
+    // why, what is done at the stereo, and what is done there before the next title, if anything
+    ['the stereo was muted', () => {
+      stereo.mute = true;
+      stereo.report('mute');
+    }, () => {
+      stereo.mute = false;
+      stereo.report('mute');
+    }],
+    ['another source took over', () => stereo.takeOver(AUX), () => stereo.setSource(UPNP)],
+    ['another track took over', () => {
+      stereo.track.title = 'Another track';
+      stereo.report('title');
+    }],
+    ['the stereo is in standby', () => stereo.setPower(false)],
+  ];
+  for (const [i, [why, act, undo]] of steps.entries()) {
+    const title = `Silenced until 14:0${i}`;
+    await until(() => lines.some((line) => line.startsWith(`Fusion: "${title}" shown `)), `"${title}" shown`);
+    const plays = renderer.plays().length;
+    act();
+    await until(() => left(why) === 1, why);
+    await sleep(FAST.stallMs + 100);
+    assert.equal(renderer.plays().length, plays, `${why}: not shown again`);
+    if (undo) {
+      undo();
+      await until(() => heard.mute === stereo.mute && heard.source === stereo.source, `${why}: undone, as the alarm hears`);
+    }
+    alarm.quiet(`Silenced until 14:0${i + 1}`);
+  }
+  await until(() => left('the stereo is in standby') === 2, 'the next title: left in standby');
+  assert.deepEqual(stereo.commands().filter(([name]) => name === 'setPower' || name === 'setMute'), [], 'never woken, nor unmuted');
+  assert.deepEqual([stereo.power, alarm.state], [false, 'quiet']);
+  await alarm.stop();
+});
+
+test('the silent track dropped during a silence, as its player ends it or it stalls: shown again at once, avoiding the port that failed', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t);
+  fusion.udn = renderer.udn; // paired: a search for it takes its first answer
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
+  const shows = () => lines.filter((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')).length;
+  await until(() => shows() === 1, 'shown');
+  const [first] = renderer.plays();
+  await renderer.restart({ lingerMs: 5000 }); // its player on a new port, the old one still answering
+  stereo.endTrack();
+  await until(() => shows() === 2, 'shown again');
+  assert.ok(lines.includes('Fusion: the silent track ended: showing "Silenced until 14:05" again'));
+  assert.notEqual(renderer.plays()[1].port, first.port, 'not on the port that failed');
+  stereo.freeze();
+  await until(() => shows() === 3, 'shown again');
+  assert.ok(lines.includes('Fusion: the silent track stopped playing: showing "Silenced until 14:05" again'));
+  assert.equal(alarm.state, 'quiet');
+  await alarm.stop();
+});
+
+test('a stereo that shows no picture: the title shown again for it, 3 tries in all, then counted without it, and kept', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { pictures: false } });
+  const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
+  await until(() => lines.some((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')), 'shown');
+  assert.ok(lines.some((line) => /^Fusion: "Silenced until 14:05" shown \d+\.\d s after Play, with no picture in 3 tries$/.test(line)), 'logged');
+  assert.equal(lines.filter((line) => line.startsWith('Fusion: the stereo shows "Silenced until 14:05" without its picture; ')).length, 2);
+  assert.equal(renderer.plays().length, 3);
+  await sleep(FAST.confirmMs + FAST.stallMs);
+  assert.deepEqual([alarm.state, renderer.plays().length, stereo.track.playing], ['quiet', 3, true], 'then kept');
   await alarm.stop();
 });
 
