@@ -42,7 +42,7 @@ Anchor Alarm by Saillogger can sound its alarm on a Fusion stereo. The plugin re
 - The plugin finds the stereo on UDP ports 9630 and 9631, and controls it on TCP port 7931. It plays the alarm with UPnP, which finds the stereo's player on UDP port 1900, and the stereo fetches the sound from a port the plugin opens only while the alarm plays or is silenced.
 - With several Fusion stereos on the network, the alarm sounds on the one with the lowest serial number.
 - Muting the stereo or putting it in standby while the alarm plays on it silences the alarm for 5 minutes everywhere, as Silence in Anchor Alarm by Saillogger does. Turning the stereo down does not.
-- During a silence, the stereo stays on with no sound and shows "Silenced until 10:53pm", in the time zone of the phones. It does not go back to music until the alarm is over. If the alarm sounds again, so does the stereo.
+- During a silence, the stereo stays on with no sound and shows "Silenced until 10:53pm", in the time zone of the phones. A muted stereo is unmuted once it shows this, because its mute screen would cover it. Nothing is heard. If it is muted again, it stays muted. It does not go back to music until the alarm is over. If the alarm sounds again, so does the stereo.
 
 ## What it sends
 

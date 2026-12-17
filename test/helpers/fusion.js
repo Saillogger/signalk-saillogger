@@ -208,7 +208,9 @@ class FakeLan {
  * dropsWhileBooting, the settings sent to it then are lost too. A
  * renderer's Play makes it switch to UPnP and report the track: its title
  * (unless played untitled), then its progress, one second every tickMs,
- * until trackSeconds, when the track ends. Every command is kept in
+ * until trackSeconds, when the track ends; with titleOnSet, the title is
+ * reported as the renderer's SetAVTransportURI sets the track, and not as
+ * it plays. Every command is kept in
  * `received`; `drop(command)` true ignores one. `silent` lists kinds of
  * status it never sends, and `omit` the zones (0 to 3) it leaves out of
  * its volumes. `hidden` answers no probe;
@@ -220,11 +222,11 @@ class FakeStereo {
     lan = null, serial = '1234567890', name = 'Test Stereo', model = 'Test Model', ip = '127.0.0.1', power = true, mute = false,
     volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
     tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, heartbeatMs = 1000, silent = [],
-    onUpnp = null, bootMs = 0, dropsWhileBooting = false, hidden = false,
+    onUpnp = null, bootMs = 0, dropsWhileBooting = false, hidden = false, titleOnSet = false,
   } = {}) {
     Object.assign(this, {
       lan, serial, name, model, ip, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs, dropsWhileBooting,
-      hidden,
+      hidden, titleOnSet,
     });
     this.booting = false; // just turned on: for bootMs, it answers a status request with its power alone
     this.stalled = false;
@@ -428,6 +430,14 @@ class FakeStereo {
     }
   }
 
+  /** From a renderer's SetAVTransportURI, for a track with its title: with titleOnSet, the title reported at once. Whether it was. */
+  trackSet(title) {
+    if (!this.titleOnSet || !this.power) return false;
+    this.track.title = title;
+    this.report('title');
+    return true;
+  }
+
   /** From a renderer's Play. */
   play(title, { titled = true, stopAfter = null } = {}) {
     this._stopTicking();
@@ -439,7 +449,7 @@ class FakeStereo {
       this.source = UPNP;
       this.report('source');
       if (switched && this.onUpnp) this.onUpnp(this);
-      if (titled) this.report('title');
+      if (titled && !this.titleOnSet) this.report('title');
       this.report('media');
       this.report('progress');
       let ticks = 0;
@@ -451,7 +461,7 @@ class FakeStereo {
           return;
         }
         this.report('progress');
-        if (titled && ticks % 2 === 0) this.report('title');
+        if (titled && !this.titleOnSet && ticks % 2 === 0) this.report('title');
       }, this.tickMs);
     }, this.switchMs);
   }
@@ -753,6 +763,7 @@ class FakeRenderer {
       this.fetches.push({ method: 'HEAD', status: head ? head.status : 0, type, length: head ? Number(head.headers['content-length']) : null });
       if (!head || head.status !== 200 || type !== TYPES[record.uri.split('.').pop()]) return fault(402, 'Invalid Args');
       this.loaded = { uri: record.uri, title: record.title, untitled: entry.untitled };
+      if (this.stereo && !entry.untitled && this.stereo.trackSet(record.title)) await sleep(20); // answered once the title is reported
       return ok;
     }
     if (action === 'Play') {

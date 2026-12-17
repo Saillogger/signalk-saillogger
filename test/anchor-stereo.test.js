@@ -28,7 +28,7 @@ const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
 
 const FAST = {
   findMs: 400, probeMs: 60, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
-  restoreMs: 300, afterPlayMs: 100, relevelMs: 20, unconfirmedMs: 0,
+  restoreMs: 300, afterPlayMs: 100, relevelMs: 20, unconfirmedMs: 0, holdMs: 100,
 };
 const A = 'can0.receiver-a';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
@@ -147,7 +147,7 @@ test('an alarm sounding: the stereo, in standby, kept as it was before it is tur
   assert.equal(w.state().channels.stereo, 'ready');
 });
 
-test('the stereo muted once it confirmed the alarm: every incident sounding silenced, by the stereo; quiet, it shows until when, and nothing plays again', async (t) => {
+test('the stereo muted once it confirmed the alarm: every incident sounding silenced, by the stereo; quiet, it shows until when, unmuted once it does, and nothing plays again', async (t) => {
   const { stereo, renderer, w, drag, phase, file, time, alarms, lines } = await rig(t);
   drag();
   await until(() => phase() === 'audible', 'the alarm audible');
@@ -164,16 +164,16 @@ test('the stereo muted once it confirmed the alarm: every incident sounding sile
   assert.equal(w.state().channels.stereo, 'ready');
   assert.ok(lines.includes('Fusion: silenced at the stereo, muted'));
 
-  await until(() => stereo.track.title === title && stereo.track.playing, 'until when, shown');
+  await until(() => stereo.track.title === title && stereo.track.playing && stereo.mute === false, 'until when, shown, and unmuted');
   const set = renderer.actions.filter((a) => a.action === 'SetAVTransportURI').at(-1);
   assert.equal(set.title, title);
   assert.doesNotMatch(set.metadata, /upnp:artist|upnp:album/, 'the album from the track\'s own tag');
   assert.deepEqual(renderer.fetches.at(-1), { method: 'GET', status: 200, type: 'audio/mpeg', length: SILENT_BYTES }, 'the silent track');
-  assert.equal(stereo.mute, true, 'left muted');
-  assert.deepEqual(stereo.commands(mark).filter(([name]) => name !== 'requestStatus'), [], 'nothing set: no level, no mute');
+  assert.deepEqual(stereo.commands(mark).filter(([name]) => name !== 'requestStatus'), [['setMute', { on: false }]], 'unmuted, as its mute would hide it: no level');
+  assert.ok(lines.includes(`Fusion: the stereo reports "${title}": unmuted, as its mute would hide it`));
   await sleep(FAST.stallMs + FAST.confirmMs);
   assert.equal(renderer.plays().length, plays + 1, 'the silent track alone: nothing played again');
-  assert.equal(phase(), 'quiet');
+  assert.deepEqual([phase(), w.state().anchor.silenced, stereo.mute], ['quiet', true, false], 'still silenced, and unmuted');
   assert.equal(fs.readFileSync(file, 'utf8'), kept, 'what it was before the alarm, kept');
 });
 
@@ -320,14 +320,14 @@ test('a silence from Anchor Alarm by Saillogger: the stereo kept, quiet, showing
   assert.equal(fs.existsSync(file), false);
 });
 
-test('a silence from Anchor Alarm by Saillogger, the stereo\'s renderer not found again: the alarm\'s sound stopped all the same', async (t) => {
+test('a silence from Anchor Alarm by Saillogger, the stereo\'s renderer not found again: the alarm\'s sound stopped all the same, and the renderer looked for again', async (t) => {
   const { stereo, renderer, drag, phase, silenceAll, lines } = await rig(t);
   drag();
   await until(() => phase() === 'audible', 'the alarm audible');
   assert.equal(stereo.track.playing, true);
   renderer.broken = true; // its description fails: not found again
   silenceAll();
-  await until(() => lines.some((line) => /^Fusion: showing "Silenced until [^"]+": /.test(line)), 'not shown');
+  await until(() => lines.some((line) => /^Fusion: renderer [^;]+; looking again in /.test(line)), 'not found, and looked for again');
   assert.equal(stereo.track.playing, false, 'the alarm\'s sound stopped');
   assert.equal(phase(), 'quiet');
   assert.deepEqual(shown(renderer), []);
