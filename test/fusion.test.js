@@ -23,7 +23,7 @@ const { MediaServer, mimeType, localAddressFor } = require('../lib/fusion/media-
 const { controlledClock, sleep } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 
-const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
+const FAST = { findMs: 400, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80], restoreMs: 300, afterPlayMs: 100, relevelMs: 20 };
 const SOUND = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(4093, 0x55)]);
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
@@ -625,6 +625,39 @@ test('a stereo that is off: turned on, played again until it reports the attempt
   assert.equal(final.restored, true);
   assert.deepEqual(stereo.state, { power: false, mute: false, source: BT, volumes: [6, 3, 0, 1] });
   assert.deepEqual(app.commands().filter(([id]) => id === 'fusionSetPower'), [['fusionSetPower', { power: 1 }], ['fusionSetPower', { power: 2 }]]);
+});
+
+test('a stereo that is off and reports the rest only a while after it turns on: asked again until it does, and all of it put back', async (t) => {
+  // Longer than statusMs, shorter than wakeMs: as an MS-RA770, which takes about 6 s.
+  const { app, stereo, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 600 }, renderer: { on: false } });
+  const alarm = fusion.sound({ file: sound });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
+  assert.ok(levelCommands(app.commands()).length > 0);
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.deepEqual(final.unrestored, []);
+  assert.deepEqual(stereo.state, { power: false, mute: false, source: BT, volumes: [6, 3, 0, 1] });
+});
+
+test('a stereo it turned on that reports nothing more within wakeMs: the alarm plays all the same, and the stereo is turned off after', async (t) => {
+  const { stereo, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 60000 }, renderer: { on: false } });
+  const alarm = fusion.sound({ file: sound });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
+  const final = await alarm.stop();
+  assert.equal(stereo.power, false);
+  assert.ok(final.unrestored.includes('source'), 'what it never reported, named');
+});
+
+test('stopped while a stereo it turned on has yet to report the rest: turned off again, nothing played', async (t) => {
+  const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 60000 }, renderer: { on: false } });
+  const alarm = fusion.sound({ file: sound });
+  const sinceOn = () => stereo.received.slice(stereo.received.findIndex((c) => c.id === 'fusionSetPower'));
+  await until(() => stereo.power && sinceOn().filter((c) => c.id === 'fusionRequestStatus').length >= 3, 'asked again while it boots');
+  const final = await alarm.stop();
+  assert.equal(final.restored, true);
+  assert.equal(stereo.power, false);
+  assert.equal(renderer.plays().length, 0);
+  assert.deepEqual(stereo.received.filter((c) => c.id === 'fusionSetPower').map((c) => c.power), [1, 2]);
 });
 
 test('a FusionAlarm sounding again on a stereo changed and in standby since: what this alarm found put back, and standby again', async (t) => {

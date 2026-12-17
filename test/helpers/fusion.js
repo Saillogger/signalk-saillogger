@@ -135,9 +135,10 @@ class FakeStereo {
     address = 43, format = 4, name = 'Test Stereo', power = true, mute = false,
     volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
     tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, silent = [],
-    onUpnp = null,
+    onUpnp = null, bootMs = 0,
   } = {}) {
-    Object.assign(this, { app, address, format, name, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp });
+    Object.assign(this, { app, address, format, name, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs });
+    this.booting = false; // just turned on: for bootMs, it answers a status request with its power alone
     this.silent = new Set(silent);
     this.omit = new Set();
     this.drop = null;
@@ -248,9 +249,9 @@ class FakeStereo {
     }
   }
 
-  /** The answer to a status request: everything while on, the power state only in standby. */
+  /** The answer to a status request: everything while on, the power state only in standby or while booting. */
   dump() {
-    if (this.power) {
+    if (this.power && !this.booting) {
       for (const kind of ['name', 'source', 'mute', 'limits', 'volumes']) this.report(kind);
       if (this.source === UPNP) for (const kind of ['media', 'title', 'progress']) this.report(kind);
     }
@@ -262,6 +263,12 @@ class FakeStereo {
       this.power = on;
       if (on) {
         for (const r of this.renderers) r.powerOn();
+        if (this.bootMs > 0) {
+          this.booting = true;
+          this._later(() => {
+            this.booting = false;
+          }, this.bootMs);
+        }
       } else {
         this._stopTicking();
         this.track = { title: '', progress: 0, playing: false };
