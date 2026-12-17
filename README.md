@@ -32,6 +32,16 @@ While it is paired, the app opens sessions with the plugin on its watch port, **
 
 While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it only to Anchor Alarm by Saillogger when it connects, so that it can show where the boat has been. Unpairing or a restart forgets it.
 
+## Anchor alarm on a Fusion stereo
+
+Anchor Alarm by Saillogger can sound its alarm on a Fusion stereo. The plugin reaches the stereo over the boat's network:
+
+- The stereo must be on the same network as the Signal K server, over Wi-Fi or a cable. A guest network that keeps devices apart will not do. If the server is on several networks, as a GX with both Wi-Fi and a cable can be, the plugin looks for the stereo on each of them.
+- The stereo needs power, in standby at least. The plugin turns it on for the alarm, and puts it back as it was after. If the stereo does not answer then, the plugin puts it back once it answers again.
+- Nothing is needed on NMEA 2000.
+- The plugin finds the stereo on UDP ports 9630 and 9631, and controls it on TCP port 7931. It plays the alarm with UPnP, which finds the stereo's player on UDP port 1900, and the stereo fetches the sound from a port the plugin opens only while the alarm plays.
+- With several Fusion stereos on the network, the alarm sounds on the one with the lowest serial number.
+
 ## What it sends
 
 - **Telemetry, once a minute** while a GPS position arrives: the position, the highest speed over ground and the strongest apparent wind of the minute, with its angle, the course and heading, engine hours while an engine runs, the anchor watch if an anchor alarm plugin keeps one, and every reading you chose under **Settings › Sensors** on saillogger.com. A reading that did not arrive is left out, never sent as zero.
@@ -65,7 +75,8 @@ Your settings carry over. The Collector ID moves from the plugin's configuration
 
 - The status line in **Server › Plugin Config** says whether the plugin is paired and connected, how many samples are waiting, and what to do if Saillogger does not accept the Collector ID.
 - The pairing is kept in `link.json`, in the plugin's data directory, with the device key; only the plugin's own user can read it. If that file cannot be read, the status line says so, and the plugin sends nothing until it can be read; it stays paired. If the device key cannot be saved there, the status line says so too: the plugin logs as before, but the Anchor Alarm app cannot connect to it.
-- For the anchor alarm on a Fusion stereo, Signal K must be able to send on NMEA 2000: that is how the plugin turns the stereo on and up. On a Yacht Devices YDWG-02 connection, turn on **Act as N2K device** in the connection's settings in the Signal K admin; connections made before Signal K offered it have it off. Signal K then sends from an N2K address of its own, so if your displays use data it sends, check their source choices afterwards. Alarm check in Anchor Alarm by Saillogger tells you whether Signal K can send: for that, a check asks the devices on NMEA 2000 to announce themselves, once, or twice if none answers, and at most one check starts every 10 seconds.
+- If the stereo does not sound the alarm, check that it has power and is on the same network as the Signal K server (see above). With debug logging on for `signalk-saillogger`, the Signal K server log names each stereo the plugin finds, with its address.
+- Alarm check in Anchor Alarm by Saillogger tells you whether Signal K gets NMEA 2000 data. A check listens for 3 seconds and sends nothing, and at most one check starts every 10 seconds.
 - `GET /plugins/signalk-saillogger/status` on the Signal K server returns the plugin's state in detail (never the full Collector ID).
 - For the full picture, enable debug logging for `signalk-saillogger` in the Signal K server log.
 - [Support pages](https://saillogger.com/support/) and the [community forum](https://community.saillogger.com/).

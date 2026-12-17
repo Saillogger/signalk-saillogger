@@ -173,17 +173,23 @@ const LOOPBACK = Object.freeze({ name: 'test0', address: '127.0.0.1', family: 'I
 // The mDNS responder's probes and announcements, quicker than they are.
 const MDNS_TIMING = Object.freeze({ probeWaitMs: 0, probeIntervalMs: 5, announceIntervalMs: 5, closeWaitMs: 100 });
 
+// Where the stereo controller looks for stereos in a test that gives none: on loopback, where none answers, and
+// at no interface's broadcast address.
+const NO_STEREOS = Object.freeze({ bind: { address: '127.0.0.1', port: 0 }, target: { address: '127.0.0.1', port: 9 }, interfaces: () => [] });
+
 /**
  * Runtime options for a test: the local API and the watch port on
- * loopback, each on a port of its own, and the mDNS responder on a fake
- * socket.
+ * loopback, each on a port of its own, the mDNS responder on a fake
+ * socket, and the stereo looked for on loopback only.
  */
-function testRuntime({ env = {}, localApi = {}, mdns = {}, watchPort = {}, ...rest } = {}) {
+function testRuntime({ env = {}, localApi = {}, mdns = {}, watchPort = {}, stereo = {}, ...rest } = {}) {
+  const fusion = stereo.fusion || {};
   return {
     env,
     localApi: { port: 0, addresses: () => [LOOPBACK], hostName: 'testhost', ...localApi },
     mdns: { createSocket: () => new FakeSocket(), addresses: () => [LOOPBACK], timing: MDNS_TIMING, ...mdns },
     watchPort: { port: 0, addresses: () => [LOOPBACK], ...watchPort },
+    stereo: { ...stereo, fusion: { ...fusion, network: { ...NO_STEREOS, ...(fusion.network || {}) } } },
     ...rest,
   };
 }
