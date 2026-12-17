@@ -109,10 +109,11 @@ async function ask(c, message) {
 
 const brief = (line) => [line.type, line.action || line.status || null];
 
-/** An app session of `who`'s, its first state taken. */
+/** An app session of `who`'s, its first state and the track taken. */
 async function openApp(plugin, who) {
   const c = await plugin.open(who);
   assert.equal((await c.next()).type, 'state');
+  assert.equal((await c.next()).type, 'track');
   return c;
 }
 
@@ -149,6 +150,7 @@ test('the state again when it changes, looked at each tick, on every app session
     for (const c of [owner, crew]) check(await c.next());
   };
   await both((state) => assert.equal(state.type, 'state'));
+  await both((track) => assert.equal(track.type, 'track'));
   second();
   await sleep(100);
   assert.deepEqual([owner.lines.length, crew.lines.length], [owner.read, crew.read], 'nothing changed: nothing sent');
@@ -184,6 +186,40 @@ test('the state every second while it gives the boat\'s position, changed or not
   }
 });
 
+test('an app session: the state after its welcome, then the track, the oldest point first, and never again; an extension: no track', async (t) => {
+  const plugin = await startPlugin(t, { watchPort: { timing: { pingMs: 60 } } });
+  const { open, second, advance } = plugin;
+  second({ lat: 12.345678949, lon: -45.678912351 });
+  advance(9000);
+  second({ lat: 12.345778951, lon: -45.678812349 });
+  advance(2500);
+  const owner = await open(OWNER);
+  assert.equal((await owner.next()).type, 'state');
+  assert.deepEqual(await owner.next(), { type: 'track', points: [[12, 12.3456789, -45.6789124], [2, 12.345779, -45.6788123]] },
+    'ages in whole seconds, positions to 7 decimals');
+  for (let i = 0; i < 12; i++) second(EQUATOR);
+  const crew = await open(CREW);
+  assert.equal((await crew.next()).type, 'state');
+  assert.equal((await crew.next()).points.length, 3, 'on a session of its own, with the point since');
+  await sync(owner);
+  assert.equal(owner.lines.filter((line) => line.type === 'track').length, 1, 'once on a session');
+  const extension = await open(OWNER, { extension: true });
+  await until(() => extension.lines.some((line) => line.type === 'ping'), 'a ping');
+  assert.ok(extension.lines.every((line) => line.type !== 'track'), 'none on an extension');
+});
+
+test('a day of the track, 8,640 points, goes whole on one line, under the 1 MiB the app takes', async (t) => {
+  const plugin = await startPlugin(t);
+  for (let i = 0; i < 8640; i++) {
+    plugin.advance(9000);
+    plugin.second(at(EQUATOR, i % 100, (3 * Math.PI) / 4));
+  }
+  const owner = await openApp(plugin, OWNER);
+  const track = owner.lines.find((line) => line.type === 'track');
+  assert.deepEqual([track.points.length, track.points[0][0], track.points.at(-1)[0]], [8640, 86390, 0]);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(track)}\n`) < 1024 * 1024);
+});
+
 test('a command applied: its alarms, then the state on every app session, then its result; refused: its result alone', async (t) => {
   const plugin = await startPlugin(t);
   const { open, second } = plugin;
@@ -191,7 +227,7 @@ test('a command applied: its alarms, then the state on every app session, then i
   const crew = await open(CREW);
   const extension = await open(OWNER, { extension: true });
   assert.deepEqual(await ask(owner, { id: 'c0', ...DROP, radius: 5 }), { type: 'result', id: 'c0', status: 'refused', reason: 'out_of_range' });
-  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['result', 'refused']], 'refused: no state');
+  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['track', null], ['result', 'refused']], 'refused: no state');
 
   second(EQUATOR);
   await sync(owner);

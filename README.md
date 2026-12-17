@@ -30,6 +30,8 @@ The plugin answers the Anchor Alarm app on port **27853**, in plain HTTP, on the
 
 While it is paired, the app opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the app which. Only the phones Saillogger lists for the boat can open a session.
 
+While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it only to Anchor Alarm by Saillogger when it connects, so that it can show where the boat has been. Unpairing or a restart forgets it.
+
 ## What it sends
 
 - **Telemetry, once a minute** while a GPS position arrives: the position, the highest speed over ground and the strongest apparent wind of the minute, with its angle, the course and heading, engine hours while an engine runs, the anchor watch if an anchor alarm plugin keeps one, and every reading you chose under **Settings › Sensors** on saillogger.com. A reading that did not arrive is left out, never sent as zero.
