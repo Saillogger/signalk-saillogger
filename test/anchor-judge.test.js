@@ -136,6 +136,51 @@ test('a move or a new radius during the dwell starts it again; a move starts the
   assert.ok(Math.abs(move.judge.furthest - 45) < 1e-6);
 });
 
+test('a new radius with the boat within it ends a drag at once, with no margin: silenced, it ends; sounding, it clears and sounds on', () => {
+  const silenced = setup({ radius: 30 });
+  silenced.run(1, 13, 50); // raised at 13
+  silenced.judge.silence(13000, [{ id: 'I1' }]);
+  assert.deepEqual(silenced.judge.adjust(14000, { radius: 45 }), [], 'still outside the new circle');
+  assert.equal(silenced.judge.state(), 'dragging');
+  // 2 m inside: short of the margin a boat coming back by itself needs.
+  const ended = silenced.judge.adjust(15000, { radius: 52 });
+  assert.deepEqual(ended.map((e) => [e.action, e.incident, e.reason]), [['ended', 'I1', 'cleared']]);
+  assert.equal(silenced.judge.state(), 'holding');
+  assert.equal(silenced.judge.sounding(), false);
+  assert.deepEqual(brief(silenced.run(16, 30, 60)), [[27, 'raised', 'I2', 1]], 'outside the new circle: a new alarm 10 s on');
+
+  const sounding = setup({ radius: 30 });
+  sounding.run(1, 13, 50);
+  const cleared = sounding.judge.adjust(14000, { radius: 52 });
+  assert.deepEqual(cleared.map((e) => [e.action, e.incident]), [['cleared', 'I1']]);
+  assert.equal(sounding.judge.state(), 'holding');
+  assert.equal(sounding.judge.sounding(), true, 'it sounds on until silenced');
+});
+
+test('an anchor move with the boat within the circle from the new anchor ends a drag at once; with the position lost, nothing ends', () => {
+  const moved = setup({ radius: 30 });
+  moved.run(1, 13, 50);
+  moved.judge.silence(13000, [{ id: 'I1' }]);
+  const ended = moved.judge.adjust(14000, { anchor: at(EQUATOR, 25) });
+  assert.deepEqual(ended.map((e) => [e.action, e.incident, e.reason]), [['ended', 'I1', 'cleared']]);
+  assert.equal(moved.judge.state(), 'holding');
+
+  const lost = setup({ radius: 30 });
+  lost.run(1, 13, 50);
+  lost.run(14, 73, null);
+  assert.equal(lost.judge.state(), 'position_lost');
+  assert.deepEqual(lost.judge.adjust(74000, { radius: 100 }), []);
+  assert.deepEqual(lost.judge.incidents(74000).map((i) => [i.kind, i.condition]), [['drag', true], ['position_lost', true]]);
+
+  // The last median 60 s old, before the tick that finds the position lost.
+  const stale = setup({ radius: 30 });
+  stale.run(1, 13, 50);
+  stale.run(14, 72, null);
+  assert.equal(stale.judge.state(), 'dragging');
+  assert.deepEqual(stale.judge.adjust(73000, { radius: 100 }), []);
+  assert.equal(stale.judge.state(), 'dragging');
+});
+
 test('the furthest is the largest median, kept through a new radius', () => {
   const { run, tick, judge } = setup({ radius: 30 });
   run(1, 3, 20);
@@ -152,7 +197,7 @@ test('a silenced drag sounds again only when its silence runs out, however far t
   const [silenced] = judge.silence(13000, [{ id: 'I1' }], { member: 'M' });
   assert.equal(silenced.action, 'silenced');
   judge.adjust(14000, { anchor: at(EQUATOR, 10) });
-  judge.adjust(14000, { radius: 40 });
+  judge.adjust(14000, { radius: 35 });
   assert.deepEqual(run(14, 312, 500, { from: EQUATOR }), [], '490 m from the new anchor, with a move and a new radius: still silent');
   assert.deepEqual(brief(run(313, 313, 500, { from: EQUATOR })), [[313, 'resounded', 'I1', 2]], 'five minutes after the silence');
 });
