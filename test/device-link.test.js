@@ -149,7 +149,7 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
   const mock = await saillogger(t);
   const dir = tmpdir(t);
   const { app, runtime, port } = await startPlugin(t, { mock, dir });
-  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
+  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
   assert.equal(app.errors.length, 0);
   const info = await localGet(port, INFO);
   assert.equal(info.status, 200);
@@ -419,7 +419,7 @@ test('"Unpair from Saillogger" in the settings: the pairing, the boat\'s data an
     assert.equal(runtime.parts, null);
     assert.ok(app.debugLines.includes('unpaired from the settings: Collector ID …234X'), source);
     assert.ok(app.debugLines.includes('removed the data of the ended pairing'), source);
-    assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
+    assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
     assert.deepEqual(app.errors, []);
     assert.equal((await localGet(port, INFO)).body.paired, false);
     const read = await localGet(port, PAIRING);
@@ -647,7 +647,7 @@ test('ticked on a plugin that is not paired, the box is cleared and what was lef
   assert.ok(app.debugLines.includes('removed the data of earlier pairings'));
   assert.ok(app.debugLines.includes('"Unpair from Saillogger" is cleared from the settings: the plugin is not paired'));
   assert.equal(app.debugLines.some((line) => /unpaired/.test(line)), false);
-  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\./);
+  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
   assert.equal(runtime.unpairError, null);
   assert.equal((await localGet(port, PAIRING)).status, 200);
 });
@@ -708,7 +708,7 @@ test('the local API\'s port held by another program is an error, until it is fre
     mock, dir: tmpdir(t), localApi: { port, timing: { recheckMs: 50 } }, waitForApi: false,
   });
   await until(() => app.line.error, 'the error');
-  assert.match(app.line.error, new RegExp(`^Not paired with Saillogger\\..* Port ${port} is in use by another program, so the Anchor Alarm app cannot reach this device\\.`));
+  assert.match(app.line.error, new RegExp(`^Not paired with Saillogger\\..* Port ${port} is in use by another program, so the Anchor Alarm App cannot reach this device\\.`));
   await new Promise((resolve) => blocker.close(resolve));
   await until(() => runtime.localApi.status.listening.length === 1, 'the local API');
   await until(() => /^Not paired with Saillogger\./.test(status(app)), 'the error to clear');
@@ -1063,7 +1063,7 @@ test('a claim that cannot be written to disk does not pair: no session, no ack, 
   fs.mkdirSync(path.join(dir, `${LINK_FILE}.tmp`)); // link.json cannot be written
   await localGet(port, PAIRING);
   await until(() => runtime.window.isOpen === false && app.line.error, 'the claim');
-  assert.match(app.line.error, /^The pairing from the Anchor Alarm app could not be written to disk \(EISDIR\), so the plugin is not paired\./);
+  assert.match(app.line.error, /^The pairing from the Anchor Alarm App could not be written to disk \(EISDIR\), so the plugin is not paired\./);
   assert.ok(app.debugLines.includes('the pairing from the app could not be written to disk (EISDIR): not paired'));
   assert.equal(runtime.link, null);
   assert.equal(runtime.parts, null, 'no session');
@@ -1135,10 +1135,10 @@ test('the plugin announces itself on the boat\'s network, paired=0 until it is p
 
 test('an unpaired plugin that cannot announce itself says so on its status line; a paired one goes on without a note', async (t) => {
   const mock = await saillogger(t);
-  const note = 'The plugin cannot announce itself on the network, so the Anchor Alarm app cannot find it.';
+  const note = 'The plugin cannot announce itself on the network, so the Anchor Alarm App cannot find it.';
   const unpaired = await startPlugin(t, { mock, dir: tmpdir(t), mdns: { createSocket: () => new FakeSocket({ bindError: 'EADDRINUSE' }) } });
   await until(() => status(unpaired.app).includes(note), 'the note');
-  assert.match(status(unpaired.app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm app on the boat's network\. The plugin cannot/);
+  assert.match(status(unpaired.app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\. The plugin cannot/);
   assert.deepEqual(unpaired.app.errors, []);
   assert.equal(unpaired.runtime.snapshot().mdns.error, 'EADDRINUSE');
   assert.equal((await localGet(unpaired.port, INFO)).status, 200, 'the local API answers all the same');
@@ -1224,7 +1224,7 @@ test('a configuration naming no device key of the plugin\'s has it registered; o
   plugin = await startPlugin(t, { mock, dir });
   await until(() => readLink(dir).device.refused === true, 'the key refused, saved');
   assert.equal(sent(mock, '/device-key').length, 1);
-  assert.ok(plugin.app.debugLines.includes('device key: Saillogger refused it (HTTP 409), so it is not offered again; pair the plugin again from the Anchor Alarm app'));
+  assert.ok(plugin.app.debugLines.includes('device key: Saillogger refused it (HTTP 409), so it is not offered again; pair the plugin again from the Anchor Alarm App'));
   assert.deepEqual(plugin.runtime.snapshot().pairing.deviceKey, { id: plugin.runtime.deviceKey.id, refused: true, acknowledging: false, registering: false });
   await plugin.runtime.stop();
   mock.requests.length = 0;
@@ -1491,7 +1491,7 @@ test('a device key that cannot be saved: the plugin reports on without the watch
   assert.equal(runtime.parts.watchPort, null);
   const info = (await localGet(port, INFO)).body;
   assert.deepEqual([info.paired, info.watch, info.watchError], [true, undefined, 'save_failed']);
-  await until(() => status(app).endsWith(' The device key could not be saved (EISDIR), so the Anchor Alarm app cannot connect to this device.'), 'the note');
+  await until(() => status(app).endsWith(' The device key could not be saved (EISDIR), so the Anchor Alarm App cannot connect to this device.'), 'the note');
   await until(() => announcedTxt(socket).length > 0, 'the announcement');
   assert.ok(announcedTxt(socket).every((txt) => txt.endsWith('paired=1 dev=plugin')), 'no watch port announced');
   assert.deepEqual(sent(mock, '/device-key'), []);
@@ -1534,7 +1534,7 @@ test('a device key that cannot be made for a first pairing: the claim is not kep
   const { app, runtime, port } = await startPlugin(t, { mock, dir, makeKey: () => { throw new Error('no key here'); } });
   await localGet(port, PAIRING);
   await until(() => runtime.window.isOpen === false && app.line.error, 'the claim');
-  assert.match(app.line.error, /^The pairing from the Anchor Alarm app could not be written to disk \(no key here\), so the plugin is not paired\./);
+  assert.match(app.line.error, /^The pairing from the Anchor Alarm App could not be written to disk \(no key here\), so the plugin is not paired\./);
   assert.equal(runtime.link, null);
   assert.equal(runtime.parts, null, 'no session');
   assert.equal(fs.existsSync(path.join(dir, LINK_FILE)), false);
