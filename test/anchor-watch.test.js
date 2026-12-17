@@ -657,6 +657,48 @@ test('the boat: her latest usable fix, kept through fixes that do not qualify un
   assert.deepEqual(w.state().boat, {}, 'over a minute old: left out');
 });
 
+test('the track: a point each 10 s from a 1 Hz GPS, with or without a watch on; never the same fix twice; none without a usable fix', (t) => {
+  const { w, time, second, seconds } = newWatch(t);
+  const ages = () => w.trackMessage().points.map(([age]) => age);
+  assert.deepEqual(w.trackMessage(), { type: 'track', points: [] });
+  for (let s = 0; s <= 30; s++) second(at(EQUATOR, s));
+  assert.deepEqual(ages(), [30, 20, 10, 0], 'the fixes at 0, 10, 20 and 30 s');
+  seconds(25);
+  assert.deepEqual(ages(), [55, 45, 35, 25], 'the GPS silent: its last fix not taken again');
+  for (let s = 0; s < 25; s++) {
+    time.advance(1000);
+    w.onDelta(n2kFix(A, at(EQUATOR, 5), { method: 'no GPS' }));
+    w.tick();
+  }
+  assert.deepEqual(ages(), [80, 70, 60, 50], 'fixes that do not qualify: none taken');
+  second(at(EQUATOR, 5));
+  assert.deepEqual(ages(), [81, 71, 61, 51, 0], 'a usable fix again: taken at once');
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  seconds(10, at(EQUATOR, 5));
+  assert.deepEqual(ages(), [91, 81, 71, 61, 10, 0], 'with a watch on');
+});
+
+test('the track: the points of the last 24 hours, 8,640 at most, the oldest dropped first', (t) => {
+  const { w, time, second } = newWatch(t);
+  const ages = () => w.trackMessage().points.map(([age]) => age);
+  for (let i = 0; i < 8646; i++) {
+    time.advance(9000);
+    second(EQUATOR);
+  }
+  let points = ages();
+  assert.deepEqual([points.length, points[0], points.at(-1)], [8640, 86390, 0], 'a fix each 10 s for a day and a minute: the last day\'s');
+  time.advance(3600 * 1000);
+  points = ages();
+  assert.deepEqual([points.length, points[0], points.at(-1)], [8280, 86390, 3600], 'an hour without GPS: the points a day old dropped');
+  time.advance(82799999);
+  assert.deepEqual(ages(), [86399], 'the newest, a millisecond short of a day');
+  time.advance(1);
+  w.tick();
+  assert.deepEqual(ages(), [], 'a day old: dropped, and its fix not taken again');
+  second(EQUATOR);
+  assert.deepEqual(ages(), [0]);
+});
+
 test('listeners that throw: the stereo still told, the other listeners still called, and nothing thrown out of a tick or a command', (t) => {
   const stereo = recordingStereo();
   const { w, until, debug } = newWatch(t, { stereo });
