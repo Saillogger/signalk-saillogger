@@ -527,7 +527,7 @@ test('any 409 refuses the key for good, pairing_required as much as key_register
   assert.deepEqual(timesOf(client), [0]);
   assert.deepEqual(outcomes, ['refused']);
   assert.equal(registration.running, false);
-  assert.deepEqual(lines, ['device key: Saillogger refused it (HTTP 409), so it is not offered again; pair the plugin again from the Anchor Alarm app']);
+  assert.deepEqual(lines, ['device key: Saillogger refused it (HTTP 409), so it is not offered again; pair the plugin again from the Anchor Alarm App']);
 });
 
 test('a 409 without Saillogger\'s error, such as a proxy\'s, is tried again', async (t) => {
