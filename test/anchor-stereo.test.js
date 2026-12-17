@@ -187,8 +187,8 @@ test('the stereo put in standby once it confirmed the alarm: silenced by the ste
   await until(() => w.state().anchor.silenced, 'silenced');
   assert.deepEqual(w.state().anchor.incidents[0].silence, { left: 300, name: 'Stereo' });
   assert.ok(lines.includes('Fusion: silenced at the stereo, put in standby'));
-  await until(() => shown(renderer).length === 1, 'until when, shown', 10000);
-  assert.deepEqual(shown(renderer), [title]);
+  await until(() => lines.some((line) => line.startsWith(`Fusion: "${title}" shown `)), 'until when, shown', 10000);
+  assert.deepEqual([...new Set(shown(renderer))], [title], 'its player woken: shown again until it counts');
   assert.deepEqual(powerSent(stereo), ['on'], 'woken');
   assert.equal(stereo.power, true);
   assert.equal(phase(), 'quiet');
@@ -327,7 +327,7 @@ test('a silence from Anchor Alarm by Saillogger, the stereo\'s renderer not foun
   assert.equal(stereo.track.playing, true);
   renderer.broken = true; // its description fails: not found again
   silenceAll();
-  await until(() => lines.some((line) => /^Fusion: renderer [^;]+; looking again in /.test(line)), 'not found, and looked for again');
+  await until(() => lines.some((line) => /^Fusion: renderer [^;]+; showing it again in /.test(line)), 'not found, and looked for again');
   assert.equal(stereo.track.playing, false, 'the alarm\'s sound stopped');
   assert.equal(phase(), 'quiet');
   assert.deepEqual(shown(renderer), []);
@@ -443,8 +443,7 @@ test('the phones\' clock during a silence: shown again in their time zone and on
   stereo.setPower(false);
   await sleep(100);
   controller.setPhoneClock({ hour12: false });
-  const tokyo24 = silencedTitle(end, { timeZone: 'Asia/Tokyo', hour12: false });
-  await until(() => lines.includes(`Fusion: the stereo is in standby: "${tokyo24}" not shown`), 'left in standby');
+  await until(() => lines.includes('Fusion: the stereo is in standby: left as it is, until the next title'), 'left in standby');
   assert.deepEqual(powerSent(stereo), [], 'not woken');
   assert.equal(shown(renderer).length, 3);
 });
