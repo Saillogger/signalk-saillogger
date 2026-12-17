@@ -210,7 +210,7 @@ test('settings: the stereo\'s on, volume or both, other members ignored', () => 
   assert.deepEqual(plan({ type: 'settings', settings: { stereo: { on: false } } }, ctx), { reason: 'invalid' });
 });
 
-test('a test: its channel; busy while an alarm sounds, of the stereo also while another runs; the stereo\'s word when it cannot play', () => {
+test('a test: its channel; busy while an alarm sounds, of the stereo also while another runs or one is silenced; the stereo\'s word when it cannot play', () => {
   const ctx = context({ watch: WATCH });
   for (const channel of [undefined, 'plotter', 'Phone', 7]) {
     assert.deepEqual(plan({ type: 'test', channel }, ctx), { reason: 'invalid' }, String(channel));
@@ -228,6 +228,7 @@ test('a test: its channel; busy while an alarm sounds, of the stereo also while 
   assert.deepEqual(plan({ type: 'test', channel: 'stereo' }, ctx), { reason: 'busy' });
   ctx.judge.silence(ctx.now + 71000, [{ id: 'I1' }]);
   assert.deepEqual(plan({ type: 'test', channel: 'phone' }, ctx), { type: 'test', channel: 'phone' }, 'silenced, nothing sounds');
+  assert.deepEqual(plan({ type: 'test', channel: 'stereo' }, ctx), { reason: 'busy' }, 'silenced: the stereo shows it');
 });
 
 test('anything else is unsupported', () => {

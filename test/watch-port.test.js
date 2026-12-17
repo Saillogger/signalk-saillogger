@@ -85,6 +85,31 @@ test('a phone her list has opens a session: hello, the device\'s hello with a fr
   assert.notEqual((await other.next()).nonce, hello.nonce, 'a fresh nonce for each connection');
 });
 
+test('a phone\'s clock, from its auth and each phone message, handed on as it is sent; nothing from an auth refused', async (t) => {
+  const clocks = [];
+  const { wp } = await startPort(t, { onClock: (clock) => clocks.push(clock) });
+  const c = await connect(wp.port);
+  c.send({ type: 'hello', protocols: [1] });
+  const hello = await c.next();
+  const proof = sign(OWNER.privateKey, proofMessage(Buffer.from(hello.nonce, 'base64url'), DEVICE.id));
+  c.send({
+    type: 'auth', keyId: OWNER.entry.keyId, proof, phone: 'Test Phone', alerts: true, extension: false, timeZone: 'Europe/Istanbul', hour12: false,
+  });
+  assert.equal((await c.next()).type, 'welcome');
+  assert.deepStrictEqual(clocks, [{ timeZone: 'Europe/Istanbul', hour12: false }]);
+  c.send({ type: 'phone', phone: 'Test Phone', alerts: true, timeZone: 'America/New_York', hour12: true });
+  c.send({ type: 'phone', phone: 'Test Phone', alerts: false });
+  await until(() => clocks.length === 3, 'both phone messages');
+  assert.deepStrictEqual(clocks.slice(1), [{ timeZone: 'America/New_York', hour12: true }, { timeZone: undefined, hour12: undefined }]);
+
+  const other = await connect(wp.port);
+  other.send({ type: 'hello', protocols: [1] });
+  await other.next();
+  other.send({ type: 'auth', keyId: OWNER.entry.keyId, proof: 'x', phone: 'x', alerts: true, extension: false, timeZone: 'Asia/Tokyo' });
+  assert.deepStrictEqual(await other.next(), { type: 'refused', reason: 'unauthorized' });
+  assert.equal(clocks.length, 3);
+});
+
 test('TLS 1.3 only, with the device key\'s certificate', async (t) => {
   const { wp } = await startPort(t);
   const c = await connect(wp.port);

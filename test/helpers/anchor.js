@@ -52,18 +52,25 @@ function positionOnly(source, position) {
 }
 
 /**
- * A stereo for the watch that records what it is told, [['take', settings]
- * or ['putBack']], and says `playing` while taken (starting until the test
- * sets sounding), off as the settings have it, else ready.
+ * A stereo for the watch that records what it is told, [['take', settings],
+ * ['quiet', settings, until] or ['putBack']], and says `playing` while taken
+ * (starting until the test sets sounding), off as the settings have it,
+ * else ready. take()'s silencer is kept, as `silencer`.
  */
 function recordingStereo() {
   return {
     calls: [],
     playing: 'starting',
     taken: false,
-    take(settings) {
+    silencer: null,
+    take(settings, silencer) {
       this.calls.push(['take', settings]);
       this.taken = settings.on;
+      this.silencer = silencer;
+    },
+    quiet(settings, until) {
+      this.calls.push(['quiet', settings, until]);
+      this.taken = false;
     },
     putBack() {
       this.calls.push(['putBack']);
