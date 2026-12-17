@@ -20,7 +20,7 @@ const {
 
 loopbackOnly();
 
-const { FusionAlarm, confirms, alarmLevels, BUILT_IN } = require('../lib/fusion/alarm');
+const { FusionAlarm, confirms, alarmLevels, BUILT_IN, TIMING: ALARM_TIMING } = require('../lib/fusion/alarm');
 const {
   FusionNetwork, Deframer, frame, parseAnnouncement, directedBroadcast, localInterfaces, PROBE, TIMING, MAX_PAYLOAD, MAX_ANNOUNCEMENT,
   MAX_STEREOS,
@@ -1264,6 +1264,40 @@ test('a stereo named in the configuration, in standby: found by its unit name, a
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.equal(stereo.power, false);
+});
+
+test('an alarm unconfirmed only once it has tried for a minute: a stereo waking from standby takes about 25 s', async (t) => {
+  // A renderer whose plays the stereo never reports.
+  const { clock, time } = controlledClock();
+  const { fusion, sound } = await rig(t, { renderer: { stereo: null }, alarm: { clock } });
+  const alarm = fusion.sound({ file: sound, volume: 12 });
+  await until(() => alarm.status().failures >= 1, 'a failed attempt');
+  assert.equal(ALARM_TIMING.unconfirmedMs, 60 * 1000);
+  assert.equal(alarm.status().unconfirmed, false, 'still to be confirmed');
+  time.advance(ALARM_TIMING.unconfirmedMs - 1);
+  assert.equal(alarm.status().unconfirmed, false);
+  time.advance(1);
+  assert.equal(alarm.status().unconfirmed, true);
+  await alarm.stop();
+});
+
+test('an alarm that loses a confirmed play counts its minute again from then', async (t) => {
+  const { clock, time } = controlledClock();
+  const { stereo, renderer, fusion, sound } = await rig(t, { alarm: { clock } });
+  const alarm = fusion.sound({ file: sound, volume: 12 });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const started = alarm.status().since;
+  time.advance(2 * ALARM_TIMING.unconfirmedMs);
+  renderer.stereo = null; // its plays from now on never reported
+  stereo.takeOver(AUX, { zone1: 3 });
+  await until(() => alarm.status().failures >= 1, 'a failed attempt after the loss');
+  assert.equal(alarm.status().since, started + 2 * ALARM_TIMING.unconfirmedMs, 'from the loss');
+  assert.equal(alarm.status().unconfirmed, false);
+  time.advance(ALARM_TIMING.unconfirmedMs - 1);
+  assert.equal(alarm.status().unconfirmed, false);
+  time.advance(1);
+  assert.equal(alarm.status().unconfirmed, true);
+  await alarm.stop();
 });
 
 test('another source taking the stereo: the alarm taken back with a new title and its volumes set again', async (t) => {

@@ -25,7 +25,7 @@ const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
 
 const FAST = {
   findMs: 400, probeMs: 60, statusMs: 300, powerOnMs: 1500, pollMs: 60, wakeMs: 1500, confirmMs: 700, stallMs: 400, retryMs: [40, 40, 80],
-  restoreMs: 300, afterPlayMs: 100, relevelMs: 20,
+  restoreMs: 300, afterPlayMs: 100, relevelMs: 20, unconfirmedMs: 0,
 };
 const A = 'can0.receiver-a';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
@@ -507,7 +507,7 @@ test('the stereo in the state: off as the settings have it; missing once none ha
   assert.equal(controller.word(), 'stereo_missing', 'silent since');
 });
 
-test('the stereo\'s word: starting until it confirms, then sounding; ready once put back; a failure\'s code while it tries again', (t) => {
+test('the stereo\'s word: starting until it confirms, then sounding; ready once put back; a failure\'s code once unconfirmed', (t) => {
   const controller = new StereoController({ app: {}, dataDir: tmpdir(t) });
   const alarm = { state: 'starting', failures: 0, stereo: null };
   controller._fusionAlarm = () => ({ network: { missing: () => false } });
@@ -520,9 +520,12 @@ test('the stereo\'s word: starting until it confirms, then sounding; ready once 
   assert.equal(word({ state: 'starting' }), 'starting');
   assert.equal(word({ state: 'playing' }), 'starting');
   assert.equal(word({ state: 'confirmed' }), 'sounding');
-  assert.equal(word({ state: 'retrying', failures: 1, stereo: { serial: SERIAL, name: 'Test Stereo' } }), 'play_unconfirmed');
-  assert.equal(word({ state: 'playing', failures: 2, stereo: null }), 'stereo_missing');
-  assert.equal(word({ state: 'retrying', failures: 0 }), 'starting');
+  const stereo = { serial: SERIAL, name: 'Test Stereo' };
+  assert.equal(word({ state: 'retrying', failures: 1, unconfirmed: false, stereo }), 'starting', 'still waking, as from standby');
+  assert.equal(word({ state: 'playing', failures: 2, unconfirmed: false, stereo: null }), 'starting');
+  assert.equal(word({ state: 'retrying', failures: 1, unconfirmed: true, stereo }), 'play_unconfirmed');
+  assert.equal(word({ state: 'playing', failures: 2, unconfirmed: true, stereo: null }), 'stereo_missing');
+  assert.equal(word({ state: 'retrying', failures: 0, unconfirmed: false }), 'starting');
   assert.equal(word({ state: 'stopping' }), 'ready', 'putting it back');
   assert.equal(word({ state: 'stopped' }), 'ready');
 });
