@@ -425,6 +425,29 @@ test('the watch port\'s pings carry the time, and while a watch is on, its last 
   assert.equal(sessionsWhenEnded, 1, 'the watch ended while the session was still open');
 });
 
+test('a phone\'s time zone and 12/24-hour setting, from its auth and its phone messages, reach the stereo', async (t) => {
+  const owner = phone({ role: 'owner', member: '7' });
+  const mock = await saillogger(t, {
+    'GET /configuration': { status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, anchorAlarm: { phones: [owner.entry] } } },
+  });
+  const dir = tmpdir(t);
+  writeLink(dir);
+  const { runtime } = startPlugin(t, { mock, dir });
+  const clocks = [];
+  const { stereo } = runtime;
+  const setPhoneClock = stereo.setPhoneClock.bind(stereo);
+  stereo.setPhoneClock = (clock) => {
+    clocks.push(clock);
+    setPhoneClock(clock);
+  };
+  await until(() => runtime.parts.watchPort.port !== null && runtime.parts.settings.current.anchorAlarm.phones.length === 1, 'the watch port, and her phones');
+  const c = await connect(runtime.parts.watchPort.port);
+  assert.equal((await handshake(c, owner, { deviceKeyId: runtime.deviceKey.id })).answer.type, 'welcome');
+  c.send({ type: 'phone', phone: 'Test Phone', alerts: true, timeZone: 'Asia/Tokyo', hour12: true });
+  await until(() => clocks.length === 2, 'the phone message');
+  assert.deepEqual(clocks, [{ timeZone: undefined, hour12: undefined }, { timeZone: 'Asia/Tokyo', hour12: true }]);
+});
+
 test('on a clock it does not trust, the watch port\'s pings still carry the watch\'s last check, counted on the same clock as their time', async (t) => {
   const owner = phone({ role: 'owner', member: '7' });
   const mock = await saillogger(t, {

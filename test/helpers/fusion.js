@@ -204,7 +204,8 @@ class FakeLan {
  * itself on its FakeLan, takes connections on a TCP port of its own,
  * applies the commands sent to it, and sends its status to every client,
  * and its power every heartbeatMs. A status request gets everything while
- * on, its power alone in standby or for bootMs after it turns on. A
+ * on, its power alone in standby or for bootMs after it turns on; with
+ * dropsWhileBooting, the settings sent to it then are lost too. A
  * renderer's Play makes it switch to UPnP and report the track: its title
  * (unless played untitled), then its progress, one second every tickMs,
  * until trackSeconds, when the track ends. Every command is kept in
@@ -219,10 +220,11 @@ class FakeStereo {
     lan = null, serial = '1234567890', name = 'Test Stereo', model = 'Test Model', ip = '127.0.0.1', power = true, mute = false,
     volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
     tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, heartbeatMs = 1000, silent = [],
-    onUpnp = null, bootMs = 0, hidden = false,
+    onUpnp = null, bootMs = 0, dropsWhileBooting = false, hidden = false,
   } = {}) {
     Object.assign(this, {
-      lan, serial, name, model, ip, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs, hidden,
+      lan, serial, name, model, ip, power, mute, source, tickMs, trackSeconds, replyMs, switchMs, unmuteOnVolume, onUpnp, bootMs, dropsWhileBooting,
+      hidden,
     });
     this.booting = false; // just turned on: for bootMs, it answers a status request with its power alone
     this.stalled = false;
@@ -306,21 +308,22 @@ class FakeStereo {
     this.received.push({ seq: nextSeq(), ...command });
     if (this.drop && this.drop(command)) return;
     this._later(() => {
+      const takes = this.power && !(this.booting && this.dropsWhileBooting); // its settings
       switch (command.name) {
         case 'requestStatus':
           this.dump(client);
           break;
         case 'setSource':
-          if (this.power) this.setSource(command.source);
+          if (takes) this.setSource(command.source);
           break;
         case 'setMute':
-          if (this.power) {
+          if (takes) {
             this.mute = command.on;
             this.report('mute');
           }
           break;
         case 'setZoneVolume':
-          if (this.power) {
+          if (takes) {
             this.volumes[command.zone] = Math.min(command.volume, this.limits[command.zone]);
             if (this.unmuteOnVolume && this.mute) {
               this.mute = false;
@@ -587,7 +590,9 @@ function fetch(url, method) {
  * GET, then has its stereo, if any, play it. Each start, restart or power-on
  * listens on a new port. In the power-on scenario, the first port plays
  * without a title and stops after three seconds of progress; coldMs later a
- * second port takes over, the first closing lingerMs after that.
+ * second port takes over, the first closing lingerMs after that. With
+ * lateMs, a power-on listens only that long after, on one port that plays
+ * with its title: a player slow to answer.
  * `faults` lists the actions that fault, `delays` delays an action's answer,
  * and `broken` makes its description fail.
  */
@@ -595,9 +600,9 @@ class FakeRenderer {
   constructor({
     stereo = null, ssdp, udn = 'uuid:00000000-0000-4000-8000-00000000f001', name = 'Test Stereo',
     manufacturer = 'Fusion Entertainment', serial = '1234567890', model = 'Test Model',
-    coldMs = 400, lingerMs = 800, on = true, delays = {},
+    coldMs = 400, lingerMs = 800, lateMs = 0, on = true, delays = {},
   } = {}) {
-    Object.assign(this, { stereo, udn, name, manufacturer, serial, model, coldMs, lingerMs, delays });
+    Object.assign(this, { stereo, udn, name, manufacturer, serial, model, coldMs, lingerMs, lateMs, delays });
     this.listeners = []; // { server, port, untitled }
     this.actions = []; // { seq, action, port, title, uri, metadata }
     this.fetches = []; // { method, status, type, length }
@@ -660,6 +665,10 @@ class FakeRenderer {
   }
 
   powerOn() {
+    if (this.lateMs) {
+      this._after(this.lateMs, () => this._listen(false));
+      return;
+    }
     this._listen(true).then((first) => {
       this._after(this.coldMs, () => {
         this._listen(false).then(() => this._after(this.lingerMs, () => this._close(first)));

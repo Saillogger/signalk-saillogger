@@ -39,8 +39,10 @@ Anchor Alarm by Saillogger can sound its alarm on a Fusion stereo. The plugin re
 - The stereo must be on the same network as the Signal K server, over Wi-Fi or a cable. A guest network that keeps devices apart will not do. If the server is on several networks, as a GX with both Wi-Fi and a cable can be, the plugin looks for the stereo on each of them.
 - The stereo needs power, in standby at least. The plugin turns it on for the alarm, and puts it back as it was after. If the stereo does not answer then, the plugin puts it back once it answers again.
 - Nothing is needed on NMEA 2000.
-- The plugin finds the stereo on UDP ports 9630 and 9631, and controls it on TCP port 7931. It plays the alarm with UPnP, which finds the stereo's player on UDP port 1900, and the stereo fetches the sound from a port the plugin opens only while the alarm plays.
+- The plugin finds the stereo on UDP ports 9630 and 9631, and controls it on TCP port 7931. It plays the alarm with UPnP, which finds the stereo's player on UDP port 1900, and the stereo fetches the sound from a port the plugin opens only while the alarm plays or is silenced.
 - With several Fusion stereos on the network, the alarm sounds on the one with the lowest serial number.
+- Muting the stereo or putting it in standby while the alarm plays on it silences the alarm for 5 minutes everywhere, as Silence in Anchor Alarm by Saillogger does. Turning the stereo down does not.
+- During a silence, the stereo stays on with no sound and shows "Silenced until 10:53pm", in the time zone of the phones. It does not go back to music until the alarm is over. If the alarm sounds again, so does the stereo.
 
 ## What it sends
 

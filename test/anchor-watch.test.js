@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { Watch, TEST_CONFIRM_MS, TEST_PLAY_MS } = require('../lib/anchor/watch');
+const { SILENCE_MS } = require('../lib/anchor/judge');
 const { GNSS_CURRENT_MS } = require('../lib/clock');
 const { controlledClock, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
@@ -346,9 +347,9 @@ test('a stop ends what sounds for its reason, restart unless unpaired, and puts 
   assert.deepEqual(again.alarms.map((a) => [a.action, a.reason]), [['raised', undefined], ['ended', 'restart']], 'restart, by default');
 });
 
-test('the stereo: taken when an alarm sounds and again with new settings, put back when silenced, taken again when the silence runs out', (t) => {
+test('the stereo: taken when an alarm sounds and again with new settings, quiet until the silence ends when silenced, taken again when it runs out', (t) => {
   const stereo = recordingStereo();
-  const { w, until, seconds, alarms } = newWatch(t, { stereo });
+  const { w, until, seconds, alarms, time } = newWatch(t, { stereo });
   w.execute({ id: 'd1', ...DROP }, WHO);
   w.execute({ id: 's0', type: 'settings', stereo: { volume: 16 } }, WHO);
   assert.deepEqual(stereo.calls, [], 'nothing sounds');
@@ -358,16 +359,47 @@ test('the stereo: taken when an alarm sounds and again with new settings, put ba
   assert.equal(stereo.calls.length, 1, 'told once while it sounds');
   w.execute({ id: 's1', type: 'settings', stereo: { volume: 20 } }, WHO);
   assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, volume: 20 }]);
+  const end = time.system + SILENCE_MS;
   w.execute({ id: 's2', type: 'silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, WHO);
-  assert.deepEqual(stereo.calls.at(-1), ['putBack']);
-  seconds(299, at(EQUATOR, 45));
-  assert.equal(stereo.calls.length, 3);
+  assert.deepEqual(stereo.calls.at(-1), ['quiet', { on: true, volume: 20 }, end], 'quiet until the silence ends, as a time of day');
+  assert.equal(w.state().channels.stereo, 'ready');
+  seconds(150, at(EQUATOR, 45));
+  w.execute({ id: 's3', type: 'settings', stereo: { volume: 18 } }, WHO);
+  assert.deepEqual(stereo.calls.at(-1), ['quiet', { on: true, volume: 18 }, end], 'told the settings again, the same end');
+  seconds(149, at(EQUATOR, 45));
+  assert.equal(stereo.calls.length, 4, 'told nothing more while silenced');
   seconds(1, at(EQUATOR, 45));
-  assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, volume: 20 }], 'the silence ran out');
-  assert.equal(stereo.calls.length, 4);
+  assert.deepEqual(stereo.calls.at(-1), ['take', { on: true, volume: 18 }], 'the silence ran out');
+  assert.equal(stereo.calls.length, 5);
   assert.equal(w.state().channels.stereo, 'starting');
   stereo.playing = 'sounding';
   assert.equal(w.state().channels.stereo, 'sounding');
+});
+
+test('the stereo muted or put in standby once it confirmed the alarm: its silencer silences every incident sounding, by the stereo; nothing, while nothing sounds', (t) => {
+  const stereo = recordingStereo();
+  const { w, until, seconds, alarms, time } = newWatch(t, { stereo });
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  seconds(61);
+  assert.deepEqual(w.state().anchor.incidents.map((i) => i.kind), ['drag', 'position_lost']);
+  const [drag, lost] = w.state().anchor.incidents;
+  w.execute({ id: 's1', type: 'silence', incidents: [{ id: lost.id, sounding: 1 }] }, WHO);
+  seconds(30);
+  const told = alarms.length;
+  const end = time.system + SILENCE_MS;
+  assert.equal(stereo.silencer(), true);
+  assert.deepEqual(alarms.slice(told).map((a) => [a.action, a.incident.id, a.incident.silence]), [['silenced', drag.id, { left: 300, name: 'Stereo' }]],
+    'the one sounding, by the stereo, with no member');
+  assert.deepEqual(w.state().anchor.incidents.map((i) => i.silence), [{ left: 300, name: 'Stereo' }, { left: 270, ...WHO }]);
+  assert.deepEqual(stereo.calls.at(-1), ['quiet', STEREO, end - 30000], 'until the first silence ends');
+  assert.equal(stereo.silencer(), false, 'nothing sounds now');
+  assert.equal(alarms.length, told + 1);
+  assert.deepEqual(w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO), refused('busy'), 'no test of the stereo while it shows a silence');
+  assert.deepEqual(w.execute({ id: 't2', type: 'test', channel: 'phone' }, WHO, { testPhone: () => true }), APPLIED, 'the phone\'s');
+  w.stop();
+  assert.equal(stereo.silencer(), false, 'stopped');
+  assert.deepEqual(stereo.calls.at(-1), ['putBack']);
 });
 
 test('the stereo\'s word in the state: off as the settings have it; a watch without one, or one that fails, cannot sound it', (t) => {
@@ -477,8 +509,23 @@ test('an alarm raised during a test of the stereo keeps the stereo: the test\'s 
   seconds(TEST_PLAY_MS / 1000 + 5, at(EQUATOR, 45));
   assert.deepEqual(stereo.calls, [['take', STEREO]], 'taken by the test, kept by the alarm');
   assert.equal(w.state().channels.stereo, 'sounding');
-  w.execute({ id: 's1', type: 'silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, WHO);
+  w.execute({ id: 's1', type: 'weigh', watchId: w.record.watchId }, WHO);
   assert.deepEqual(stereo.calls, [['take', STEREO], ['putBack']], 'put back once nothing sounds');
+});
+
+test('an alarm raised during a test of the stereo that has yet to confirm, then silenced: the test refused busy, the stereo quiet', (t) => {
+  const stereo = recordingStereo();
+  const { w, until, second, alarms, time } = newWatch(t, { stereo });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  const answers = [];
+  w.execute({ id: 't1', type: 'test', channel: 'stereo' }, WHO, { later: (a) => answers.push(a) });
+  until('dragging', at(EQUATOR, 45));
+  const end = time.system + SILENCE_MS;
+  w.execute({ id: 's1', type: 'silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, WHO);
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['quiet', STEREO, end]], 'quiet, though the test runs');
+  second(at(EQUATOR, 45));
+  assert.deepEqual(answers, [refused('busy')]);
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['quiet', STEREO, end]], 'still quiet');
 });
 
 test('an alarm raised during a test of the stereo that never confirms: the test refused, the stereo kept for the alarm', (t) => {
