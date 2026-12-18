@@ -2401,6 +2401,54 @@ test('a hold of the power button: the stereo muted, then in standby after a quic
   assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 });
 
+test('the stereo put in standby as the alarm plays, its player resuming its last track as it is woken: the alarm\'s sound no longer served, so not played again', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { renderer: { resumes: true } });
+  const alarm = silenceable(fusion, sound);
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const { title } = renderer.loaded;
+  const played = stereo.played.length;
+  stereo.setPower(false);
+  await until(() => renderer.resumed.some((r) => r.status !== null), 'its last track resumed as it is woken');
+  await until(() => lines.some((line) => line.startsWith('Fusion: "Silenced until 14:05" shown ')), 'shown');
+  assert.deepEqual(renderer.resumed, [{ title, status: 0 }], 'not served');
+  assert.ok(stereo.played.slice(played).every((p) => p.title === 'Silenced until 14:05'), 'not played again');
+  await alarm.stop();
+});
+
+test('a silence from the phones as an attempt wakes the stereo, whose player resumes its last track, the alarm\'s: that refused, so the alarm is not played again', async (t) => {
+  const { stereo, renderer, ssdp, fusion, sound, lines } = await rig(t, { stereo: { silent: ['title'] }, renderer: { resumes: true, lateMs: 60 } });
+  const alarm = fusion.sound({ file: sound });
+  await until(() => stereo.played.length === 1, 'played, not confirmed');
+  const { title } = renderer.loaded;
+  const searches = ssdp.searches.length;
+  stereo.setPower(false); // before it confirms: nothing silenced
+  await until(() => stereo.power && ssdp.searches.length > searches, 'woken again, its player looked for');
+  const played = stereo.played.length;
+  alarm.quiet('Silenced until 14:05');
+  await until(() => renderer.resumed.some((r) => r.status !== null), 'its last track resumed');
+  await until(() => renderer.plays().some((p) => p.title === 'Silenced until 14:05'), 'shown');
+  assert.deepEqual(renderer.resumed, [{ title, status: 403 }], 'refused');
+  assert.ok(lines.includes('Fusion: GET of the sound from 127.0.0.1 refused'));
+  assert.ok(stereo.played.slice(played).every((p) => p.title === 'Silenced until 14:05'), 'not played again');
+  await alarm.stop();
+});
+
+test('the alarm\'s sound refused as soon as the alarm is quiet, as an attempt goes on, and served again by the same server once it sounds again', async (t) => {
+  const { renderer, fusion, sound } = await rig(t);
+  renderer.delays.Play = 300;
+  const alarm = fusion.sound({ file: sound });
+  await until(() => renderer.plays().length === 1, 'its Play sent');
+  const { uri } = renderer.loaded;
+  alarm.quiet('Silenced until 14:05');
+  const refused = await get(uri);
+  assert.deepEqual([refused.status, refused.body.length], [403, 0], 'refused');
+  alarm.resume();
+  assert.equal((await get(uri)).status, 200, 'served again');
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.equal(renderer.loaded.uri, uri, 'by the same server');
+  await alarm.stop();
+});
+
 test('the stereo muted, then put in standby as the first show, which found it on, sets its track: left in standby', async (t) => {
   const { stereo, renderer, fusion, sound, lines } = await rig(t);
   const alarm = silenceable(fusion, sound);

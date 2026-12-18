@@ -243,6 +243,7 @@ class FakeStereo {
       hidden, titleOnSet, pictures,
     });
     this.booting = false; // just turned on: for bootMs, it answers a status request with its power alone
+    this.closed = false;
     this.stalled = false;
     this.silent = new Set(silent);
     this.omit = new Set();
@@ -529,6 +530,7 @@ class FakeStereo {
   }
 
   async close() {
+    this.closed = true;
     this._stopTicking();
     clearInterval(this._heartbeat);
     clearInterval(this._announcer);
@@ -621,7 +623,9 @@ function fetch(url, method) {
  * second port takes over, the first closing lingerMs after that. With
  * lateMs, a power-on listens only that long after, on one port that plays
  * with its title: a player slow to answer. With noPictureAfterWake, the
- * first track played after a power-on has no picture.
+ * first track played after a power-on has no picture. With resumes, as a
+ * power-on listens, it fetches its last track again, and plays it if that
+ * is served, as a stereo's player resumes what it played.
  * `faults` lists the actions that fault, `delays` delays an action's answer,
  * and `broken` makes its description fail.
  */
@@ -629,13 +633,14 @@ class FakeRenderer {
   constructor({
     stereo = null, ssdp, udn = 'uuid:00000000-0000-4000-8000-00000000f001', name = 'Test Stereo',
     manufacturer = 'Fusion Entertainment', serial = '1234567890', model = 'Test Model',
-    coldMs = 400, lingerMs = 800, lateMs = 0, on = true, delays = {}, coldTitled = false, noPictureAfterWake = false,
+    coldMs = 400, lingerMs = 800, lateMs = 0, on = true, delays = {}, coldTitled = false, noPictureAfterWake = false, resumes = false,
   } = {}) {
-    Object.assign(this, { stereo, udn, name, manufacturer, serial, model, coldMs, lingerMs, lateMs, delays, coldTitled, noPictureAfterWake });
+    Object.assign(this, { stereo, udn, name, manufacturer, serial, model, coldMs, lingerMs, lateMs, delays, coldTitled, noPictureAfterWake, resumes });
     this.listeners = []; // { server, port, cold }
     this._unpictured = false; // the next track played has no picture
     this.actions = []; // { seq, action, port, title, uri, metadata }
     this.fetches = []; // { method, status, type, length }
+    this.resumed = []; // with resumes: { title, status }, the status null until fetched, and 0 if it could not be
     this.faults = new Set();
     this.broken = false;
     this.playing = false;
@@ -697,13 +702,33 @@ class FakeRenderer {
   powerOn() {
     this._unpictured = this.noPictureAfterWake;
     if (this.lateMs) {
-      this._after(this.lateMs, () => this._listen(false));
+      this._after(this.lateMs, () => this._listen(false).then(() => this._resume()));
       return;
     }
     this._listen(true).then((first) => {
+      this._resume();
       this._after(this.coldMs, () => {
         this._listen(false).then(() => this._after(this.lingerMs, () => this._close(first)));
       });
+    });
+  }
+
+  /** With resumes: its last track fetched again, and played if that is served. */
+  _resume() {
+    const loaded = this.loaded;
+    if (!this.resumes || !loaded || this._closed) return;
+    const resumed = { title: loaded.title, status: null };
+    this.resumed.push(resumed);
+    // Nothing more once it or its stereo is closed, or another track is set: a ticker started then would outlive the test.
+    const done = () => this._closed || this.loaded !== loaded || (this.stereo !== null && this.stereo.closed);
+    fetch(loaded.uri, 'GET').then((got) => {
+      if (done()) return;
+      resumed.status = got.status;
+      if (got.status !== 200 || !this.stereo || !this.stereo.power) return;
+      this.playing = true;
+      this.stereo.play(loaded.title);
+    }, () => {
+      if (!done()) resumed.status = 0;
     });
   }
 
