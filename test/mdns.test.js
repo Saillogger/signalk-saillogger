@@ -623,7 +623,7 @@ test('it follows the interfaces: a new one is joined and announced on, a changed
   h.setInterfaces([ETH0, WLAN0]);
   assert.deepEqual(await step(h, 57 * 1000), []);
   const added = await step(h, 3000 + 2000); // the look at 60 s, then probes and announcements
-  assert.deepEqual(h.socket.joins.map((j) => j.address), [ETH0.address, WLAN0.address]);
+  assert.deepEqual(h.socket.joins.map((j) => j.address), [ETH0.address, ETH0.address, WLAN0.address], 'eth0 checked, wlan0 joined');
   assert.equal(added.length, 5);
   assert.ok(added.every((s) => s.iface === WLAN0.address));
 
@@ -678,6 +678,111 @@ test('an address that changes on an interface is probed before it is announced; 
   assert.ok(sent.every((s) => s.iface === moved.address));
   assert.deepEqual(h.socket.drops, [{ group: '224.0.0.251', address: ETH0.address }]);
   assert.deepEqual([...h.socket.memberships], [`224.0.0.251 ${moved.address}`]);
+});
+
+test('an interface that is gone is left by its address on Linux, which frees its membership, but not on macOS, which drops another', async (t) => {
+  for (const [platform, drops] of [['linux', [WLAN0.address]], ['darwin', []]]) {
+    const h = responder(t, { interfaces: [ETH0, WLAN0], platform });
+    await announce(h);
+    h.setInterfaces([ETH0]);
+    assert.deepEqual(await step(h, 60 * 1000), [], `${platform}: nothing probed or announced again`);
+    assert.deepEqual(h.socket.drops.map((d) => d.address), drops, platform);
+    assert.ok(h.socket.memberships.has(`224.0.0.251 ${ETH0.address}`), platform);
+    assert.deepEqual(h.mdns.status.interfaces.map((i) => [i.name, i.state]), [['eth0', 'announced']], platform);
+  }
+});
+
+test('an address that changes is left by the old one on Linux, which matches it so even on a device replaced meanwhile; elsewhere by the new one', async (t) => {
+  const renewed = { ...ETH0, address: '192.168.77.11' };
+  for (const [platform, by] of [['linux', ETH0.address], ['darwin', renewed.address], ['win32', renewed.address]]) {
+    const h = responder(t, { platform });
+    await announce(h);
+    h.setInterfaces([renewed]);
+    assert.equal((await step(h, 60 * 1000)).length, 5, `${platform}: probed and announced again`);
+    assert.deepEqual(h.socket.drops.map((d) => d.address), [by], platform);
+    assert.deepEqual(h.mdns.status.interfaces.map((i) => [i.name, i.state, i.error]), [['eth0', 'announced', null]], platform);
+  }
+});
+
+test('an address another interface has now is never left by: that would leave the group there', async (t) => {
+  const h = responder(t, { interfaces: [WLAN0, ETH0] });
+  await announce(h);
+  // eth0's address moves to wlan0, looked at first, and eth0 gets another: eth0 is left by its new one.
+  const renewed = { ...ETH0, address: '192.168.77.11' };
+  h.setInterfaces([WLAN0, { ...ETH0, name: 'wlan0' }, renewed]);
+  await step(h, 60 * 1000);
+  assert.deepEqual(h.socket.drops.map((d) => d.address), [renewed.address]);
+  // eth0 goes, its address now on wlan0: it is not left by it.
+  h.setInterfaces([WLAN0, { ...ETH0, name: 'wlan0' }, { ...renewed, name: 'wlan0' }]);
+  await step(h, 60 * 1000);
+  assert.deepEqual(h.socket.drops.map((d) => d.address), [renewed.address]);
+  assert.ok(h.lines.includes('mDNS: eth0 is gone'));
+});
+
+test('a membership lost behind its back is joined again at the next look, said once, and announced again', async (t) => {
+  const h = responder(t, { interfaces: [ETH0, WLAN0] });
+  await announce(h);
+  h.socket.memberships.delete(`224.0.0.251 ${ETH0.address}`); // left behind its back
+  assert.deepEqual(await step(h, 57 * 1000), []);
+  const sent = await step(h, 3000 + 2000); // the look at 60 s, then probes and announcements
+  assert.deepEqual(h.socket.joins.slice(2).map((j) => j.address), [ETH0.address, WLAN0.address], 'both checked');
+  assert.ok(h.socket.memberships.has(`224.0.0.251 ${ETH0.address}`));
+  assert.deepEqual(sent.map((s) => [s.iface, s.message.response]), [
+    [ETH0.address, false], [ETH0.address, false], [ETH0.address, false], [ETH0.address, true], [ETH0.address, true],
+  ]);
+  const said = h.lines.filter((line) => line.includes('had been left'));
+  assert.deepEqual(said, ['mDNS: eth0: the group had been left: joined again']);
+  assert.deepEqual(await step(h, 60 * 1000), [], 'joined at the next look: nothing more');
+  assert.deepEqual(h.lines.filter((line) => line.includes('had been left')), said);
+});
+
+test('on Windows, which answers EADDRNOTAVAIL for a group joined already, the looks leave it joined; a first join answered so still fails', async (t) => {
+  const socket = new FakeSocket({ duplicateJoin: 'EADDRNOTAVAIL', joinErrors: { [WLAN0.address]: 'EADDRNOTAVAIL' } });
+  const h = responder(t, { interfaces: [ETH0, WLAN0], platform: 'win32', sockets: [socket] });
+  await announce(h);
+  assert.deepEqual(await step(h, 3 * 60 * 1000), [], 'three looks: nothing probed or announced again');
+  assert.deepEqual(h.mdns.status.interfaces.map((i) => [i.name, i.state, i.error]), [
+    ['eth0', 'announced', null],
+    ['wlan0', 'failed', 'EADDRNOTAVAIL'],
+  ]);
+  assert.equal(socket.joins.filter((j) => j.address === WLAN0.address).length, 4, 'wlan0 tried again at each look');
+  socket.deliver(ask(HOST, TYPE.A), { address: PEER });
+  assert.deepEqual((await step(h, 0)).map((s) => s.message.answers.map(brief)), [[A()]]);
+});
+
+test('on Linux, a socket full of memberships on devices replaced meanwhile is opened again, once for each loss', async (t) => {
+  const full = new FakeSocket({ limit: 2 });
+  const fresh = new FakeSocket({ limit: 2 });
+  const h = responder(t, { sockets: [full, fresh] });
+  await announce(h);
+  // eth0's device is replaced between two looks, with its address: Linux keeps the old device's membership.
+  const replace = (n) => {
+    full.memberships.delete(`224.0.0.251 ${ETH0.address}`);
+    full.memberships.add(`224.0.0.251 (replaced device ${n})`);
+  };
+  replace(1);
+  assert.equal((await step(h, 60 * 1000)).length, 5, 'joined again, probed and announced');
+  full.hold = true; // an answer is still being sent as the socket closes
+  full.deliver(Buffer.from(FIXTURES.legacyQuery, 'hex'), { address: PEER, port: 50000 });
+  replace(2);
+  await step(h, 60 * 1000); // joining again is refused: ENOBUFS
+  full.sendError = 'ECANCELED';
+  full.release();
+  await step(h, 2000);
+  assert.equal(full.closed, true);
+  assert.deepEqual(h.lines.filter((line) => /opening the socket again|could not be sent/.test(line)), [
+    'mDNS: too many memberships, some on devices replaced meanwhile: opening the socket again',
+  ]);
+  assert.deepEqual(fresh.joins.map((j) => j.address), [ETH0.address]);
+  assert.equal(fresh.take().length, 5, 'probed and announced on the new socket');
+  assert.deepEqual(h.mdns.status.interfaces.map((i) => [i.name, i.state, i.error]), [['eth0', 'announced', null]]);
+
+  // Full again, with no loss since: the join refused stays refused, and the socket stays.
+  fresh.memberships.add('224.0.0.251 (another)');
+  h.setInterfaces([ETH0, WLAN0]);
+  await step(h, 60 * 1000);
+  assert.equal(fresh.closed, false);
+  assert.deepEqual(h.mdns.status.interfaces.map((i) => [i.name, i.state, i.error]), [['eth0', 'announced', null], ['wlan0', 'failed', 'ENOBUFS']]);
 });
 
 test('it keeps going when port 5353 cannot be opened: it says so, and tries again at the next look', async (t) => {
