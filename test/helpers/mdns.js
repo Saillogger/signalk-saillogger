@@ -32,14 +32,18 @@ function errno(code) {
  *
  * @param {string} bindError   the code bind fails with
  * @param {object} joinErrors  address -> the code addMembership throws for it
+ * @param {string} duplicateJoin  the code it throws for a group joined already (Windows: EADDRNOTAVAIL)
+ * @param {number} limit  the memberships it may hold, past which a join throws ENOBUFS (Linux: 20)
  * @param {string|function} sendError  the code sends fail with, or (sent) => a code or null
  * @param {boolean} hold  sends wait until release()
  */
 class FakeSocket extends EventEmitter {
-  constructor({ bindError = null, joinErrors = {}, sendError = null, hold = false } = {}) {
+  constructor({ bindError = null, joinErrors = {}, duplicateJoin = 'EADDRINUSE', limit = Infinity, sendError = null, hold = false } = {}) {
     super();
     this.bindError = bindError;
     this.joinErrors = joinErrors;
+    this.duplicateJoin = duplicateJoin;
+    this.limit = limit;
     this.sendError = sendError;
     this.hold = hold;
     this.boundTo = null;
@@ -86,7 +90,8 @@ class FakeSocket extends EventEmitter {
     this.joins.push({ group, address });
     if (this.joinErrors[address]) throw errno(this.joinErrors[address]);
     const key = `${group} ${address}`;
-    if (this.memberships.has(key)) throw errno('EADDRINUSE');
+    if (this.memberships.has(key)) throw errno(this.duplicateJoin);
+    if (this.memberships.size >= this.limit) throw errno('ENOBUFS');
     this.memberships.add(key);
   }
 
