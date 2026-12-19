@@ -137,7 +137,7 @@ test('an alarm sounding: the stereo, in standby, kept as it was before it is tur
   assert.deepEqual(readKept(file), { version: 2, serial: SERIAL, ip: '127.0.0.1', before: { ...BEFORE, power: false } }, 'the rest as it reports once on');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [14, 14, 14, 14]]);
-  assert.equal(renderer.plays()[0].title, 'Anchor Alarm');
+  assert.equal(renderer.plays()[0].title, 'Anchor dragging');
   assert.equal(w.state().channels.stereo, 'sounding');
 
   assert.equal(fromApp({ type: 'weigh', watchId }).status, 'applied');
@@ -270,6 +270,7 @@ test('incidents that overlap: the stereo taken once, while one is silenced and a
   fromApp({ type: 'silence', incidents: [{ id: lost.id, sounding: lost.sounding }] });
   await sleep(300);
   assert.equal(phase(), 'audible', 'the drag still sounds');
+  assert.ok(renderer.plays().every((p) => p.title.startsWith('Anchor dragging')), 'the title as it started');
   assert.deepEqual(stereo.commands(mark).filter(([name]) => name !== 'requestStatus'), [], 'nothing put back or set meanwhile');
   seconds(90);
   const next = silencedUntil(time.system + SILENCE_MS);
@@ -307,7 +308,7 @@ test('a silence from Anchor Alarm by Saillogger: the stereo kept, quiet, showing
   seconds(SILENCE_MS / 1000, at(EQUATOR, 45));
   assert.equal(w.state().anchor.incidents[0].sounding, 2, 'sounding again');
   await until(() => phase() === 'audible', 'audible again');
-  assert.equal(renderer.plays().at(-1).title, 'Anchor Alarm 2');
+  assert.equal(renderer.plays().at(-1).title, 'Anchor dragging 2');
   assert.deepEqual([stereo.source, stereo.mute, stereo.volumes], [UPNP, false, [14, 14, 14, 14]]);
   assert.equal(fs.readFileSync(file, 'utf8'), kept, 'still what it was before the alarm');
 
@@ -318,6 +319,49 @@ test('a silence from Anchor Alarm by Saillogger: the stereo kept, quiet, showing
   await until(() => phase() === 'idle', 'put back');
   assert.deepEqual(stereo.state, BEFORE, 'as it was before the alarm');
   assert.equal(fs.existsSync(file), false);
+});
+
+test('the position lost: the stereo shows "GPS lost"; sounding again after its silence, "GPS lost 2"', async (t) => {
+  const { stereo, renderer, w, seconds, phase, time, fromApp, silenceAll } = await rig(t);
+  fromApp(DROP);
+  seconds(60); // no fix since the drop
+  assert.equal(w.judge.state(), 'position_lost');
+  await until(() => phase() === 'audible', 'the alarm audible');
+  assert.equal(renderer.plays()[0].title, 'GPS lost');
+
+  silenceAll();
+  await until(() => stereo.track.title === silencedUntil(time.system + SILENCE_MS), 'until when, shown');
+  seconds(SILENCE_MS / 1000);
+  assert.equal(w.state().anchor.incidents[0].sounding, 2, 'sounding again');
+  await until(() => phase() === 'audible', 'audible again');
+  assert.equal(renderer.plays().at(-1).title, 'GPS lost 2');
+});
+
+test('a drag silenced, then the position lost: the stereo shows "Anchor dragging", then "GPS lost", numbered afresh', async (t) => {
+  const { stereo, renderer, w, seconds, drag, phase, time, silenceAll } = await rig(t);
+  drag();
+  await until(() => phase() === 'audible', 'the drag audible');
+  assert.equal(renderer.plays()[0].title, 'Anchor dragging');
+
+  silenceAll();
+  await until(() => stereo.track.title === silencedUntil(time.system + SILENCE_MS), 'until when, shown');
+  seconds(61); // no fix since: the position lost, the drag still silenced
+  assert.deepEqual(w.judge.incidents(w.clock.monoNow()).map((i) => [i.kind, i.audible]), [['drag', false], ['position_lost', true]]);
+  await until(() => phase() === 'audible', 'the position lost audible');
+  assert.equal(renderer.plays().at(-1).title, 'GPS lost');
+});
+
+test('a test of the stereo once a drag is over and the stereo put back: it shows "Anchor Alarm", the sound\'s own title', async (t) => {
+  const { renderer, drag, phase, fromApp } = await rig(t);
+  const watchId = drag();
+  await until(() => phase() === 'audible', 'the drag audible');
+  assert.equal(renderer.plays()[0].title, 'Anchor dragging');
+  fromApp({ type: 'weigh', watchId });
+  await until(() => phase() === 'idle', 'put back');
+
+  fromApp({ type: 'test', channel: 'stereo' }, { later: () => {} });
+  await until(() => phase() === 'audible', 'the test audible');
+  assert.equal(renderer.plays().at(-1).title, 'Anchor Alarm');
 });
 
 test('a silence from Anchor Alarm by Saillogger, the stereo\'s renderer not found again: the alarm\'s sound stopped all the same, and the renderer looked for again', async (t) => {
