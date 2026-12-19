@@ -2033,6 +2033,25 @@ test('sounding again as a show is played, then quiet again with the same title: 
   await alarm.stop();
 });
 
+test('sounding again after a silence with another title: that one shown, cleaned, and numbered afresh; with the same title, or none, numbered on', async (t) => {
+  const { stereo, renderer, fusion, sound } = await rig(t);
+  const alarm = fusion.sound({ file: sound, title: 'Anchor dragging' });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const again = async (title, silenced) => {
+    alarm.quiet(silenced);
+    await until(() => stereo.track.title === silenced && stereo.track.playing, `"${silenced}" shown`);
+    alarm.resume(title);
+    await until(() => alarm.state === 'confirmed', `confirmed after "${silenced}"`);
+  };
+  await again(' GPS\u0007lost ', 'Silenced until 14:05');
+  await again('GPS lost', 'Silenced until 14:10');
+  await again(undefined, 'Silenced until 14:15');
+  assert.deepEqual(renderer.plays().map((p) => p.title), [
+    'Anchor dragging', 'Silenced until 14:05', 'GPS lost', 'Silenced until 14:10', 'GPS lost 2', 'Silenced until 14:15', 'GPS lost 3',
+  ]);
+  await alarm.stop();
+});
+
 test('a quiet show that wakes the stereo: its player, slow to answer, looked for again until it does, and the title shown', async (t) => {
   const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { power: false }, renderer: { on: false, lateMs: 600 } });
   const alarm = fusion.sound({ file: sound, title: 'Anchor alarm', quiet: 'Silenced until 14:05' });
