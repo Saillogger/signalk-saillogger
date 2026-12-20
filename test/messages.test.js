@@ -2,9 +2,9 @@
 
 /*
  * What goes over the watch port's sessions, through real sessions with the
- * paired plugin: the state, the alarms, the commands and their results.
- * The watch is ticked by the test, its stereo one that records what it is
- * told; Saillogger is a fake server.
+ * paired plugin: the state, the alarms, the track, the boats nearby, the
+ * commands and their results. The watch is ticked by the test, its stereo
+ * one that records what it is told; Saillogger is a fake server.
  */
 
 const test = require('node:test');
@@ -109,11 +109,12 @@ async function ask(c, message) {
 
 const brief = (line) => [line.type, line.action || line.status || null];
 
-/** An app session of `who`'s, its first state and the track taken. */
+/** An app session of `who`'s, its first state, the track and the boats nearby taken. */
 async function openApp(plugin, who) {
   const c = await plugin.open(who);
   assert.equal((await c.next()).type, 'state');
   assert.equal((await c.next()).type, 'track');
+  assert.equal((await c.next()).type, 'nearby');
   return c;
 }
 
@@ -151,9 +152,11 @@ test('the state again when it changes, looked at each tick, on every app session
   };
   await both((state) => assert.equal(state.type, 'state'));
   await both((track) => assert.equal(track.type, 'track'));
+  await both((nearby) => assert.equal(nearby.type, 'nearby'));
   second();
+  await both((nearby) => assert.equal(nearby.type, 'nearby', 'the boats nearby, read at the first tick'));
   await sleep(100);
-  assert.deepEqual([owner.lines.length, crew.lines.length], [owner.read, crew.read], 'nothing changed: nothing sent');
+  assert.deepEqual([owner.lines.length, crew.lines.length], [owner.read, crew.read], 'nothing changed: no state sent');
   second(EQUATOR);
   await both((state) => assert.deepEqual(state.boat, { position: EQUATOR, fixAge: 0 }));
   const ownerExtension = await open(OWNER, { extension: true });
@@ -180,6 +183,7 @@ test('the state every second while it gives the boat\'s position, changed or not
   plugin.second(EQUATOR);
   const state = await owner.next();
   assert.deepEqual(state.boat, { position: EQUATOR, fixAge: 0 });
+  assert.equal((await owner.next()).type, 'nearby', 'the boats nearby, read at the first tick, after its state');
   for (let i = 0; i < 3; i++) {
     plugin.second(EQUATOR);
     assert.deepEqual(await owner.next(), state);
@@ -220,6 +224,62 @@ test('a day of the track, 8,640 points, goes whole on one line, under the 1 MiB 
   assert.ok(Buffer.byteLength(`${JSON.stringify(track)}\n`) < 1024 * 1024);
 });
 
+test('an app session: the state, the track, then the boats nearby; again every 30 s on every app session, whole, none close or not; an extension: never', async (t) => {
+  const plugin = await startPlugin(t, { watchPort: { timing: { pingMs: 60 } } });
+  const { app, open, second, watch } = plugin;
+  app.selfTree.mmsi = '244000001';
+  const report = (mmsi, position, name) => {
+    const timestamp = new Date(watch().clock.systemNow()).toISOString();
+    const navigation = { position: { value: { latitude: position.lat, longitude: position.lon }, timestamp } };
+    app.vessels[`urn:mrn:imo:mmsi:${mmsi}`] = { mmsi, name, navigation };
+  };
+  report('239000001', at(EQUATOR, 120), 'NEIGHBOUR ');
+  report('244000001', at(EQUATOR, 10), 'HERSELF');
+  second(EQUATOR);
+  const owner = await open(OWNER);
+  assert.deepEqual([(await owner.next()).type, (await owner.next()).type], ['state', 'track']);
+  const first = await owner.next();
+  assert.deepEqual(first, {
+    type: 'nearby', boats: [{ mmsi: 239000001, name: 'NEIGHBOUR', position: watch().nearbyMessage().boats[0].position, age: 1, line: [] }],
+  }, 'her own MMSI, as Signal K gives it, left out');
+  const crew = await openApp(plugin, CREW);
+  const extension = await open(OWNER, { extension: true });
+  const nearby = (c) => c.lines.filter((line) => line.type === 'nearby');
+  for (let i = 0; i < 29; i++) second(EQUATOR);
+  await sync(owner);
+  await sync(crew);
+  assert.deepEqual([nearby(owner).length, nearby(crew).length], [1, 1], 'not again within 30 s');
+  second(EQUATOR);
+  await until(() => nearby(owner).length === 2 && nearby(crew).length === 2, 'the boats nearby again, 30 s on');
+  assert.deepEqual(nearby(owner)[1].boats.map((b) => [b.mmsi, b.age]), [[239000001, 31]]);
+  assert.deepEqual(nearby(crew)[1], nearby(owner)[1], 'the same on every app session');
+  delete app.vessels['urn:mrn:imo:mmsi:239000001'];
+  for (let i = 0; i < 30; i++) second(EQUATOR);
+  await until(() => nearby(owner).length === 3 && nearby(crew).length === 3, 'the boats nearby again, none close');
+  assert.deepEqual(nearby(owner)[2], { type: 'nearby', boats: [] });
+  await until(() => extension.lines.filter((line) => line.type === 'ping').length > 1, 'pings on the extension');
+  assert.deepEqual(nearby(extension), [], 'never on an extension');
+});
+
+test('stopping: no boats nearby after the sessions are told, and none read', async (t) => {
+  const plugin = await startPlugin(t);
+  const { app, runtime, second, watch } = plugin;
+  const owner = await openApp(plugin, OWNER);
+  second(EQUATOR);
+  await until(() => owner.lines.some((line, i) => i >= owner.read && line.type === 'nearby'), 'the boats nearby at the first tick');
+  await runtime.stop();
+  await owner.waitClosed();
+  assert.deepEqual(owner.lines.at(-1), { type: 'stopping', reason: 'restart' });
+  let reads = 0;
+  app.getPath = () => {
+    reads += 1;
+    return {};
+  };
+  for (let i = 0; i < 31; i++) second(EQUATOR);
+  watch().tick();
+  assert.equal(reads, 0, 'the watch stopped: its ticks gone');
+});
+
 test('a command applied: its alarms, then the state on every app session, then its result; refused: its result alone', async (t) => {
   const plugin = await startPlugin(t);
   const { open, second } = plugin;
@@ -227,7 +287,7 @@ test('a command applied: its alarms, then the state on every app session, then i
   const crew = await open(CREW);
   const extension = await open(OWNER, { extension: true });
   assert.deepEqual(await ask(owner, { id: 'c0', ...DROP, radius: 5 }), { type: 'result', id: 'c0', status: 'refused', reason: 'out_of_range' });
-  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['track', null], ['result', 'refused']], 'refused: no state');
+  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['track', null], ['nearby', null], ['result', 'refused']], 'refused: no state');
 
   second(EQUATOR);
   await sync(owner);

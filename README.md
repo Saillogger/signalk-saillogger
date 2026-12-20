@@ -32,6 +32,8 @@ While it is paired, the Anchor Alarm App opens sessions with the plugin on its w
 
 While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it only to the Anchor Alarm App when it connects, so that it can show where the boat has been. Unpairing or a restart forgets it.
 
+It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and forgets a boat it has not heard for an hour. It sends those within 300 metres only to the Anchor Alarm App, when it connects and every 30 seconds, so that it can show the boats around yours and where each has lain at anchor. Unpairing or a restart forgets them.
+
 ## Anchor alarm on a Fusion stereo
 
 The Anchor Alarm App can sound its alarm on a Fusion stereo. The plugin reaches the stereo over the boat's network:
