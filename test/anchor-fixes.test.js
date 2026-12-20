@@ -390,6 +390,37 @@ test('readings: replayed values have no age, null takes a value away, and a drop
   assert.equal(readings.heading(60000), null, 'over a minute');
 });
 
+test('readings: magnetic made true with Signal K\'s variation, else the World Magnetic Model\'s at the boat\'s latest fix, however old, for the system clock\'s date', () => {
+  const deg = Math.PI / 180;
+  const clock = manualClock();
+  let fix = null;
+  let system = Date.UTC(2027, 6, 2, 12); // 2027.5
+  const readings = new Readings({ now: clock.now, position: () => fix, wallNow: () => system });
+  const degrees = () => readings.heading(60000).value / deg;
+  readings.put('navigation.headingMagnetic', 100 * deg);
+  assert.equal(readings.heading(60000), null, 'no fix yet: no heading');
+  assert.equal(readings.variation(), null);
+  fix = { lat: -13, lon: -59 }; // NOAA's WMM2025 test values: 17.49° west there, at sea level, at 2027.5
+  assert.equal(readings.heading(60000).type, 'magnetic');
+  assert.ok(Math.abs(degrees() - 82.51) < 0.01, `west: the true heading less than the magnetic, ${degrees()}`);
+  assert.ok(Math.abs(readings.variation() / deg + 17.49) < 0.01);
+  system = Date.UTC(2040, 0, 1);
+  const edge = readings.heading(60000).value;
+  system = Date.UTC(2030, 0, 1);
+  assert.equal(readings.heading(60000).value, edge, 'after 2030.0: the model at its edge');
+  readings.put('navigation.magneticVariation', 2 * deg, { replay: true });
+  assert.equal(readings.get('navigation.magneticVariation').age, null);
+  assert.ok(Math.abs(degrees() - 102) < 1e-9, 'Signal K\'s variation first, replayed or not');
+  readings.put('navigation.magneticVariation', null);
+  readings.put('navigation.headingTrue', 50 * deg);
+  assert.ok(Math.abs(degrees() - 50) < 1e-9, 'the true heading first');
+  readings.put('navigation.headingTrue', null);
+  clock.advance(60001);
+  assert.equal(readings.heading(60000), null, 'a magnetic heading over a minute old: none');
+  readings.put('navigation.headingMagnetic', 100 * deg, { replay: true });
+  assert.equal(readings.heading(60000), null, 'a replayed one: none');
+});
+
 test('the antenna\'s offsets: sensors.gps.fromBow, with fromCenter or else 0; none without fromBow', () => {
   const offsets = (gps) => setup({ app: { getSelfPath: (p) => gps[p] } }).fixes.view.gpsOffsets();
   assert.deepEqual(offsets({ 'sensors.gps.fromBow.value': 8, 'sensors.gps.fromCenter.value': 0.4 }), { fromBow: 8, fromCenter: 0.4 });

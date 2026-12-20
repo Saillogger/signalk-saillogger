@@ -11,12 +11,22 @@ const { SELF, EQUATOR, NORTH, at, n2kFix, manualClock } = require('./helpers/anc
 
 const A = 'can0.receiver-a';
 const DEGREE_M = (geo.EARTH_RADIUS_M * Math.PI) / 180;
+const DEG = Math.PI / 180;
+const MID_2027 = Date.UTC(2027, 6, 2, 12); // 2027.5
 
-/** A context for plan(): real fixes and readings, a judge, a watch or none, and the stereo's word. */
+/**
+ * A context for plan(): real fixes and readings, the readings' World
+ * Magnetic Model at the latest usable fix on 2027.5, as the watch has them,
+ * a judge, a watch or none, and the stereo's word.
+ */
 function context({ app = {}, settings = defaults(), watch = null, stereo = 'ready', testing = false } = {}) {
   const clock = manualClock(100000);
-  const readings = new Readings({ now: clock.now });
   const fixes = new Fixes({ now: clock.now, app: { selfContext: SELF, ...app } });
+  const readings = new Readings({
+    now: clock.now,
+    position: () => (fixes.latestUsable() ? fixes.latestUsable().position : null),
+    wallNow: () => MID_2027,
+  });
   const judge = new Judge({ newId: () => 'I1' });
   if (watch) judge.drop(clock.now(), { anchor: watch.anchor, radius: watch.radius });
   const ctx = {
@@ -103,12 +113,22 @@ test('a drop here with sensors.gps.fromBow and no fromCenter, and a fresh headin
   near(plan(HERE, ctx).anchor, geo.offset(EQUATOR, 1.1, 8, 0));
 });
 
+test('a drop here with sensors.gps.fromBow and only a magnetic heading, Signal K having no variation: at the bow, by the World Magnetic Model', () => {
+  const ctx = withGps({ 'sensors.gps.fromBow.value': 8 });
+  const here = { lat: -13, lon: -59 }; // NOAA's WMM2025 test values: 17.49° west there, at sea level, at 2027.5
+  ctx.fixes.onDelta(n2kFix(A, here));
+  ctx.put('navigation.headingMagnetic', 100 * DEG);
+  near(plan(HERE, ctx).anchor, geo.offset(here, (100 - 17.49) * DEG, 8, 0));
+  ctx.put('navigation.magneticVariation', 2 * DEG); // Signal K's variation first
+  near(plan(HERE, ctx).anchor, geo.offset(here, 102 * DEG, 8, 0));
+});
+
 test('a drop here without a heading: at the antenna, never refused', () => {
   const ctx = withGps({ 'sensors.gps.fromBow.value': 8, 'sensors.gps.fromCenter.value': 1 });
   ctx.fixes.onDelta(n2kFix(A, EQUATOR));
   assert.deepEqual(plan(HERE, ctx), { type: 'drop', anchor: EQUATOR, radius: 40 });
-  ctx.put('navigation.headingMagnetic', 1);
-  assert.deepEqual(plan(HERE, ctx).anchor, EQUATOR, 'magnetic without variation is no heading');
+  ctx.readings.put('navigation.headingMagnetic', 1, { replay: true });
+  assert.deepEqual(plan(HERE, ctx).anchor, EQUATOR, 'a replayed heading is no heading');
   ctx.put('navigation.headingTrue', 1);
   ctx.clock.advance(3001);
   ctx.fixes.onDelta(n2kFix(A, EQUATOR));

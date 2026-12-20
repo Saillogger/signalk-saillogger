@@ -54,7 +54,7 @@ async function startPlugin(t, { watchPort = {} } = {}) {
   t.after(() => mock.close());
   const dir = tmpdir(t);
   new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source: 'app', collectorId: 'TESTCOLLECTOR1234X', anchorOnly: true, label: 'Test Boat' }));
-  const app = new FakeApp({ dataDir: dir });
+  const app = new FakeApp({ dataDir: dir, perPath: true });
   app.sent = [];
   app.on('nmea2000JsonOut', (msg) => app.sent.push(msg));
   const time = controlledClock();
@@ -188,6 +188,41 @@ test('the state every second while it gives the boat\'s position, changed or not
     plugin.second(EQUATOR);
     assert.deepEqual(await owner.next(), state);
   }
+});
+
+test('the wind, its readings arriving many times a second: the state still once a tick at most, its speed the mean of them all, its highest the strongest', async (t) => {
+  const plugin = await startPlugin(t);
+  const owner = await openApp(plugin, OWNER);
+  plugin.second();
+  assert.equal((await owner.next()).type, 'nearby', 'the boats nearby, read at the first tick');
+  const wind = (speed) => ({
+    context: 'vessels.self',
+    updates: [{
+      $source: 'test.wind',
+      timestamp: new Date(plugin.watch().clock.systemNow()).toISOString(),
+      values: [{ path: 'environment.wind.speedApparent', value: speed }, { path: 'environment.wind.angleApparent', value: 0.3 }],
+    }],
+  });
+  for (const speed of [4, 4.4, 9.1, 5, 6.4, 5.8, 6.1, 6, 6.2, 6.4]) {
+    plugin.advance(90);
+    plugin.app.pushDelta(wind(speed));
+    await sleep(0);
+  }
+  await sleep(100);
+  assert.equal(owner.lines.length, owner.read, 'no state between ticks');
+  plugin.second();
+  const state = await owner.next();
+  assert.deepEqual(state.wind, { speed: 5.9, max: 9.1 });
+  assert.deepEqual(Object.keys(state), ['type', 'anchor', 'channels', 'boat', 'wind', 'settings']);
+  for (const speed of [5, 7, 6]) {
+    plugin.advance(300);
+    plugin.app.pushDelta(wind(speed));
+    await sleep(0);
+  }
+  plugin.second();
+  assert.deepEqual((await owner.next()).wind, { speed: 6, max: 9.1 }, 'the mean of all 13');
+  await sleep(100);
+  assert.equal(owner.lines.length, owner.read, 'one state a tick');
 });
 
 test('an app session: the state after its welcome, then the track, the oldest point first, and never again; an extension: no track', async (t) => {
