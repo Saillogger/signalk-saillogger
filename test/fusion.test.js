@@ -38,6 +38,8 @@ const FAST = {
 const SOUND = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(4093, 0x55)]);
 // UPnP that finds nothing: for the tests that never get as far as playing.
 const NO_UPNP = { addresses: () => [], target: { address: '127.0.0.1', port: 9 } };
+// The host's one interface on the boat's network, where a network's searches for UPnP players go from: loopback, with no broadcast address.
+const LOOPBACK_LAN = () => [{ address: '127.0.0.1', netmask: '255.255.255.255' }];
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -616,6 +618,258 @@ test('FusionNetwork.missing: no stereo heard for missingMs, three probes\' time,
   time.advance(TIMING.missingMs);
   assert.equal(network.missing(), true);
   network.stop();
+});
+
+test('FusionNetwork: a stereo that stops answering probes, checked at its address once a round: heard while its control port answers, nothing sent, logged once; missing once neither answers, and back as it answers again, each told and logged once', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, hidden: true }).start();
+  const { clock, time } = controlledClock();
+  const lines = [];
+  const options = lan.networkOptions;
+  const network = new FusionNetwork({
+    ...options, clock, log: (line) => lines.push(line), controlPort: fake.port, timing: { ...options.timing, probeEveryMs: 30 },
+  });
+  t.after(async () => {
+    network.stop();
+    await fake.close();
+    await lan.close();
+  });
+  const told = [];
+  network.watch((s, kind) => {
+    if (kind === 'missing' || kind === 'back') told.push([kind, s && s.serial]);
+  });
+  const stereo = network.remember('1234567890', '127.0.0.1');
+  network.start();
+  await until(() => stereo.seenAt !== null, 'its control port answering');
+  for (let minutes = 0; minutes < 4; minutes++) {
+    time.advance(60 * 1000);
+    await until(() => stereo.seenAt === time.mono, 'checked again');
+  }
+  assert.equal(network.missing(), false, 'four minutes on, heard by its checks alone');
+  assert.equal(stereo.connected, false);
+  assert.equal(fake.frames.length, 0, 'nothing sent');
+  assert.deepEqual(lines, ['Fusion: stereo 1234567890 at 127.0.0.1 answers on its control port, not to probes']);
+
+  await fake.move({ announce: false }); // its control port gone too
+  await sleep(100); // the checks under way over
+  time.advance(TIMING.missingMs);
+  await until(() => told.length === 1, 'missing');
+  await sleep(100);
+  assert.deepEqual(told, [['missing', null]], 'told once');
+  assert.equal(network.missing(), true);
+
+  fake.hidden = false;
+  await until(() => told.length === 2, 'back');
+  await sleep(100);
+  assert.deepEqual(told, [['missing', null], ['back', '1234567890']]);
+  assert.equal(network.missing(), false);
+  assert.deepEqual(lines.slice(1), [
+    'Fusion: no stereo heard for 185 s: missing',
+    'Fusion: stereo 1234567890 (Test Stereo, Test Model) at 127.0.0.1',
+    'Fusion: stereo 1234567890 at 127.0.0.1: heard again, no longer missing',
+  ]);
+});
+
+test('FusionNetwork: no check while an alarm is attached, so its connection to the stereo is left alone; checked again once it detaches', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, hidden: true }).start();
+  const options = lan.networkOptions;
+  const network = new FusionNetwork({ ...options, controlPort: fake.port, timing: { ...options.timing, probeEveryMs: 30 } });
+  t.after(async () => {
+    network.stop();
+    network.detach();
+    await fake.close();
+    await lan.close();
+  });
+  const stereo = network.remember('1234567890', '127.0.0.1');
+  network.start();
+  await until(() => fake.connections >= 2, 'checked');
+  network.attach();
+  stereo.connect();
+  await until(() => stereo.connected, 'the alarm\'s connection open');
+  const connections = fake.connections;
+  const probes = lan.probes.length;
+  await until(() => lan.probes.length >= probes + 4, 'rounds');
+  assert.equal(fake.connections, connections, 'no check meanwhile');
+  assert.equal(fake.clients.size, 1);
+  assert.equal(stereo.connected, true);
+  assert.deepEqual(fake.commands().map(([name]) => name), ['requestStatus'], 'only the alarm\'s');
+  network.detach();
+  await until(() => fake.connections >= connections + 2, 'checked again');
+});
+
+test('FusionNetwork: with no stereo heard over a round, by probe or check, the stereos\' players searched for, from the interfaces on the boat\'s network: at that round, then each searchEveryMs while none is; never while one answers probes, nor at a round while an alarm is attached; for an alarm, at most once each probeEveryMs', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan }).start();
+  const { clock, time } = controlledClock();
+  let searches = 0;
+  const from = new Set();
+  const upnp = {
+    search: async ({ addresses }) => {
+      searches += 1;
+      from.add(JSON.stringify(addresses()));
+      return [];
+    },
+    describe: async () => [],
+  };
+  const options = lan.networkOptions;
+  const network = new FusionNetwork({
+    ...options, clock, upnp, interfaces: LOOPBACK_LAN, controlPort: fake.port, timing: { ...options.timing, probeEveryMs: 30 },
+  });
+  t.after(async () => {
+    network.stop();
+    network.detach();
+    await fake.close();
+    await lan.close();
+  });
+  const rounds = async (n) => {
+    const from = lan.probes.length;
+    await until(() => lan.probes.length >= from + n, `${n} rounds`);
+  };
+  const stereo = network.stereo('1234567890');
+  network.start();
+  for (let i = 0; i < 4; i++) {
+    const at = time.mono;
+    await until(() => stereo.seenAt === at, 'its answer to the round\'s probe');
+    time.advance(60 * 1000);
+    await rounds(1);
+  }
+  assert.equal(searches, 0, 'none while it answers probes');
+
+  // It answers neither probes nor checks: searched for at the round after a whole one without it.
+  fake.hidden = true;
+  await fake.move({ announce: false });
+  await rounds(2);
+  time.advance(60 * 1000);
+  await until(() => searches === 1, 'the first search');
+  await rounds(3);
+  time.advance(TIMING.searchEveryMs - 1);
+  await rounds(3);
+  assert.equal(searches, 1, 'not again before searchEveryMs');
+  time.advance(1);
+  await until(() => searches === 2, 'again after searchEveryMs');
+
+  network.attach();
+  time.advance(TIMING.searchEveryMs);
+  await rounds(3);
+  assert.equal(searches, 2, 'none at a round while an alarm is attached');
+  network.search();
+  await until(() => searches === 3, 'searched for the alarm');
+  time.advance(29);
+  network.search();
+  await sleep(50);
+  assert.equal(searches, 3, 'not again for it within probeEveryMs');
+  time.advance(1);
+  network.search();
+  await until(() => searches === 4, 'again for it once probeEveryMs have passed');
+  network.detach();
+  time.advance(TIMING.searchEveryMs);
+  await until(() => searches === 5, 'searched once it detaches');
+  assert.deepEqual([...from], ['["127.0.0.1"]'], 'from the interfaces on the boat\'s network');
+
+  // Heard again, then not: searched for at once, not after searchEveryMs.
+  fake.hidden = false;
+  fake.announce();
+  await until(() => stereo.ip === '127.0.0.1' && stereo.seenAt === time.mono, 'heard again');
+  await rounds(2);
+  fake.hidden = true;
+  await fake.move({ announce: false });
+  time.advance(60 * 1000);
+  await rounds(2);
+  time.advance(60 * 1000);
+  await until(() => searches === 6, 'searched again at once');
+});
+
+test('FusionNetwork: a stereo found through its UPnP player at the address it gives, once its control port answers there, told as found and logged once; players of other makers, or without a serial number, not taken', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, hidden: true }).start();
+  const ssdp = await new FakeSsdp().start();
+  const player = await new FakeRenderer({ stereo: fake, ssdp }).start();
+  const tv = await new FakeRenderer({ ssdp, udn: 'uuid:00000000-0000-4000-8000-0000000000aa', name: 'Television', manufacturer: 'Other Maker', serial: 'TV1' }).start();
+  const unnamed = await new FakeRenderer({ ssdp, udn: 'uuid:00000000-0000-4000-8000-0000000000bb', name: 'Other Stereo', serial: '' }).start();
+  const lines = [];
+  const options = lan.networkOptions;
+  // None of the Upnp's own addresses: the search goes from the network's interfaces.
+  const upnp = new Upnp({ ...ssdp.upnpOptions, addresses: () => [] });
+  const network = new FusionNetwork({
+    ...options, log: (line) => lines.push(line), upnp, interfaces: LOOPBACK_LAN, controlPort: fake.port,
+    timing: { ...options.timing, probeEveryMs: 60 },
+  });
+  t.after(async () => {
+    network.stop();
+    for (const r of [player, tv, unnamed]) await r.close();
+    await ssdp.close();
+    await fake.close();
+    await lan.close();
+  });
+  const found = [];
+  network.watch((s, kind) => kind === 'found' && found.push([s.serial, s.ip]));
+  network.start();
+  await until(() => found.length === 1, 'found');
+  await sleep(300); // rounds that check it there
+  assert.deepEqual(found, [['1234567890', '127.0.0.1']]);
+  assert.deepEqual(network.known.map((s) => s.serial), ['1234567890']);
+  assert.notEqual(network.stereo('1234567890').seenAt, null);
+  assert.equal(fake.frames.length, 0, 'nothing sent to it');
+  assert.deepEqual(lines, ['Fusion: stereo 1234567890 found through its UPnP player at 127.0.0.1: it does not answer probes']);
+  assert.equal(ssdp.searches.length > 0, true);
+});
+
+test('FusionNetwork: a stereo back, announcing a new address: logged and told there', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, hidden: true }).start();
+  const { clock, time } = controlledClock();
+  const lines = [];
+  const options = lan.networkOptions;
+  const network = new FusionNetwork({
+    ...options, clock, log: (line) => lines.push(line), controlPort: fake.port, timing: { ...options.timing, probeEveryMs: 30 },
+  });
+  t.after(async () => {
+    network.stop();
+    await fake.close();
+    await lan.close();
+  });
+  const told = [];
+  network.watch((s, kind) => kind === 'back' && told.push(s.ip));
+  network.remember('1234567890', '127.0.0.2'); // its old address, where nothing answers on loopback
+  network.start();
+  time.advance(TIMING.missingMs);
+  await until(() => lines.includes('Fusion: no stereo heard for 185 s: missing'), 'missing');
+  fake.hidden = false;
+  fake.announce();
+  await until(() => told.length === 1, 'back');
+  assert.deepEqual(told, ['127.0.0.1']);
+  assert.ok(lines.includes('Fusion: stereo 1234567890 at 127.0.0.1: heard again, no longer missing'));
+});
+
+test('FusionNetwork: nothing described of a search that ends once discovery has stopped; with an alarm attached, what it finds is described', async (t) => {
+  const lan = await new FakeLan().start();
+  const answers = [];
+  const described = [];
+  const upnp = {
+    search: () => new Promise((resolve) => answers.push(resolve)),
+    describe: async (location) => {
+      described.push(location);
+      return [];
+    },
+  };
+  const network = new FusionNetwork({ ...lan.networkOptions, upnp });
+  t.after(async () => {
+    network.stop();
+    network.detach();
+    await lan.close();
+  });
+  const location = 'http://127.0.0.1:9/description.xml';
+  network.start();
+  network.search();
+  network.stop();
+  answers[0]([{ location }]);
+  await sleep(20);
+  assert.deepEqual(described, []);
+  network.attach();
+  network.search();
+  answers[1]([{ location }]);
+  await until(() => described.length === 1, 'described');
 });
 
 test('Stereo: commands sent as frames once its connection opens, after a status request; none kept once disconnected; values that are not bytes refused', async (t) => {
@@ -1918,7 +2172,7 @@ test('putBack: the stereo found by its serial number at the port it announces, i
   assert.deepEqual(stereo.state, { power: true, mute: true, source: AUX, volumes: [1, 2, 3, 4] });
 });
 
-test('putBack: another stereo announcing the address kept, the one kept not answering: the stereo there left as it is, nothing connected', async (t) => {
+test('putBack: another stereo announcing the address kept, the one kept not answering: the stereo there left as it is, only asked for its status, and let go', async (t) => {
   const { stereo, fusion, lines } = await rig(t);
   const alarm = fusion.putBack({ serial: '9999999999', ip: '127.0.0.1', before: { power: false, mute: true, source: AUX, volumes: [1, 2, 3, 4] } });
   await alarm.finished;
@@ -1926,7 +2180,8 @@ test('putBack: another stereo announcing the address kept, the one kept not answ
   assert.deepEqual(alarm.status().unrestored, ['the stereo, not found']);
   assert.equal(alarm.status().reached, false);
   assert.ok(lines.includes('Fusion: no Fusion stereo 9999999999 answered on the network'));
-  assert.equal(stereo.connections, 0);
+  assert.ok(stereo.commands().every(([name]) => name === 'requestStatus'), 'only asked for its status');
+  await until(() => stereo.clients.size === 0, 'its connection let go');
   assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 });
 

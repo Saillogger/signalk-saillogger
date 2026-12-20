@@ -237,7 +237,7 @@ test('a test: its channel; busy while an alarm sounds, of the stereo also while 
   }
   assert.deepEqual(plan({ type: 'test', channel: 'phone' }, ctx), { type: 'test', channel: 'phone' });
   assert.deepEqual(plan({ type: 'test', channel: 'stereo' }, ctx), { type: 'test', channel: 'stereo' });
-  for (const word of ['off', 'stereo_missing']) {
+  for (const word of ['off', 'stereo_unreachable', 'stereo_missing']) {
     assert.deepEqual(plan({ type: 'test', channel: 'stereo' }, { ...ctx, stereo: () => word }), { reason: word });
     assert.deepEqual(plan({ type: 'test', channel: 'phone' }, { ...ctx, stereo: () => word }), { type: 'test', channel: 'phone' });
   }
