@@ -37,6 +37,7 @@ function newWatch(t, options = {}) {
     autoTick: false,
     newId: () => `${prefix}${++n}`,
     stereo: options.stereo || null,
+    ownMmsi: options.ownMmsi,
     log: (line) => debug.push(line),
   });
   const alarms = [];
@@ -744,6 +745,55 @@ test('the track: the points of the last 24 hours, 8,640 at most, the oldest drop
   assert.deepEqual(ages(), [], 'a day old: dropped, and its fix not taken again');
   second(EQUATOR);
   assert.deepEqual(ages(), [0]);
+});
+
+test('the boats nearby: read at the first tick, then every 30 s, after the tick, around the fix followed however old, a watch on or not; never once stopped', (t) => {
+  const vessels = {};
+  let reads = 0;
+  const getPath = (p) => {
+    if (p !== 'vessels') return undefined;
+    reads += 1;
+    return vessels;
+  };
+  const { w, time, second, seconds } = newWatch(t, { app: { getPath }, ownMmsi: () => 244000001 });
+  const events = [];
+  for (const event of ['tick', 'nearby']) w.on(event, () => events.push(event));
+  const report = (mmsi, position) => {
+    const timestamp = new Date(time.system).toISOString();
+    vessels[mmsi] = { mmsi, navigation: { position: { value: { latitude: position.lat, longitude: position.lon }, timestamp } } };
+  };
+  const boats = () => w.nearbyMessage().boats.map((b) => [b.mmsi, b.age]);
+  report('239000001', at(EQUATOR, 120));
+  report('244000001', at(EQUATOR, 10)); // her own AIS
+  second();
+  assert.deepEqual([reads, events, boats()], [1, ['tick', 'nearby'], []], 'no fix of her own yet: none');
+  seconds(28);
+  second(EQUATOR);
+  assert.deepEqual([reads, events.filter((e) => e === 'nearby').length, boats()], [1, 1, []], 'a fix now, but not read again before 30 s');
+  second(EQUATOR);
+  assert.deepEqual([reads, events.slice(-2), boats()], [2, ['tick', 'nearby'], [[239000001, 31]]], 'her own MMSI left out');
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  seconds(600);
+  assert.deepEqual([reads, boats()], [22, [[239000001, 631]]], 'with a watch on, around her last fix, 10 minutes old');
+  w.stop();
+  const emitted = events.length;
+  time.advance(60 * 1000);
+  w.tick();
+  assert.deepEqual([reads, events.length], [22, emitted], 'stopped: nothing read, nothing told');
+});
+
+test('the boats nearby: a tree that cannot be read is logged, and the boats are told all the same', (t) => {
+  const getPath = () => {
+    throw new Error('no tree');
+  };
+  const { w, second, debug } = newWatch(t, { app: { getPath } });
+  let told = 0;
+  w.on('nearby', () => { told += 1; });
+  second(EQUATOR);
+  assert.equal(told, 1);
+  assert.ok(debug.includes('anchor watch: the boats nearby could not be read (no tree)'));
+  assert.deepEqual(w.nearbyMessage(), { type: 'nearby', boats: [] });
+  assert.notEqual(w.checkedMono, null, 'judged as ever');
 });
 
 test('listeners that throw: the stereo still told, the other listeners still called, and nothing thrown out of a tick or a command', (t) => {
