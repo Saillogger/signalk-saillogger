@@ -7,7 +7,7 @@ const path = require('path');
 const { Watch, TEST_CONFIRM_MS, TEST_PLAY_MS } = require('../lib/anchor/watch');
 const { SILENCE_MS } = require('../lib/anchor/judge');
 const { GNSS_CURRENT_MS } = require('../lib/clock');
-const { controlledClock, BASE } = require('./helpers/fakes');
+const { FakeApp, controlledClock, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 const { SELF, EQUATOR, at, n2kFix, recordingStereo } = require('./helpers/anchor');
 
@@ -65,6 +65,46 @@ function newWatch(t, options = {}) {
 
 const stateFile = (dir) => path.join(dir, 'anchor-watch', 'state.json');
 const readState = (dir) => JSON.parse(fs.readFileSync(stateFile(dir), 'utf8'));
+
+const DEG = Math.PI / 180;
+const MINUTE = 60 * 1000;
+const HEADING = 'navigation.headingTrue';
+const MAGNETIC = 'navigation.headingMagnetic';
+const SOG = 'navigation.speedOverGround';
+const AWS = 'environment.wind.speedApparent';
+const AWA = 'environment.wind.angleApparent';
+const TWS = 'environment.wind.speedTrue';
+const TWD = 'environment.wind.directionTrue';
+// NOAA's WMM2025 test values: a declination of 17.49° west here, at sea level, at 2027.5.
+const WEST = Object.freeze({ lat: -13, lon: -59 });
+const MID_2027 = Date.UTC(2027, 6, 2, 12);
+
+/** Readings of Signal K's, `values`, { path: value }, as one delta. */
+function readingsDelta(values) {
+  const list = Object.entries(values).map(([p, value]) => ({ path: p, value }));
+  return { context: 'vessels.self', updates: [{ $source: 'test.wind', timestamp: new Date(BASE).toISOString(), values: list }] };
+}
+
+/** Once what is due in this go is done. */
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+/**
+ * A watch as newWatch's, subscribed to `signalk`, a Signal K that hands it
+ * each value of an update as a delta of its own, as Signal K does, and
+ * `replay`, deltas, as it subscribes: `await send(values)` sends it
+ * readings, { path: value }, as one update, now, and lets it hear them.
+ */
+function subscribed(t, { replay = [], ...options } = {}) {
+  const signalk = new FakeApp({ perPath: true });
+  signalk.replay = replay;
+  const h = newWatch(t, { ...options, app: { subscriptionmanager: signalk.subscriptionmanager } });
+  h.signalk = signalk;
+  h.send = async (values) => {
+    signalk.pushDelta(readingsDelta(values));
+    await settled();
+  };
+  return h;
+}
 
 test('a drop, a drag raised and silenced, then a weigh: the answers, the state and what is saved', (t) => {
   const { w, dir, until, seconds, alarms } = newWatch(t);
@@ -703,6 +743,310 @@ test('the boat: her latest usable fix, kept through fixes that do not qualify un
   assert.deepEqual(w.state().boat, { position: EQUATOR, fixAge: 59 }, 'fixes with no GPS: the usable one, 59 s old');
   time.advance(1001);
   assert.deepEqual(w.state().boat, {}, 'over a minute old: left out');
+});
+
+test('the boat: a magnetic heading, Signal K having no variation, made true with the World Magnetic Model at her latest fix, however old: west, less than the magnetic', async (t) => {
+  const { w, second, seconds, send } = subscribed(t, { wall0: MID_2027 });
+  await send({ [MAGNETIC]: 100 * DEG });
+  assert.deepEqual(w.state().boat, {}, 'no fix yet: no heading');
+  second(WEST);
+  assert.deepEqual(w.state().boat, { position: WEST, fixAge: 0, heading: 82.5 }, '100° less 17.49° west');
+  await send({ [AWS]: 5, [AWA]: 30 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 112.5, max: 5 }, 'where the wind comes from, by that heading');
+  seconds(61);
+  assert.deepEqual(w.state().boat, {}, 'the heading over a minute old');
+  await send({ [MAGNETIC]: 100 * DEG });
+  assert.deepEqual(w.state().boat, { heading: 82.5 }, 'her fix over a minute old');
+  await send({ 'navigation.magneticVariation': 2 * DEG });
+  assert.equal(w.state().boat.heading, 102, 'Signal K\'s variation first');
+});
+
+test('the boat: the World Magnetic Model taken for the date of the GNSS time from the receiver followed, not of a system clock that is off', async (t) => {
+  const { w, send, second } = subscribed(t, { wall0: Date.UTC(2020, 0, 1) });
+  await send({ [MAGNETIC]: 100 * DEG });
+  second(WEST);
+  assert.equal(w.state().boat.heading, 82.9, 'a system clock still in 2020: the model for 2025.0, its first date');
+  const fix = n2kFix(A, WEST);
+  fix.updates[0].values.push({ path: 'navigation.datetime', value: new Date(MID_2027).toISOString() });
+  w.onDelta(fix);
+  assert.equal(w.state().boat.heading, 82.5, 'the GNSS time: mid-2027, 17.49° west');
+});
+
+test('the wind: none without a reading; at rest, the apparent wind, coming from her heading turned by its angle; m/s to 1 decimal, degrees true under 360', async (t) => {
+  const { w, send, time } = subscribed(t);
+  assert.equal(w.state().wind, undefined, 'no reading: no wind');
+  await send({ [HEADING]: 200 * DEG, [SOG]: 0 });
+  assert.equal(w.state().wind, undefined, 'no wind reading: no wind');
+  await send({ [AWS]: 6.44, [AWA]: 15 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 6.4, direction: 215, max: 6.4 });
+  assert.deepEqual(Object.keys(w.state()), ['type', 'anchor', 'channels', 'boat', 'wind', 'settings']);
+  time.advance(10000);
+  await send({ [AWS]: 5, [AWA]: -40 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 160, max: 6.4 }, 'off her port bow');
+  time.advance(10000);
+  await send({ [HEADING]: 350 * DEG });
+  await send({ [AWS]: 5, [AWA]: 15 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 5, max: 6.4 }, 'past north');
+  time.advance(10000);
+  await send({ [AWS]: 5, [AWA]: 9.96 * DEG });
+  assert.equal(w.state().wind.direction, 0, 'under 360');
+});
+
+test('the wind: its speed and where it comes from, the means of its readings in the last 10 s, each counted as it arrives, between ticks too', async (t) => {
+  const { w, send, time, second } = subscribed(t);
+  await send({ [HEADING]: 180 * DEG });
+  for (const [speed, angle] of [[4, 10], [5, 20], [6, 30], [9, 40]]) {
+    time.advance(200);
+    await send({ [AWS]: speed, [AWA]: angle * DEG });
+  }
+  second();
+  assert.deepEqual(w.state().wind, { speed: 6, direction: 205, max: 9 }, 'four readings between two ticks');
+  await send({ [AWS]: 1, [AWA]: 25 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 205, max: 9 }, 'a fifth, in a second of its own: each reading counts the same');
+  await send({ [HEADING]: 300 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 205, max: 9 }, 'her heading since: each reading turned true with hers at the time');
+});
+
+test('the wind: a reading 10 s old drops out of its means; with none left, no speed and no direction, its highest kept', async (t) => {
+  const { w, send, time } = subscribed(t);
+  await send({ [HEADING]: 90 * DEG });
+  await send({ [AWS]: 2, [AWA]: 0 });
+  time.advance(5000);
+  await send({ [AWS]: 4, [AWA]: 90 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 3, direction: 135, max: 4 });
+  time.advance(4999);
+  assert.deepEqual(w.state().wind, { speed: 3, direction: 135, max: 4 }, 'the first 9.999 s old');
+  time.advance(1);
+  assert.deepEqual(w.state().wind, { speed: 4, direction: 180, max: 4 }, 'the first 10 s old: out');
+  time.advance(5000);
+  assert.deepEqual(w.state().wind, { max: 4 }, 'none in the last 10 s');
+});
+
+test('the wind: where it comes from, the mean of its readings\' directions alone, not weighted by their speeds: 350° and 10° make 0°, not 180°; opposite ones cancel, and make none', async (t) => {
+  const { w, send, time } = subscribed(t);
+  await send({ [HEADING]: 0 });
+  await send({ [AWS]: 3, [AWA]: -10 * DEG });
+  await send({ [AWS]: 9, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 6, direction: 0, max: 9 }, '350° at 3 m/s and 10° at 9 m/s');
+  time.advance(10000);
+  await send({ [AWS]: 5, [AWA]: 0 });
+  await send({ [AWS]: 7, [AWA]: Math.PI });
+  assert.deepEqual(w.state().wind, { speed: 6, max: 9 }, '0° and 180°: none');
+  await send({ [AWS]: 6, [AWA]: 90 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 6, direction: 90, max: 9 }, 'with a third, at 90°: 90°');
+  time.advance(10000);
+  for (const angle of [0, 120, 240]) await send({ [AWS]: 6, [AWA]: angle * DEG });
+  assert.deepEqual(w.state().wind, { speed: 6, max: 9 }, 'three 120° apart: none');
+});
+
+test('the wind: motoring into still air, a speed of 0 and no direction; under way, worked out along her bow with her speed over ground at most 10 s old, else 0', async (t) => {
+  const { w, send, time } = subscribed(t);
+  await send({ [HEADING]: 90 * DEG, [SOG]: 3 });
+  await send({ [AWS]: 3, [AWA]: 0 });
+  assert.deepEqual(w.state().wind, { speed: 0, max: 0 }, 'only the wind of her own way');
+  await send({ [AWS]: 3 * Math.SQRT2, [AWA]: 45 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 1.5, direction: 180, max: 3 }, '3 m/s on her starboard beam, felt 45° off her bow; the still air, from nowhere, no direction');
+  time.advance(10000);
+  await send({ [AWS]: 3 * Math.SQRT2, [AWA]: 45 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 3, direction: 180, max: 3 }, 'her speed over ground 10 s old');
+  await send({ [SOG]: 3 });
+  time.advance(10001);
+  await send({ [AWS]: 3 * Math.SQRT2, [AWA]: 45 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 4.2, direction: 135, max: 4.2 }, 'over 10 s old: 0');
+});
+
+test('the wind: Signal K\'s true wind speed and direction first, each on its own, while under 10 s old, the apparent wind then no reading of either; a speed told as 0 has no direction', async (t) => {
+  const { w, send, time } = subscribed(t);
+  await send({ [HEADING]: 200 * DEG, [SOG]: 0, [AWS]: 6, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 6, direction: 210, max: 6 });
+  time.advance(10000);
+  await send({ [TWS]: 7.26 });
+  await send({ [AWS]: 9, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 7.3, direction: 210, max: 7.3 }, 'the speed Signal K\'s, the direction from the apparent wind');
+  await send({ [TWD]: 300 * DEG });
+  await send({ [AWS]: 9, [AWA]: 60 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 7.3, direction: 255, max: 7.3 }, 'and then the direction Signal K\'s too');
+  time.advance(9000);
+  await send({ [AWS]: 9, [AWA]: 60 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 7.3, direction: 255, max: 7.3 }, 'Signal K\'s 9 s old: still theirs');
+  time.advance(1001);
+  await send({ [AWS]: 6, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 6, direction: 210, max: 7.3 }, 'Signal K\'s over 10 s old: from the apparent wind');
+  await send({ [TWS]: -1 });
+  await send({ [AWS]: 8, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 7, direction: 210, max: 8 }, 'a true wind speed under 0: none, the apparent wind\'s counting');
+  time.advance(10000);
+  await send({ [TWS]: 0.04, [TWD]: 90 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 0, max: 8 }, 'under 0.05 m/s');
+});
+
+test('the wind: no direction without her heading, from a reading under a minute old, or Signal K\'s true wind direction; no reading from a speed with its angle over 10 s old', async (t) => {
+  const { w, send, time } = subscribed(t);
+  await send({ [AWS]: 8, [AWA]: 30 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 8, max: 8 }, 'no heading: no direction');
+  await send({ [TWD]: 45 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 8, direction: 45, max: 8 }, 'Signal K\'s direction, without her heading');
+  time.advance(10001);
+  await send({ [AWS]: 9 });
+  assert.deepEqual(w.state().wind, { max: 8 }, 'a speed with its angle over 10 s old: no reading');
+  await send({ [HEADING]: 90 * DEG });
+  time.advance(50000);
+  await send({ [AWS]: 8, [AWA]: 30 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 8, direction: 120, max: 8 }, 'her heading 50 s old');
+  time.advance(10001);
+  await send({ [AWS]: 8, [AWA]: 30 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 8, max: 8 }, 'over a minute old: no direction');
+});
+
+test('the wind: readings replayed as the watch subscribes have no age, so they are never fresh, and never count toward its means or its highest', async (t) => {
+  const replay = [readingsDelta({ [TWS]: 20, [AWS]: 20, [AWA]: 0, [SOG]: 0, [HEADING]: 0 })];
+  const { w, send } = subscribed(t, { replay });
+  assert.deepEqual(w.readings.get(TWS), { value: 20, age: null }, 'taken, with no age');
+  assert.equal(w.state().wind, undefined);
+  await send({ [AWA]: 10 * DEG });
+  assert.equal(w.state().wind, undefined, 'a fresh angle, with a replayed speed: none');
+  await send({ [AWS]: 5 });
+  assert.deepEqual(w.state().wind, { speed: 5, max: 5 }, 'the replayed 20 m/s never counted, nor the replayed heading');
+});
+
+test('the wind\'s highest: the strongest single reading as each arrives, shown at once, its mean barely moved; kept 59 minutes at least, never an hour; none in an hour, no wind', async (t) => {
+  const { w, send, time, second } = subscribed(t);
+  let gust;
+  for (let i = 0; i < 50; i++) {
+    time.advance(100);
+    if (i === 37) gust = time.mono;
+    await send({ [AWS]: i === 37 ? 12.34 : 5, [AWA]: 0 });
+  }
+  second();
+  assert.deepEqual(w.state().wind, { speed: 5.1, max: 12.3 }, 'one gust among 50 readings, 10 a second');
+  time.advance(gust + 30 * MINUTE - time.mono);
+  await send({ [AWS]: 4, [AWA]: 0 });
+  const later = time.mono;
+  time.advance(gust + 59 * MINUTE - time.mono);
+  assert.deepEqual(w.state().wind, { max: 12.3 }, 'the gust 59 minutes old');
+  time.advance(MINUTE);
+  assert.deepEqual(w.state().wind, { max: 4 }, 'an hour old: forgotten');
+  time.advance(later + 60 * MINUTE - time.mono);
+  assert.equal(w.state().wind, undefined, 'no reading in the last hour');
+  for (let i = 0; i < 3 * 360; i++) {
+    time.advance(10000);
+    await send({ [AWS]: i % 7, [AWA]: 0 });
+  }
+  assert.equal(w.wind._minutes.length, 60, 'three hours of readings: the highest of each of the last 60 minutes');
+  assert.equal(w.state().wind.max, 6);
+});
+
+test('the wind: a source of 1,000 readings a second, for 20 s: its means and highest as ever, kept in the sums of 10 seconds and a highest a minute', async (t) => {
+  const { w, send, time } = subscribed(t);
+  await send({ [HEADING]: 0 });
+  for (let i = 0; i < 20000; i++) {
+    time.advance(1);
+    await send(i % 2 ? { [AWS]: 6, [AWA]: 10 * DEG } : { [AWS]: 4, [AWA]: -10 * DEG });
+  }
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 0, max: 6 });
+  assert.equal(w.wind._seconds.length, 10, 'the sums of the last 10 seconds');
+  assert.equal(w.wind._minutes.length, 1);
+});
+
+test('the wind, each value of an update handed over as a delta of its own, as Signal K does: a reading an update once its values are all in, its speed with its own angle; turning under way, no false gust', async (t) => {
+  const { w, send } = subscribed(t);
+  const readings = () => w.wind._seconds.reduce((n, s) => n + s.speeds, 0);
+  await send({ [HEADING]: 180 * DEG, [SOG]: 3 });
+  await send({ [AWS]: 2, [AWA]: 180 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 0, max: 5 }, 'running at 3 m/s before 5 m/s from the north: 2 m/s from astern');
+  await send({ [HEADING]: 0 });
+  await send({ [AWS]: 8, [AWA]: 0 });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 0, max: 5 }, 'turned into it: 8 m/s from ahead, never 8 m/s with the angle before, 11 m/s');
+  assert.equal(readings(), 2, 'a reading a frame, not one a value');
+});
+
+test('the wind: frames handed over in one go, as a gateway\'s chunk of data brings them, a reading each, so a gust in an earlier one counts; a frame on its own, its speed and angle each a delta, one reading', async (t) => {
+  const { w, signalk } = subscribed(t);
+  const readings = () => w.wind._seconds.reduce((n, s) => n + s.speeds, 0);
+  signalk.pushDelta(readingsDelta({ [HEADING]: 0 }));
+  for (const speed of [5, 14, 5.2]) signalk.pushDelta(readingsDelta({ [AWS]: speed, [AWA]: 30 * DEG }));
+  await settled();
+  assert.equal(readings(), 3, 'three frames in one go');
+  assert.deepEqual(w.state().wind, { speed: 8.1, direction: 30, max: 14 }, 'the gust in the second');
+  signalk.pushDelta(readingsDelta({ [AWS]: 7.8, [AWA]: 30 * DEG }));
+  await settled();
+  assert.equal(readings(), 4, 'a frame on its own');
+  assert.deepEqual(w.state().wind, { speed: 8, direction: 30, max: 14 });
+});
+
+test('the wind: frames under way handed over in one go, each its angle first: each speed with its own angle, so no false gust', async (t) => {
+  const { w, signalk } = subscribed(t);
+  signalk.pushDelta(readingsDelta({ [HEADING]: 0, [SOG]: 3 }));
+  for (const [angle, speed] of [[0, 8], [180, 2], [0, 8]]) signalk.pushDelta(readingsDelta({ [AWA]: angle * DEG, [AWS]: speed }));
+  await settled();
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 0, max: 5 }, '5 m/s from ahead, from astern, from ahead: never 11 m/s, nor 1');
+});
+
+test('the wind: a true wind another plugin works out, handed over in the middle of a frame as its speed comes: the frame not torn', async (t) => {
+  const { w, send, signalk } = subscribed(t);
+  let derived = null; // what the other plugin hands Signal K as the next apparent wind speed comes
+  signalk.subscriptionmanager.subscribe({ context: 'vessels.self', subscribe: [{ path: AWS, policy: 'instant' }] }, [], () => {}, () => {
+    const values = derived;
+    derived = null;
+    if (values) signalk.pushDelta(readingsDelta(values));
+  });
+  await send({ [HEADING]: 180 * DEG, [SOG]: 3 });
+  await send({ [AWS]: 2, [AWA]: 180 * DEG });
+  await send({ [HEADING]: 0 });
+  derived = { [TWS]: 5, [TWD]: 0 };
+  await send({ [AWS]: 8, [AWA]: 0 });
+  assert.deepEqual(w.state().wind, { speed: 5, direction: 0, max: 5 }, 'never 8 m/s with the angle before, 11 m/s');
+});
+
+test('the wind: with Signal K\'s true wind speed but not its direction, none from an apparent wind worked out as still', async (t) => {
+  const { w, send } = subscribed(t);
+  await send({ [HEADING]: 90 * DEG, [SOG]: 3, [TWS]: 4 });
+  await send({ [AWS]: 3, [AWA]: 0 });
+  assert.deepEqual(w.state().wind, { speed: 4, max: 4 }, 'motoring at 3 m/s into 3 m/s from ahead: from nowhere');
+  await send({ [AWS]: 3 * Math.SQRT2, [AWA]: 45 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 4, direction: 180, max: 4 }, 'once it blows from her beam');
+});
+
+test('the wind: its speed never told above its highest, though the mean of identical readings can come out a hair above them; and its highest the readings\' alone, so never stepping down as a mean leaves', async (t) => {
+  const { w, send, time } = subscribed(t);
+  const each = Math.hypot(1.05 * Math.cos(10 * DEG), 1.05 * Math.sin(10 * DEG));
+  assert.equal(each, 1.0499999999999998, 'each reading, worked out from the apparent wind');
+  assert.equal(Array(10).fill(each).reduce((sum, speed) => sum + speed) / 10, 1.05, 'ten of them, their mean as worked out');
+  for (let i = 0; i < 10; i++) await send({ [AWS]: 1.05, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 1, max: 1 }, 'their mean no higher than they are');
+  time.advance(10000);
+  assert.deepEqual(w.state().wind, { max: 1 }, 'gone from the last 10 s');
+  await send({ [AWS]: 1, [AWA]: 10 * DEG });
+  time.advance(5000);
+  for (let i = 0; i < 10; i++) await send({ [AWS]: 1.05, [AWA]: 10 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 1, max: 1 }, 'a lower reading, then the same ten');
+  time.advance(5000);
+  assert.deepEqual(w.state().wind, { speed: 1, max: 1 }, 'the lower reading gone, none since: their mean no higher than they are');
+  time.advance(5000);
+  assert.deepEqual(w.state().wind, { max: 1 });
+});
+
+test('the wind: Signal K\'s true wind direction no reading while its true wind speed is 0, as many send north in a dead calm', async (t) => {
+  const { w, send } = subscribed(t);
+  await send({ [TWS]: 4, [TWD]: 90 * DEG });
+  await send({ [TWS]: 0, [TWD]: 0 });
+  assert.deepEqual(w.state().wind, { speed: 2, direction: 90, max: 4 }, 'the calm\'s north left out: 90°, not 45°');
+  await send({ [TWD]: 0 });
+  assert.deepEqual(w.state().wind, { speed: 2, direction: 90, max: 4 }, 'nor one on its own while the speed is 0');
+  await send({ [TWS]: 2, [TWD]: 180 * DEG });
+  assert.deepEqual(w.state().wind, { speed: 2, direction: 135, max: 4 }, 'a puff: counted');
+});
+
+test('the wind: nothing taken once the watch stops, not even a reading due from the go it stops in', async (t) => {
+  const { w, send, signalk, time } = subscribed(t);
+  await send({ [AWS]: 5, [AWA]: 0 });
+  signalk.pushDelta(readingsDelta({ [AWS]: 9, [AWA]: 0 }));
+  w.stop();
+  await settled();
+  assert.equal(w.wind.max(time.mono), 5, 'the reading due as it stopped: never heard');
+  signalk.subscriptions[0].callback(readingsDelta({ [AWS]: 12 }));
+  await settled();
+  assert.equal(w.readings.get(AWS).value, 9, 'a delta handed over after it stopped: not taken');
 });
 
 test('the track: a point each 10 s from a 1 Hz GPS, with or without a watch on; never the same fix twice; none without a usable fix', (t) => {

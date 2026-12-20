@@ -24,11 +24,16 @@ function controlledClock(start = BASE) {
  * getSelfPath, a subscription manager that records rows and lets the test
  * push deltas, the delta input handlers, the delta cache's source names,
  * the sources, the events, the status calls, and what the plugin would
- * put into Signal K's data.
+ * put into Signal K's data. With `perPath`, a subscription is handed each
+ * value of an update as a delta of its own, one after the other in one go,
+ * as Signal K hands them; else each delta whole.
  */
 class FakeApp extends EventEmitter {
-  constructor({ dataDir, self = {}, vessels = {}, version = '2.37.0', selfContext = SELF_CONTEXT, sources = null } = {}) {
+  constructor({
+    dataDir, self = {}, vessels = {}, version = '2.37.0', selfContext = SELF_CONTEXT, sources = null, perPath = false,
+  } = {}) {
     super();
+    this.perPath = perPath;
     this.dataDir = dataDir;
     this.selfTree = self;
     this.vessels = vessels;
@@ -54,7 +59,7 @@ class FakeApp extends EventEmitter {
         unsubscribes.push(() => {
           sub.active = false;
         });
-        for (const delta of this.replay) {
+        for (const delta of this.replay.flatMap((d) => this._handed(d))) {
           if (command.subscribe.some((row) => delta.updates.some((u) => u.values.some((v) => v.path === row.path)))) {
             callback(delta);
           }
@@ -142,11 +147,19 @@ class FakeApp extends EventEmitter {
     };
     step(0, delta);
     if (!out) return null;
-    for (const sub of this.subscriptions) {
-      const asked = (p) => sub.command.subscribe.some((row) => row.path === p);
-      if (sub.active && out.updates.some((u) => (u.values || []).some((v) => asked(v.path)))) sub.callback(out);
+    for (const handed of this._handed(out)) {
+      for (const sub of this.subscriptions) {
+        const asked = (p) => sub.command.subscribe.some((row) => row.path === p);
+        if (sub.active && handed.updates.some((u) => (u.values || []).some((v) => asked(v.path)))) sub.callback(handed);
+      }
     }
     return out;
+  }
+
+  /** `delta` as a subscription is handed it: whole, or with perPath each value of each update as a delta of its own. */
+  _handed(delta) {
+    if (!this.perPath) return [delta];
+    return delta.updates.flatMap((u) => (u.values || []).map((v) => ({ ...delta, updates: [{ ...u, values: [v] }] })));
   }
 
   /** Sends a delta to every live subscription that asked for one of its paths. */

@@ -32,7 +32,9 @@ While it is paired, the Anchor Alarm App opens sessions with the plugin on its w
 
 While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it only to the Anchor Alarm App when it connects, so that it can show where the boat has been. Unpairing or a restart forgets it.
 
-It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and forgets a boat it has not heard for an hour. It sends those within 300 metres only to the Anchor Alarm App, when it connects and every 30 seconds, so that it can show the boats around yours and where each has lain at anchor. Unpairing or a restart forgets them.
+It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and forgets a boat it has not heard for an hour. It sends those within 300 metres only to the Anchor Alarm App, when it connects and every 30 seconds, so that it can show the boats around yours, their length and beam, and where each has lain at anchor. Unpairing or a restart forgets them.
+
+It also sends the Anchor Alarm App the boat's heading, so that it can show which way the boat is pointing, and the true wind: its speed and the direction it comes from, each averaged over the last 10 seconds so that they hold steady, and the strongest gust of the last hour, which the plugin keeps in memory only. Where Signal K has a magnetic heading but no magnetic variation, the plugin makes the heading true with NOAA's World Magnetic Model (WMM2025) at the boat's position.
 
 ## Anchor alarm on a Fusion stereo
 

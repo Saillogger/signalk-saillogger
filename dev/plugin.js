@@ -4,9 +4,10 @@
  * Licensed under the Apache License, Version 2.0 (see LICENSE).
  *
  * The plugin outside Signal K, to try Anchor Alarm by Saillogger against it
- * on a Mac: the real plugin, with the fake Signal K of the tests, its local
- * API and watch port on 127.0.0.1, already paired with a made-up Collector
- * ID. Not part of the package.
+ * on a Mac: the real plugin, with the fake Signal K of the tests, handing
+ * its subscriptions each value on its own as Signal K does, its local API
+ * and watch port on 127.0.0.1, already paired with a made-up Collector ID.
+ * Not part of the package.
  *
  *   node dev/plugin.js [--dir DIR] [--api-port PORT] [--watch-port PORT]
  *
@@ -20,6 +21,11 @@
  *
  *   {"position": {"lat": 36.93, "lon": 24.69}}   a fix, now
  *   {"heading": 214}                              her heading, in degrees true
+ *   {"headingMagnetic": 211}                      her heading, in degrees
+ *                    magnetic, made true with the World Magnetic Model at
+ *                    her latest fix, so none before her first
+ *   {"wind": {"speed": 6.2, "angle": -30}}        the apparent wind, in m/s
+ *                    and in degrees off her bow, positive to starboard
  *   {"phones": [{"keyId", "key", "role", "member"}]}
  *                    her phones list, in place of the one before; a session
  *                    whose key it no longer has is closed
@@ -27,9 +33,12 @@
  *                    stops the watch's checks, its sessions staying up, or
  *                    runs them again
  *
- * A fix a second, from a shell:
+ * A line may hold several, taken in the order above, so a heading comes
+ * before the wind it turns true. The wind's speed and direction are the
+ * means of its readings in the last 10 s: send it each second, as a wind
+ * sensor would. A fix and the wind each second, from a shell:
  *
- *   while sleep 1; do echo '{"position":{"lat":36.93,"lon":24.69}}'; done | node dev/plugin.js
+ *   while sleep 1; do echo '{"position":{"lat":36.93,"lon":24.69},"wind":{"speed":6.2,"angle":-30}}'; done | node dev/plugin.js
  *
  * Saillogger is SAILLOGGER_API_URL when set, for a fake of it; else an
  * address on this machine where nothing answers, so that the made-up
@@ -52,6 +61,8 @@ const { FakeApp, testRuntime } = require('../test/helpers/fakes');
 const COLLECTOR_ID = 'DEVBOAT00000000000'; // made up
 const NOWHERE = 'http://127.0.0.1:9/api/v2/collector'; // nothing answers there
 const GPS = 'dev.gps';
+const COMPASS = 'dev.compass';
+const WIND = 'dev.wind';
 
 const log = (line) => process.stderr.write(`${line}\n`);
 
@@ -83,9 +94,14 @@ function pair(dir) {
   file.write(newLink({ source: 'app', collectorId: COLLECTOR_ID, anchorOnly: true, label: 'Dev Boat', device: makeDeviceKey() }));
 }
 
-/** A delta from the receiver, now. */
-function delta(app, values) {
-  return { context: app.selfContext, updates: [{ $source: GPS, timestamp: new Date().toISOString(), values }] };
+/** A delta from `source`, the receiver unless given, now. */
+function delta(app, values, source = GPS) {
+  return { context: app.selfContext, updates: [{ $source: source, timestamp: new Date().toISOString(), values }] };
+}
+
+/** Degrees as radians. */
+function radians(degrees) {
+  return (degrees * Math.PI) / 180;
 }
 
 /** One line from stdin. */
@@ -93,8 +109,8 @@ function take(runtime, app, message) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('a JSON object a line');
   const parts = runtime.parts;
   if (!parts) throw new Error('not paired');
-  const known = ['position', 'heading', 'phones', 'checks'].filter((key) => key in message);
-  if (!known.length) throw new Error('position, heading, phones or checks');
+  const known = ['position', 'heading', 'headingMagnetic', 'wind', 'phones', 'checks'].filter((key) => key in message);
+  if (!known.length) throw new Error('position, heading, headingMagnetic, wind, phones or checks');
   if ('position' in message) {
     const { lat, lon } = message.position || {};
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new Error('position: {"lat", "lon"}, in degrees');
@@ -107,7 +123,21 @@ function take(runtime, app, message) {
   }
   if ('heading' in message) {
     if (!Number.isFinite(message.heading)) throw new Error('heading: in degrees true');
-    app.pushDelta(delta(app, [{ path: 'navigation.headingTrue', value: (message.heading * Math.PI) / 180 }]));
+    app.pushDelta(delta(app, [{ path: 'navigation.headingTrue', value: radians(message.heading) }]));
+  }
+  if ('headingMagnetic' in message) {
+    if (!Number.isFinite(message.headingMagnetic)) throw new Error('headingMagnetic: in degrees magnetic');
+    app.pushDelta(delta(app, [{ path: 'navigation.headingMagnetic', value: radians(message.headingMagnetic) }], COMPASS));
+  }
+  if ('wind' in message) {
+    const { speed, angle } = message.wind || {};
+    if (!Number.isFinite(speed) || speed < 0 || !Number.isFinite(angle)) {
+      throw new Error('wind: {"speed", "angle"}, in m/s and in degrees off her bow, positive to starboard');
+    }
+    app.pushDelta(delta(app, [
+      { path: 'environment.wind.speedApparent', value: speed },
+      { path: 'environment.wind.angleApparent', value: radians(angle) },
+    ], WIND));
   }
   if ('phones' in message) {
     if (!Array.isArray(message.phones)) throw new Error('phones: a list');
@@ -137,7 +167,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const url = apiUrl();
   pair(args.dir);
-  const app = new FakeApp({ dataDir: args.dir });
+  const app = new FakeApp({ dataDir: args.dir, perPath: true });
   let shown = null;
   const show = (line) => {
     if (line !== shown) log(`status: ${line}`);

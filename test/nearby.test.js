@@ -18,14 +18,21 @@ const HOUR = 60 * MINUTE;
 const OWN_MMSI = 244000001;
 const NORTH_EAST = Math.PI / 4;
 
-/** A vessel as Signal K's tree has an AIS target: her MMSI, as Signal K gives it, a position reported at `t`, a name and a heading. */
-function vessel(mmsi, position, t, { name, heading } = {}) {
+/**
+ * A vessel as Signal K's tree has an AIS target: her MMSI, as Signal K gives
+ * it, a position reported at `t`, a name, a heading, and her design: a
+ * length overall and a beam, or `design` whole.
+ */
+function vessel(mmsi, position, t, { name, heading, length, beam, design } = {}) {
   const v = {
     mmsi: String(mmsi),
     navigation: { position: { value: { latitude: position.lat, longitude: position.lon }, timestamp: new Date(t).toISOString() } },
   };
   if (heading !== undefined) v.navigation.headingTrue = { value: heading };
   if (name !== undefined) v.name = name;
+  if (length !== undefined) v.design = { ...v.design, length: { value: { overall: length } } };
+  if (beam !== undefined) v.design = { ...v.design, beam: { value: beam } };
+  if (design !== undefined) v.design = design;
   return v;
 }
 
@@ -174,6 +181,38 @@ test('the message: exactly its members, the ages whole seconds and at least 0, p
   ], 'nothing unknown: a name of blanks left out, a report from the future of age 0');
   assert.deepEqual(message.boats.slice(2).map((b) => [b.mmsi, b.heading]), [[237000001, 270], [237000002, 0], [237000003, 10], [237000004, undefined]]);
   assert.deepEqual(Object.keys(message.boats[5]), ['mmsi', 'position', 'age', 'line']);
+});
+
+test('the message: her length overall and beam, metres to 1 decimal, as her AIS gives them, after her name; left out when not known, 0, or not a number above 0', () => {
+  const h = nearbyAt();
+  const deg = Math.PI / 180;
+  h.report(239000001, at(EQUATOR, 10), { name: 'TEST TARGET', length: 14.04, beam: 4.26, heading: 208 * deg });
+  h.report(239000002, at(EQUATOR, 20), { length: 12 });
+  h.report(239000003, at(EQUATOR, 30), { beam: 3.5 });
+  h.report(239000004, at(EQUATOR, 40), { length: 0, beam: 0 });
+  h.report(239000005, at(EQUATOR, 50), { length: '14', beam: null });
+  h.report(239000006, at(EQUATOR, 60), { length: -3, beam: NaN });
+  h.report(239000007, at(EQUATOR, 70), { length: 0.04, beam: Infinity });
+  h.report(239000008, at(EQUATOR, 80), { design: { length: { value: 14 }, beam: { value: { overall: 4 } } } });
+  h.report(239000009, at(EQUATOR, 90), { design: 'big' });
+  h.read();
+  const boats = h.boats();
+  assert.deepEqual(boats[0], {
+    mmsi: 239000001, name: 'TEST TARGET', length: 14, beam: 4.3, position: told(at(EQUATOR, 10)), age: 0, heading: 208, line: [],
+  });
+  assert.deepEqual(Object.keys(boats[0]), ['mmsi', 'name', 'length', 'beam', 'position', 'age', 'heading', 'line'], 'in the protocol\'s order');
+  assert.deepEqual(boats.slice(1).map((b) => [b.mmsi, b.length, b.beam]), [
+    [239000002, 12, undefined],
+    [239000003, undefined, 3.5],
+    [239000004, undefined, undefined],
+    [239000005, undefined, undefined],
+    [239000006, undefined, undefined],
+    [239000007, undefined, undefined],
+    [239000008, undefined, undefined],
+    [239000009, undefined, undefined],
+  ]);
+  assert.deepEqual(Object.keys(boats[1]), ['mmsi', 'length', 'position', 'age', 'line']);
+  assert.deepEqual(Object.keys(boats[3]), ['mmsi', 'position', 'age', 'line']);
 });
 
 test('her fixes: one each 5 minutes at most, so one each 6 minutes of AIS\'s 3-minute reports at anchor; her line ends at her newest kept fix, not her report', () => {
