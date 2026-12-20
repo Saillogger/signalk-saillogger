@@ -189,6 +189,8 @@ const MDNS_TIMING = Object.freeze({ probeWaitMs: 0, probeIntervalMs: 5, announce
 // Where the stereo controller looks for stereos in a test that gives none: on loopback, where none answers, and
 // at no interface's broadcast address.
 const NO_STEREOS = Object.freeze({ bind: { address: '127.0.0.1', port: 0 }, target: { address: '127.0.0.1', port: 9 }, interfaces: () => [] });
+// And for their UPnP players: from no address, so that a search sends nothing.
+const NO_PLAYERS = Object.freeze({ addresses: () => [], target: { address: '127.0.0.1', port: 9 } });
 
 /**
  * Runtime options for a test: the local API and the watch port on
@@ -202,7 +204,10 @@ function testRuntime({ env = {}, localApi = {}, mdns = {}, watchPort = {}, stere
     localApi: { port: 0, addresses: () => [LOOPBACK], hostName: 'testhost', ...localApi },
     mdns: { createSocket: () => new FakeSocket(), addresses: () => [LOOPBACK], timing: MDNS_TIMING, ...mdns },
     watchPort: { port: 0, addresses: () => [LOOPBACK], ...watchPort },
-    stereo: { ...stereo, fusion: { ...fusion, network: { ...NO_STEREOS, ...(fusion.network || {}) } } },
+    stereo: {
+      ...stereo,
+      fusion: { ...fusion, network: { ...NO_STEREOS, ...(fusion.network || {}) }, upnp: { ...NO_PLAYERS, ...(fusion.upnp || {}) } },
+    },
     ...rest,
   };
 }

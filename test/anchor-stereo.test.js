@@ -16,7 +16,7 @@ const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, BT, AUX, UPNP
 
 loopbackOnly();
 
-const { StereoController, RESTORE_FILE, silencedTitle, knownZone } = require('../lib/anchor/stereo');
+const { StereoController, RESTORE_FILE, STEREOS_FILE, silencedTitle, knownZone } = require('../lib/anchor/stereo');
 const { TIMING } = require('../lib/fusion/stereo');
 const { BUILT_IN } = require('../lib/fusion/alarm');
 const { silentTrack } = require('../lib/fusion/silent-track');
@@ -36,6 +36,10 @@ const WHO = { member: 'M', name: 'P' };
 // The stand-in stereo as it starts.
 const BEFORE = { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] };
 const SERIAL = '1234567890';
+// UPnP searches from no address, so that they send nothing.
+const NO_PLAYERS = { addresses: () => [], target: { address: '127.0.0.1', port: 9 } };
+// The host's one interface on the boat's network, where the network's searches for UPnP players go from: loopback, with no broadcast address.
+const LOOPBACK_LAN = () => [{ address: '127.0.0.1', netmask: '255.255.255.255' }];
 
 async function until(predicate, what, ms = 6000) {
   const end = Date.now() + ms;
@@ -58,7 +62,7 @@ const SILENT_BYTES = silentTrack(fs.readFileSync(BUILT_IN.get('anchor').file)).l
  * The stand-ins, and the controller sounding for a watch whose clock the
  * test moves: `drag()` drops and drags until the alarm is raised.
  */
-async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
+async function rig(t, { stereo = {}, renderer = {}, dir = null, network = {}, timing = {} } = {}) {
   const lan = await new FakeLan().start();
   const fake = await new FakeStereo({ lan, ...stereo }).start();
   const ssdp = await new FakeSsdp().start();
@@ -69,7 +73,11 @@ async function rig(t, { stereo = {}, renderer = {}, dir = null } = {}) {
     app: {},
     dataDir,
     log: (line) => lines.push(line),
-    fusion: { network: { ...lan.networkOptions, controlPort: fake.port }, upnp: ssdp.upnpOptions, timing: FAST },
+    fusion: {
+      network: { ...lan.networkOptions, controlPort: fake.port, ...network, timing: { ...lan.networkOptions.timing, ...network.timing } },
+      upnp: ssdp.upnpOptions,
+      timing: { ...FAST, ...timing },
+    },
     stopWaitMs: 4000,
   });
   controller.setPhoneClock({ timeZone: 'UTC', hour12: false });
@@ -547,7 +555,7 @@ test('an alarm that finds no stereo while one waits to be put back: fusion-resto
   await until(() => phase() === 'idle', 'given up');
 
   stereoSettings({ on: true });
-  await until(() => controller.status().code === 'stereo_missing', 'none found');
+  await until(() => controller.status().code === 'play_unconfirmed', 'none found, the one found before not reached');
   fromApp({ type: 'weigh', watchId });
   await until(() => phase() === 'idle', 'stopped');
   assert.deepEqual(readKept(file).before, BEFORE, 'still kept');
@@ -613,10 +621,10 @@ test('an alarm after put-backs the stereo did not answer: its own put-back gets 
 });
 
 /** A run started on the same server and data as `controller`'s, as after the plugin restarts: its log lines too. */
-function restarted(t, controller, file) {
+function restarted(t, controller, file, fusion = {}) {
   const lines = [];
   const next = new StereoController({
-    app: controller.app, dataDir: path.dirname(file), log: (line) => lines.push(line), fusion: controller.fusionOptions, stopWaitMs: 4000,
+    app: controller.app, dataDir: path.dirname(file), log: (line) => lines.push(line), fusion: { ...controller.fusionOptions, ...fusion }, stopWaitMs: 4000,
   });
   t.after(() => next.stop());
   return { next, lines };
@@ -751,12 +759,12 @@ test('fusion-restore.json at start for a stereo not on the network, its address 
   assert.deepEqual(stereo.commands().filter(([command]) => command !== 'requestStatus'), [], 'the other still left as it is');
 });
 
-test('the stereo in the state: off as the settings have it; missing once none has answered on the network for about 3 minutes, until one does', async (t) => {
+test('the stereo in the state: off as the settings have it; missing once none has answered on the network for about 3 minutes, until one does; unreachable once one found falls silent', async (t) => {
   const lan = await new FakeLan().start();
   const { clock, time } = controlledClock();
   const options = lan.networkOptions;
   const controller = new StereoController({
-    app: {}, dataDir: tmpdir(t), clock, fusion: { network: { ...options, timing: { ...options.timing, probeEveryMs: 50 } } },
+    app: {}, dataDir: tmpdir(t), clock, fusion: { network: { ...options, timing: { ...options.timing, probeEveryMs: 50 } }, upnp: NO_PLAYERS },
   });
   t.after(async () => {
     await controller.stop();
@@ -778,14 +786,18 @@ test('the stereo in the state: off as the settings have it; missing once none ha
   const fake = await new FakeStereo({ lan, power: false }).start();
   t.after(() => fake.close());
   await until(() => controller.word() === 'ready', 'a stereo in standby answering');
+  fake.hidden = true;
   time.advance(TIMING.missingMs);
-  assert.equal(controller.word(), 'stereo_missing', 'silent since');
+  assert.deepEqual(controller.status(), { canSound: false, why: 'stereo_unreachable', phase: 'idle' }, 'silent since');
+  assert.equal(controller.word(), 'stereo_unreachable');
+  assert.equal(controller.word({ on: false, volume: 14 }), 'off');
 });
 
 test('the stereo\'s word: starting until it confirms, then sounding; ready once put back; a failure\'s code once unconfirmed', (t) => {
   const controller = new StereoController({ app: {}, dataDir: tmpdir(t) });
   const alarm = { state: 'starting', failures: 0, stereo: null };
-  controller._fusionAlarm = () => ({ network: { missing: () => false } });
+  let found = false;
+  controller._fusionAlarm = () => ({ network: { missing: () => false, found: () => found } });
   const word = (status) => {
     Object.assign(alarm, status);
     controller._alarm = status ? { status: () => alarm } : null;
@@ -800,6 +812,10 @@ test('the stereo\'s word: starting until it confirms, then sounding; ready once 
   assert.equal(word({ state: 'playing', failures: 2, unconfirmed: false, stereo: null }), 'starting');
   assert.equal(word({ state: 'retrying', failures: 1, unconfirmed: true, stereo }), 'play_unconfirmed');
   assert.equal(word({ state: 'playing', failures: 2, unconfirmed: true, stereo: null }), 'stereo_missing');
+  found = true;
+  // One found before: lost only as the network has it.
+  assert.equal(word({ state: 'playing', failures: 2, unconfirmed: true, stereo: null }), 'play_unconfirmed');
+  assert.deepEqual(controller.status(), { canSound: true, phase: 'starting', code: 'play_unconfirmed' });
   assert.equal(word({ state: 'retrying', failures: 0, unconfirmed: false }), 'starting');
   assert.equal(word({ state: 'stopping' }), 'ready', 'putting it back');
   assert.equal(word({ state: 'stopped' }), 'ready');
@@ -845,4 +861,237 @@ test('a test of the stereo: answered once the stereo plays the alarm, at the vol
   assert.deepEqual(stereo.state, BEFORE);
   assert.equal(fs.existsSync(file), false);
   assert.equal(w.state().channels.stereo, 'ready');
+});
+
+test('a new run, the stereo no longer answering probes: an alarm sounds on it at the address the earlier run kept, connected at once, not after findMs', async (t) => {
+  const { stereo, controller, lines, file } = await rig(t);
+  await until(() => lines.includes(`Fusion: stereo ${SERIAL} (Test Stereo, Test Model) at 127.0.0.1`), 'the stereo found');
+  await controller.stop();
+  stereo.hidden = true; // its discovery stuck, its control port still answering
+
+  const findMs = 8000;
+  const { next, lines: nextLines } = restarted(t, controller, file, { timing: { ...FAST, findMs } });
+  next.start();
+  next.take({ on: true, volume: 14 });
+  await until(() => next.status().phase === 'audible', 'the alarm audible, well before findMs', findMs - 2000);
+  assert.ok(nextLines.includes(`Fusion: stereo ${SERIAL} has not answered probes: trying its last address, 127.0.0.1`));
+  assert.deepEqual(readKept(path.join(path.dirname(file), STEREOS_FILE)), { version: 1, stereos: [{ serial: SERIAL, ip: '127.0.0.1' }] });
+  next.putBack();
+  await until(() => next.status().phase === 'idle', 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+});
+
+test('a drag before the first round of discovery, no stereo answering probes and none kept: the alarm finds none, then the stereo through its UPnP player once its control port answers there, logged once and its address kept, and sounds on it', async (t) => {
+  const { lines, file, drag, phase } = await rig(t, { stereo: { hidden: true }, network: { interfaces: LOOPBACK_LAN } });
+  const kept = path.join(path.dirname(file), STEREOS_FILE);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  assert.deepEqual(readKept(kept), { version: 1, stereos: [{ serial: SERIAL, ip: '127.0.0.1' }] });
+  assert.equal(fs.statSync(kept).mode & 0o777, 0o600);
+  assert.deepEqual(lines.filter((line) => line.includes('UPnP player')), [`Fusion: stereo ${SERIAL} found through its UPnP player at 127.0.0.1: it does not answer probes`]);
+});
+
+test('a drag at once, the address kept gone stale and the stereo answering no probe: the alarm finds it at the address its UPnP player gives, once its control port answers there, keeps that one, and sounds on it', async (t) => {
+  const dir = tmpdir(t);
+  const kept = path.join(dir, STEREOS_FILE);
+  // Where nothing answers: on loopback, as a test reaches nothing beyond.
+  fs.writeFileSync(kept, JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '127.0.0.2' }] }));
+  const { lines, drag, phase } = await rig(t, { dir, stereo: { hidden: true }, network: { interfaces: LOOPBACK_LAN } });
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  assert.deepEqual(readKept(kept), { version: 1, stereos: [{ serial: SERIAL, ip: '127.0.0.1' }] });
+  assert.ok(lines.includes(`Fusion: stereo ${SERIAL} has not answered probes: trying its last address, 127.0.0.2`));
+  assert.ok(lines.includes(`Fusion: stereo ${SERIAL} found through its UPnP player at 127.0.0.1: it does not answer probes`));
+});
+
+test('an alarm on a stereo that falls silent with a new address, answering no probe: the stereo found through its UPnP player, its connection moved there, and the alarm plays again', async (t) => {
+  const { stereo, controller, lines, drag, phase } = await rig(t, { network: { interfaces: LOOPBACK_LAN } });
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  const played = stereo.played.length;
+  // Its new address: the plugin still has its old one, where nothing answers, as a test reaches nothing beyond loopback.
+  const known = controller._fusion.network.stereo(SERIAL);
+  stereo.hidden = true;
+  known.ip = '127.0.0.2';
+  stereo.disconnectAll();
+  await until(() => stereo.played.length > played && phase() === 'audible', 'the alarm audible again');
+  assert.equal(known.ip, '127.0.0.1');
+  assert.ok(lines.includes(`Fusion: stereo ${SERIAL} found through its UPnP player at 127.0.0.1: it does not answer probes`));
+});
+
+test('an alarm waiting to try again, having found no stereo: it tries again as soon as one announces itself, not once the wait is over', async (t) => {
+  // Its wait after each failure: longer than the test waits.
+  const { stereo, lines, drag, phase } = await rig(t, { stereo: { hidden: true }, timing: { retryMs: [60 * 1000] } });
+  drag();
+  await until(() => lines.some((line) => line.includes('no Fusion stereo answered on the network; trying again')), 'a failure');
+  stereo.hidden = false;
+  stereo.announce();
+  await until(() => phase() === 'audible', 'the alarm audible, well before its wait is over');
+  assert.ok(lines.includes(`Fusion: stereo ${SERIAL} heard: trying again now`));
+});
+
+test('a new run, another stereo the earlier run kept gone: an alarm sounds on the one that answers, not after findMs, as one only remembered is not waited for', async (t) => {
+  const dir = tmpdir(t);
+  // The one gone, where nothing answers on loopback, has the lower serial number.
+  const stereos = [{ serial: '0000000001', ip: '127.0.0.2' }, { serial: SERIAL, ip: '127.0.0.1' }];
+  fs.writeFileSync(path.join(dir, STEREOS_FILE), JSON.stringify({ version: 1, stereos }));
+  const findMs = 8000;
+  const { lines, drag, phase } = await rig(t, { dir, timing: { findMs } });
+  await until(() => lines.includes(`Fusion: stereo ${SERIAL} (Test Stereo, Test Model) at 127.0.0.1`), 'the one that answers heard');
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible, well before findMs', findMs - 2000);
+  assert.ok(lines.includes('Fusion: stereo 0000000001 has not answered probes: trying its last address, 127.0.0.2'));
+  assert.ok(lines.includes(`Fusion: stereo ${SERIAL} at 127.0.0.1 (Test Stereo)`));
+});
+
+test('a stereo waited for, to put it back: put back once the network hears it anew, by an announcement, a check at its address, its UPnP player, or as it is back; not for a status, another stereo, or as stereos go missing', (t) => {
+  const controller = new StereoController({ app: {}, dataDir: tmpdir(t) });
+  let told = null;
+  const putBacks = [];
+  controller._fusion = {
+    network: {
+      watch: (fn) => {
+        told = fn;
+        return () => {
+          told = null;
+        };
+      },
+    },
+    putBack: (record) => {
+      putBacks.push(record.serial);
+      return { finished: new Promise(() => {}), status: () => ({}) };
+    },
+  };
+  for (const kind of ['announcement', 'answered', 'found', 'back']) {
+    controller._alarm = null;
+    controller._record = { serial: SERIAL, ip: '127.0.0.1', before: BEFORE };
+    controller._waitForStereo(false);
+    told(null, 'missing');
+    told({ serial: '2222222222' }, kind);
+    told({ serial: SERIAL }, 'power');
+    assert.equal(putBacks.length, 0, kind);
+    told({ serial: SERIAL }, kind);
+    assert.deepEqual(putBacks, [SERIAL], kind);
+    assert.equal(told, null, `${kind}: no longer waited for`);
+    putBacks.length = 0;
+  }
+});
+
+test('the stereo in the state: one an earlier run kept that answers on its control port only is ready; once it answers neither way for about 3 minutes, unreachable', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, hidden: true }).start();
+  const dir = tmpdir(t);
+  fs.writeFileSync(path.join(dir, STEREOS_FILE), JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '127.0.0.1' }] }));
+  const { clock, time } = controlledClock();
+  const options = lan.networkOptions;
+  const lines = [];
+  const controller = new StereoController({
+    app: {},
+    dataDir: dir,
+    clock,
+    log: (line) => lines.push(line),
+    fusion: { network: { ...options, controlPort: fake.port, timing: { ...options.timing, probeEveryMs: 50 } }, upnp: NO_PLAYERS },
+  });
+  t.after(async () => {
+    await controller.stop();
+    await fake.close();
+    await lan.close();
+  });
+  controller.start();
+  await until(() => fake.connections > 0, 'checked at its address');
+  time.advance(TIMING.missingMs);
+  const checks = fake.connections;
+  await until(() => fake.connections > checks + 1, 'checked again');
+  assert.equal(controller.word(), 'ready', 'heard on its control port');
+  assert.ok(lines.includes(`Fusion: stereo ${SERIAL} at 127.0.0.1 answers on its control port, not to probes`));
+  assert.equal(fake.frames.length, 0, 'nothing sent to it');
+
+  await fake.move({ announce: false }); // its control port gone too
+  await sleep(150); // the checks under way over
+  time.advance(TIMING.missingMs);
+  assert.deepEqual(controller.status(), { canSound: false, why: 'stereo_unreachable', phase: 'idle' });
+  assert.equal(controller.word(), 'stereo_unreachable');
+  assert.equal(controller.word({ on: false, volume: 14 }), 'off');
+});
+
+test('fusion-stereos.json: read as discovery starts, each address remembered; written as a stereo announces itself or is found, only once an address has changed; one that cannot be used removed and logged', (t) => {
+  const dir = tmpdir(t);
+  const kept = path.join(dir, STEREOS_FILE);
+  const lines = [];
+  const stub = () => {
+    const network = { known: [], remembered: [], told: null };
+    network.remember = (serial, ip) => network.remembered.push([serial, ip]);
+    network.watch = (fn) => {
+      network.told = fn;
+      return () => {};
+    };
+    return network;
+  };
+  const keep = (network) => new StereoController({ app: {}, dataDir: dir, log: (line) => lines.push(line) })._keepStereos(network);
+
+  // Documentation addresses: only written to the file, never reached.
+  fs.writeFileSync(kept, JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.10' }, { serial: '2222222222', ip: '192.0.2.11' }] }));
+  const network = stub();
+  keep(network);
+  assert.deepEqual(network.remembered, [[SERIAL, '192.0.2.10'], ['2222222222', '192.0.2.11']]);
+  const written = () => fs.statSync(kept).ino;
+  const first = written();
+  network.known = [{ serial: SERIAL, ip: '192.0.2.10' }, { serial: '2222222222', ip: '192.0.2.11' }];
+  network.told(network.known[0], 'announcement');
+  network.told(network.known[1], 'found');
+  assert.equal(written(), first, 'as it was: not written');
+  network.known = [{ serial: SERIAL, ip: '192.0.2.12' }, { serial: '2222222222', ip: '192.0.2.12' }];
+  network.told(network.known[0], 'power');
+  network.told(null, 'missing');
+  assert.equal(written(), first, 'not for a status, nor as stereos go missing');
+  network.told(network.known[0], 'announcement');
+  assert.deepEqual(readKept(kept), { version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.12' }] }, 'an address for one stereo');
+  assert.equal(fs.statSync(kept).mode & 0o777, 0o600);
+  network.known = [{ serial: SERIAL, ip: '192.0.2.13' }];
+  network.told(network.known[0], 'found');
+  assert.deepEqual(readKept(kept), { version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.13' }] });
+  assert.deepEqual(lines, []);
+
+  const bad = [
+    '{',
+    JSON.stringify({ version: 2, stereos: [] }),
+    JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: 'boat.local' }] }),
+    JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.10' }, { serial: SERIAL, ip: '192.0.2.11' }] }),
+    JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.10' }, { serial: '2222222222', ip: '192.0.2.10' }] }),
+    JSON.stringify({ version: 1, stereos: Array.from({ length: 17 }, (_, i) => ({ serial: `S${i}`, ip: `192.0.2.${i + 1}` })) }),
+  ];
+  for (const text of bad) {
+    fs.writeFileSync(kept, text);
+    const other = stub();
+    keep(other);
+    assert.deepEqual(other.remembered, [], text);
+    assert.equal(fs.existsSync(kept), false, text);
+  }
+  assert.deepEqual(lines, bad.map(() => `${kept} cannot be used: removed, the stereos looked for on the network`));
+});
+
+test('fusion-stereos.json: one that cannot be read left as it is, and logged; a write that fails tried again as a stereo is next heard, by a check too, and logged once; 16 stereos kept at most, as many as it is read with', (t) => {
+  const dir = tmpdir(t);
+  const kept = path.join(dir, STEREOS_FILE);
+  const lines = [];
+  const network = { known: [], told: null };
+  network.remember = () => assert.fail('nothing to remember');
+  network.watch = (fn) => {
+    network.told = fn;
+    return () => {};
+  };
+  fs.mkdirSync(kept); // can be neither read nor written over
+  new StereoController({ app: {}, dataDir: dir, log: (line) => lines.push(line) })._keepStereos(network);
+  assert.equal(fs.statSync(kept).isDirectory(), true, 'left as it is');
+  // Documentation addresses: only written to the file, never reached.
+  network.known = Array.from({ length: 17 }, (_, i) => ({ serial: `S${i}`, ip: `192.0.2.${i + 1}` }));
+  network.told(network.known[0], 'announcement');
+  network.told(network.known[0], 'answered');
+  fs.rmdirSync(kept);
+  network.told(network.known[0], 'answered');
+  assert.deepEqual(readKept(kept), { version: 1, stereos: network.known.slice(0, 16) });
+  assert.deepEqual(lines, [
+    `${kept} cannot be read (EISDIR): the stereos looked for on the network`,
+    `${kept} cannot be written (EISDIR): after a restart, the stereo would be found only if it answers on the network`,
+  ]);
 });

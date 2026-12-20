@@ -63,10 +63,12 @@ function recordingStereo() {
     playing: 'starting',
     taken: false,
     silencer: null,
-    take(settings, silencer) {
+    title: null, // what it was told to show, as it was last taken
+    take(settings, silencer, title = null) {
       this.calls.push(['take', settings]);
       this.taken = settings.on;
       this.silencer = silencer;
+      this.title = title;
     },
     quiet(settings, until) {
       this.calls.push(['quiet', settings, until]);
@@ -76,8 +78,15 @@ function recordingStereo() {
       this.calls.push(['putBack']);
       this.taken = false;
     },
+    // Why it cannot sound while on, as the network tells (stereo.js's status().why), as a test sets it.
+    why: null,
+    status(settings) {
+      const why = settings.on ? this.why : 'off';
+      return why ? { canSound: false, why, phase: 'idle' } : { canSound: true, phase: 'idle' };
+    },
     word(settings) {
       if (!settings.on) return 'off';
+      if (this.why) return this.why;
       return this.taken ? this.playing : 'ready';
     },
   };

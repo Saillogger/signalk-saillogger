@@ -453,6 +453,161 @@ test('the stereo\'s word in the state: off as the settings have it; a watch with
   assert.equal(newWatch(t, { stereo: failing }).w.state().channels.stereo, 'stereo_missing');
 });
 
+test('her stereo lost: raised as the stereo turns unreachable with a watch on, titled Stereo lost for the stereo; not without a watch, nor with none found before', (t) => {
+  const stereo = recordingStereo();
+  const { w, seconds, until, alarms, debug } = newWatch(t, { stereo });
+  const here = at(EQUATOR, 10);
+  stereo.why = 'stereo_unreachable';
+  seconds(3, here);
+  assert.deepEqual(alarms, [], 'no watch');
+  stereo.why = null;
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  until('holding', here);
+  stereo.why = 'stereo_missing';
+  seconds(3, here);
+  assert.deepEqual(alarms, [], 'none found before');
+  stereo.why = 'stereo_unreachable';
+  seconds(1, here);
+  assert.deepEqual(alarms, [{ type: 'alarm', action: 'raised', incident: { id: 'id2', kind: 'stereo_unreachable', sounding: 1 }, range: 10, radius: 30 }]);
+  assert.deepEqual(w.state().anchor.incidents, [{ id: 'id2', kind: 'stereo_unreachable', sounding: 1 }]);
+  assert.equal(w.state().anchor.state, 'holding', 'her own state as it was');
+  assert.equal(w.state().channels.stereo, 'stereo_unreachable');
+  assert.deepEqual(stereo.calls, [['take', STEREO]], 'the stereo asked to sound it, should it answer again');
+  assert.equal(stereo.title, 'Stereo lost');
+  assert.ok(debug.includes('anchor watch: stereo_unreachable alarm raised, sounding 1'));
+  seconds(30, here);
+  assert.equal(alarms.length, 1, 'raised once');
+});
+
+test('her stereo lost: raised at once as a watch starts while the stereo is unreachable', (t) => {
+  const stereo = recordingStereo();
+  const { w, alarms } = newWatch(t, { stereo });
+  stereo.why = 'stereo_unreachable';
+  assert.deepEqual(w.execute({ id: 'd1', ...DROP }, WHO), APPLIED);
+  assert.deepEqual(alarms, [{ type: 'alarm', action: 'raised', incident: { id: 'id2', kind: 'stereo_unreachable', sounding: 1 }, radius: 30 }]);
+  assert.deepEqual(w.state().anchor.incidents.map((i) => i.kind), ['stereo_unreachable']);
+});
+
+test('her stereo lost: silenced, and sounding again after the silence while the stereo is still unreachable; once it answers, sounding on until silenced, or ended if silenced', (t) => {
+  const stereo = recordingStereo();
+  const { w, seconds, until, alarms } = newWatch(t, { stereo });
+  const here = at(EQUATOR, 10);
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  until('holding', here);
+  stereo.why = 'stereo_unreachable';
+  seconds(1, here);
+  w.execute({ id: 's1', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] }, WHO);
+  seconds(SILENCE_MS / 1000 - 1, here);
+  assert.equal(w.state().anchor.silenceLeft, 1);
+  seconds(1, here);
+  assert.deepEqual(w.state().anchor.incidents, [{ id: 'id2', kind: 'stereo_unreachable', sounding: 2 }], 'sounding again');
+  stereo.why = null;
+  seconds(1, here);
+  assert.deepEqual(w.state().anchor.incidents, [{ id: 'id2', kind: 'stereo_unreachable', sounding: 2 }], 'sounding on, the stereo answering');
+  assert.notEqual(w.state().channels.stereo, 'stereo_unreachable');
+  seconds(60, here);
+  assert.equal(w.judge.sounding(), true);
+  w.execute({ id: 's2', type: 'silence', incidents: [{ id: 'id2', sounding: 2 }] }, WHO);
+  assert.equal(w.state().anchor.incidents, undefined, 'none left');
+  stereo.why = 'stereo_unreachable';
+  seconds(1, here);
+  w.execute({ id: 's3', type: 'silence', incidents: [{ id: 'id3', sounding: 1 }] }, WHO);
+  stereo.why = null;
+  seconds(1, here);
+  assert.deepEqual(alarms.map((a) => [a.action, a.incident.id, a.incident.sounding, a.reason]), [
+    ['raised', 'id2', 1, undefined],
+    ['silenced', 'id2', 1, undefined],
+    ['resounded', 'id2', 2, undefined],
+    ['cleared', 'id2', 2, undefined],
+    ['ended', 'id2', 2, 'silenced'],
+    ['raised', 'id3', 1, undefined],
+    ['silenced', 'id3', 1, undefined],
+    ['ended', 'id3', 1, 'cleared'],
+  ]);
+});
+
+test('her stereo lost: ended at once as the stereo is turned off in her settings, sounding or silenced, with no one named; turned on again while it is still lost, raised again', (t) => {
+  const stereo = recordingStereo();
+  const { w, seconds, until, alarms } = newWatch(t, { stereo });
+  const here = at(EQUATOR, 10);
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  until('holding', here);
+  stereo.why = 'stereo_unreachable';
+  seconds(1, here);
+  assert.deepEqual(w.execute({ id: 's1', type: 'settings', stereo: { on: false } }, WHO), APPLIED);
+  assert.deepEqual(alarms.at(-1), {
+    type: 'alarm', action: 'ended', incident: { id: 'id2', kind: 'stereo_unreachable', sounding: 1 }, reason: 'off', range: 10, radius: 30,
+  });
+  assert.deepEqual(stereo.calls.at(-1), ['putBack']);
+  seconds(10, here);
+  assert.equal(alarms.length, 2, 'nothing more while it is off');
+  w.execute({ id: 's2', type: 'settings', stereo: { on: true } }, WHO);
+  assert.deepEqual(alarms.at(-1), { type: 'alarm', action: 'raised', incident: { id: 'id3', kind: 'stereo_unreachable', sounding: 1 }, range: 10, radius: 30 });
+  w.execute({ id: 's3', type: 'silence', incidents: [{ id: 'id3', sounding: 1 }] }, WHO);
+  seconds(5, here);
+  w.execute({ id: 's4', type: 'settings', stereo: { on: false } }, WHO);
+  assert.deepEqual(alarms.at(-1), {
+    type: 'alarm', action: 'ended', incident: { id: 'id3', kind: 'stereo_unreachable', sounding: 1, silence: { left: 295, ...WHO } }, reason: 'off', range: 10, radius: 30,
+  });
+  assert.equal(w.state().anchor.incidents, undefined, 'none left');
+});
+
+test('her stereo lost: ended by a weigh, and by a restart or an unpairing, as the other kinds; raised again after a restart while it lasts', (t) => {
+  const dir = tmpdir(t);
+  const stereo = recordingStereo();
+  const first = newWatch(t, { dir, stereo });
+  stereo.why = 'stereo_unreachable';
+  first.w.execute({ id: 'd1', ...DROP }, WHO);
+  first.w.execute({ id: 'w1', type: 'weigh', watchId: 'id1' }, { member: 'N', name: 'Q' });
+  first.w.execute({ id: 'd2', ...DROP }, WHO);
+  first.w.stop({ reason: 'unpaired' });
+  assert.deepEqual(first.alarms.map((a) => [a.action, a.incident.kind, a.reason, a.member]), [
+    ['raised', 'stereo_unreachable', undefined, undefined],
+    ['ended', 'stereo_unreachable', 'weighed', 'N'],
+    ['raised', 'stereo_unreachable', undefined, undefined],
+    ['ended', 'stereo_unreachable', 'unpaired', undefined],
+  ]);
+  assert.ok(first.debug.includes('anchor watch: stereo_unreachable alarm ended (weighed), sounding 1, from a phone'));
+
+  const again = newWatch(t, { dir, stereo, wall0: first.time.system + 1000 });
+  again.second(at(EQUATOR, 10));
+  assert.deepEqual(again.alarms.map((a) => [a.action, a.incident.kind]), [['raised', 'stereo_unreachable']]);
+  again.w.stop();
+  assert.equal(again.alarms.at(-1).reason, 'restart');
+});
+
+test('a drag sounding while the stereo cannot play it: the code its alarm then shows is no stereo lost, so no second incident', (t) => {
+  const stereo = recordingStereo();
+  const { w, seconds, until } = newWatch(t, { stereo });
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  stereo.playing = 'play_unconfirmed'; // as its alarm, having found no stereo, shows once unconfirmed for a minute
+  seconds(240, at(EQUATOR, 45));
+  assert.equal(w.state().channels.stereo, 'play_unconfirmed');
+  assert.deepEqual(w.state().anchor.incidents.map((i) => i.kind), ['drag']);
+});
+
+test('each alarm logged as it is raised, silenced, sounds again, clears or ends: its kind, why it ended, how many times it has sounded, and whether a phone or the stereo did it, no one named', (t) => {
+  const stereo = recordingStereo();
+  const who = { member: '5307', name: 'Tom\'s iPhone' };
+  const { w, seconds, until, debug } = newWatch(t, { stereo });
+  w.execute({ id: 'd1', ...DROP }, who);
+  until('dragging', at(EQUATOR, 45));
+  stereo.playing = 'sounding';
+  assert.equal(stereo.silencer(), true);
+  seconds(SILENCE_MS / 1000, at(EQUATOR, 45));
+  w.execute({ id: 's1', type: 'silence', incidents: [{ id: 'id2', sounding: 2 }] }, who);
+  until('holding', at(EQUATOR, 10));
+  assert.deepEqual(debug.filter((line) => line.startsWith('anchor watch: drag')), [
+    'anchor watch: drag alarm raised, sounding 1',
+    'anchor watch: drag alarm silenced, sounding 1, from the stereo',
+    'anchor watch: drag alarm resounded, sounding 2',
+    'anchor watch: drag alarm silenced, sounding 2, from a phone',
+    'anchor watch: drag alarm ended (cleared), sounding 2',
+  ]);
+  assert.ok(debug.every((line) => !line.includes('5307') && !line.includes('Tom')), 'no one named');
+});
+
 test('a test of the stereo: answered once the stereo confirms it, played about 10 s, then put back; sent again, nothing runs', (t) => {
   const stereo = recordingStereo();
   const { w, seconds, second } = newWatch(t, { stereo });
