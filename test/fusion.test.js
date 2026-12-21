@@ -2418,6 +2418,170 @@ test('the stereo muted, or put in standby, as it plays the alarm it confirmed: o
   await alarm.stop();
 });
 
+/** An alarm that the stereo, muted or put in standby, silences, counting each time it asks: `alarm.asked`. */
+function counted(fusion, sound, options = {}) {
+  const alarm = fusion.sound({
+    file: sound,
+    ...options,
+    onSilence: () => {
+      alarm.asked += 1;
+      alarm.quiet('Silenced until 14:05');
+      return true;
+    },
+  });
+  alarm.asked = 0;
+  return alarm;
+}
+
+/** The track the stereo plays, one second in, so heard there, yet not confirmed. */
+function oneSecondIn(stereo) {
+  stereo.track.progress = 1;
+  stereo.report('progress');
+}
+
+test('before the alarm is confirmed, the stereo muted as it plays the alarm\'s track: onSilence asked, and quiet as it says so; not for a mute before that', async (t) => {
+  // Its progress advances only as the test reports it, so the alarm is never confirmed.
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { tickMs: 60 * 1000, silent: ['title'] }, alarm: { timing: { ...FAST, confirmMs: 5000 } } });
+  const alarm = counted(fusion, sound);
+  await until(() => stereo.track.playing, 'played, its title not reported');
+  await sleep(100);
+  oneSecondIn(stereo);
+  stereo.mute = true;
+  stereo.report('mute');
+  await sleep(150);
+  assert.equal(alarm.asked, 0, 'not before the stereo reports the alarm\'s track');
+  stereo.mute = false;
+  stereo.report('mute');
+  stereo.silent.delete('title');
+  stereo.report('title');
+  await sleep(150);
+  assert.deepEqual([alarm.state, alarm.asked], ['playing', 0], 'unconfirmed');
+  stereo.mute = true;
+  stereo.report('mute');
+  await until(() => alarm.state === 'quiet', 'quiet');
+  assert.equal(alarm.asked, 1);
+  assert.ok(lines.includes('Fusion: silenced at the stereo, muted'));
+  await until(() => stereo.track.title === 'Silenced until 14:05', 'the silence shown');
+  await alarm.stop();
+});
+
+test('before the alarm is confirmed, the stereo put in standby as it plays the alarm\'s track: a silence too', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { tickMs: 60 * 1000 }, alarm: { timing: { ...FAST, confirmMs: 5000 } } });
+  const alarm = silenceable(fusion, sound);
+  const heard = fusion.network.stereo(stereo.serial);
+  const reported = () => heard.upnpSource() !== null && heard.source === heard.upnpSource() && heard.track(heard.upnpSource()).title === stereo.track.title;
+  await until(() => stereo.track.playing && reported(), 'the alarm\'s track reported, unconfirmed');
+  oneSecondIn(stereo);
+  await sleep(50);
+  assert.equal(alarm.state, 'playing');
+  stereo.setPower(false);
+  await until(() => alarm.state === 'quiet', 'quiet');
+  assert.ok(lines.includes('Fusion: silenced at the stereo, put in standby'));
+  await alarm.stop();
+});
+
+test('before the alarm is confirmed, the stereo muted as it reports the alarm\'s track, before it has played half a second: a silence once it has', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { tickMs: 60 * 1000 }, alarm: { timing: { ...FAST, confirmMs: 5000 } } });
+  const alarm = counted(fusion, sound);
+  const heard = fusion.network.stereo(stereo.serial);
+  await until(() => stereo.track.playing && heard.track(heard.upnpSource()).title === stereo.track.title, 'the alarm\'s track reported, at its start');
+  await sleep(100); // its zone levels set again
+  stereo.mute = true;
+  stereo.report('mute');
+  await sleep(150);
+  assert.deepEqual([alarm.asked, alarm.state], [0, 'playing'], 'not yet heard');
+  oneSecondIn(stereo);
+  await until(() => alarm.state === 'quiet', 'quiet');
+  assert.equal(alarm.asked, 1);
+  assert.ok(lines.includes('Fusion: silenced at the stereo, muted'));
+  await alarm.stop();
+});
+
+test('before the alarm is confirmed, on a stereo put in standby during a silence and woken as the alarm sounds again, its unmute reported first: a mute silences it', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { bootMs: 300 }, renderer: { lateMs: 400 }, alarm: { timing: { ...FAST, wakeMs: 5000, confirmMs: 5000 } } });
+  const alarm = counted(fusion, sound);
+  const heard = fusion.network.stereo(stereo.serial);
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  alarm.quiet('Silenced until 14:05');
+  await until(() => stereo.track.title === 'Silenced until 14:05', 'the silence shown');
+  stereo.setPower(false);
+  await until(() => !heard.power, 'in standby');
+  stereo.tickMs = 60 * 1000;
+  alarm.resume('Anchor dragging');
+  await until(() => stereo.power && stereo.track.playing && heard.track(heard.upnpSource()).title === stereo.track.title, 'woken, the alarm\'s track reported');
+  await sleep(100);
+  oneSecondIn(stereo);
+  await sleep(50);
+  assert.deepEqual([alarm.asked, alarm.state], [0, 'playing']);
+  stereo.mute = true;
+  stereo.report('mute');
+  await until(() => alarm.state === 'quiet', 'quiet');
+  assert.equal(alarm.asked, 1);
+  assert.ok(lines.includes('Fusion: silenced at the stereo, muted'));
+  await alarm.stop();
+});
+
+test('before the alarm is confirmed, the mute a stereo woken from standby reports as it starts, playing the alarm\'s track: no silence', async (t) => {
+  // An earlier alarm's record: the stereo is played as it starts, its settings lost meanwhile.
+  const { stereo, fusion, sound } = await rig(t, {
+    stereo: { power: false, mute: true, bootMs: 500, dropsWhileBooting: true, tickMs: 60 * 1000 },
+    renderer: { on: false, lateMs: 100 },
+    alarm: { timing: { ...FAST, wakeMs: 1200, confirmMs: 3000 } },
+  });
+  const alarm = counted(fusion, sound, { earlier: { serial: stereo.serial, before: { power: false, mute: true, source: BT, volumes: [6, 3, 0, 1] } } });
+  await until(() => stereo.track.playing, 'played as it starts');
+  await until(() => !stereo.booting, 'started');
+  oneSecondIn(stereo);
+  stereo.report('volumes');
+  stereo.report('source');
+  stereo.report('mute');
+  await sleep(150);
+  assert.deepEqual([alarm.asked, alarm.state], [0, 'playing']);
+  await alarm.stop();
+});
+
+test('before the alarm is confirmed, the mute a connection opened just before Play reports, as the stereo plays the alarm\'s track: no silence', async (t) => {
+  const { stereo, renderer, fusion, sound } = await rig(t, {
+    stereo: { source: UPNP, titleOnSet: true, tickMs: 60 * 1000, unmuteOnVolume: false },
+    renderer: { delays: { SetAVTransportURI: 300 } },
+    alarm: { timing: { ...FAST, confirmMs: 3000 } },
+  });
+  const alarm = counted(fusion, sound);
+  await until(() => renderer.actions.some((a) => a.action === 'SetAVTransportURI'), 'the track being set');
+  const { connections } = stereo;
+  stereo.silent.add('mute'); // its mute unheard on the next connection, until reported
+  stereo.drop = (command) => command.name === 'setMute';
+  stereo.mute = true;
+  stereo.disconnectAll();
+  await until(() => stereo.connections > connections, 'connected again');
+  assert.equal(renderer.plays().length, 0, 'before Play');
+  await until(() => stereo.track.playing, 'played');
+  oneSecondIn(stereo);
+  stereo.silent.delete('mute');
+  stereo.report('mute');
+  await sleep(150);
+  assert.deepEqual([alarm.asked, alarm.state], [0, 'playing']);
+  await alarm.stop();
+});
+
+test('before the alarm is confirmed, the stereo muted for a moment as it switches to the alarm\'s track: no silence', async (t) => {
+  const { stereo, fusion, sound } = await rig(t, { stereo: { source: UPNP, titleOnSet: true } });
+  const play = stereo.play.bind(stereo);
+  stereo.play = (...args) => {
+    stereo.mute = true;
+    stereo.report('mute');
+    setTimeout(() => {
+      stereo.mute = false;
+      stereo.report('mute');
+    }, 10);
+    return play(...args);
+  };
+  const alarm = counted(fusion, sound);
+  await until(() => alarm.state === 'confirmed' || alarm.state === 'quiet', 'the alarm confirmed, or quiet');
+  assert.deepEqual([alarm.asked, alarm.state], [0, 'confirmed']);
+  await alarm.stop();
+});
+
 test('the stereo muted to silence the alarm, not reporting the title it shows: played again, and left muted', async (t) => {
   const { stereo, renderer, fusion, sound, lines } = await rig(t);
   const alarm = silenceable(fusion, sound);

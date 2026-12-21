@@ -209,7 +209,7 @@ test('the stereo put in standby once it confirmed the alarm: silenced by the ste
   assert.equal(fs.existsSync(file), false);
 });
 
-test('the stereo muted, or put in standby, before it confirmed the alarm: nothing silenced, and the alarm plays once it confirms', async (t) => {
+test('the stereo muted, or put in standby, while it does not report the alarm\'s title: nothing silenced, and the alarm plays once it confirms', async (t) => {
   const { stereo, renderer, w, drag, phase, audible } = await rig(t, { stereo: { silent: ['title'] } });
   drag();
   await until(() => renderer.plays().length >= 2, 'unconfirmed, played again');
