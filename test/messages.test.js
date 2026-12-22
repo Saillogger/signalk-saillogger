@@ -109,12 +109,13 @@ async function ask(c, message) {
 
 const brief = (line) => [line.type, line.action || line.status || null];
 
-/** An app session of `who`'s, its first state, the track and the boats nearby taken. */
+/** An app session of `who`'s, its first state, the track, the boats nearby and its first ping taken. */
 async function openApp(plugin, who) {
   const c = await plugin.open(who);
   assert.equal((await c.next()).type, 'state');
   assert.equal((await c.next()).type, 'track');
   assert.equal((await c.next()).type, 'nearby');
+  assert.equal((await c.next()).type, 'ping');
   return c;
 }
 
@@ -140,7 +141,26 @@ test('an app session: welcome with the seven commands, the check last, then the 
   const extension = await open(OWNER, { extension: true });
   assert.deepEqual(extension.welcome, { type: 'welcome', member: '7', role: 'owner', commands: [] });
   await sleep(100);
-  assert.deepEqual(extension.lines.slice(2), []);
+  assert.deepEqual(extension.lines.slice(2).map((line) => line.type), ['ping'], 'its first ping alone');
+});
+
+test('the first ping straight after what a session opens with, in the same step: an app session\'s state, track and boats nearby, an extension\'s alarms that sound; the next a ping\'s time later', async (t) => {
+  const pingMs = 300;
+  const plugin = await startPlugin(t, { watchPort: { timing: { pingMs } } });
+  dragging(plugin);
+  for (const [options, opening] of [[{}, ['state', 'track', 'nearby']], [{ extension: true }, ['alarm']]]) {
+    const c = await plugin.open(OWNER, options);
+    const welcomed = Date.now();
+    const pings = () => c.lines.filter((line) => line.type === 'ping');
+    await until(() => pings().length === 1, 'the first ping');
+    const first = Date.now();
+    assert.ok(first - welcomed < pingMs / 2, 'straight after, not a ping\'s time later');
+    assert.deepEqual(c.lines.slice(2).map((line) => line.type), [...opening, 'ping'], JSON.stringify(options));
+    await until(() => pings().length === 2, 'the next ping');
+    assert.ok(Date.now() - first >= pingMs - 100, 'a ping\'s time later');
+    assert.deepEqual(c.lines.slice(2).map((line) => line.type), [...opening, 'ping', 'ping'], 'nothing between');
+    assert.deepEqual(Object.keys(pings()[0]), Object.keys(pings()[1]), 'the same fields');
+  }
 });
 
 test('the state again when it changes, looked at each tick, on every app session; the phones counted from extensions with alerts on', async (t) => {
@@ -153,6 +173,7 @@ test('the state again when it changes, looked at each tick, on every app session
   await both((state) => assert.equal(state.type, 'state'));
   await both((track) => assert.equal(track.type, 'track'));
   await both((nearby) => assert.equal(nearby.type, 'nearby'));
+  await both((ping) => assert.equal(ping.type, 'ping'));
   second();
   await both((nearby) => assert.equal(nearby.type, 'nearby', 'the boats nearby, read at the first tick'));
   await sleep(100);
@@ -323,7 +344,7 @@ test('a command applied: its alarms, then the state on every app session, then i
   const crew = await open(CREW);
   const extension = await open(OWNER, { extension: true });
   assert.deepEqual(await ask(owner, { id: 'c0', ...DROP, radius: 5 }), { type: 'result', id: 'c0', status: 'refused', reason: 'out_of_range' });
-  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['track', null], ['nearby', null], ['result', 'refused']], 'refused: no state');
+  assert.deepEqual(owner.lines.slice(2).map(brief), [['state', null], ['track', null], ['nearby', null], ['ping', null], ['result', 'refused']], 'refused: no state');
 
   second(EQUATOR);
   await sync(owner);
@@ -424,12 +445,12 @@ test('a test of the phone: a test alarm on this phone\'s sessions only, then the
   assert.deepEqual(await ask(owner, { type: 'test', id: 'p2', channel: 'phone' }), { type: 'result', id: 'p2', status: 'applied' });
   assert.deepEqual(owner.lines.slice(-3).map(brief), [['alarm', 'test'], ['state', null], ['result', 'applied']]);
   assert.deepEqual(owner.lines.at(-3), { type: 'alarm', action: 'test' });
-  await until(() => ownerExtension.lines.length === 3, 'the test on the extension');
-  assert.deepEqual(ownerExtension.lines[2], { type: 'alarm', action: 'test' });
+  await until(() => ownerExtension.lines.length === 4, 'the test on the extension');
+  assert.deepEqual(ownerExtension.lines[3], { type: 'alarm', action: 'test' });
   await sync(crew);
   await sleep(100);
   assert.ok(crew.lines.every((line) => line.type !== 'alarm'), 'not on another phone');
-  assert.equal(ownerExtension.lines.length, 3);
+  assert.equal(ownerExtension.lines.length, 4);
   assert.deepEqual(await ask(owner, { type: 'test', id: 'p3', channel: 'plotter' }), { type: 'result', id: 'p3', status: 'refused', reason: 'invalid' });
 });
 
