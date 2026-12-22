@@ -212,7 +212,7 @@ test('the wind, its readings arriving many times a second: the state still once 
   assert.equal(owner.lines.length, owner.read, 'no state between ticks');
   plugin.second();
   const state = await owner.next();
-  assert.deepEqual(state.wind, { speed: 5.9, max: 9.1 });
+  assert.deepEqual(state.wind, { speed: 5.9, max: 9.1, age: 1 }, 'the latest reading a second before the tick');
   assert.deepEqual(Object.keys(state), ['type', 'anchor', 'channels', 'boat', 'wind', 'settings']);
   for (const speed of [5, 7, 6]) {
     plugin.advance(300);
@@ -220,7 +220,7 @@ test('the wind, its readings arriving many times a second: the state still once 
     await sleep(0);
   }
   plugin.second();
-  assert.deepEqual((await owner.next()).wind, { speed: 6, max: 9.1 }, 'the mean of all 13');
+  assert.deepEqual((await owner.next()).wind, { speed: 6, max: 9.1, age: 1 }, 'the mean of all 13');
   await sleep(100);
   assert.equal(owner.lines.length, owner.read, 'one state a tick');
 });
@@ -274,8 +274,9 @@ test('an app session: the state, the track, then the boats nearby; again every 3
   const owner = await open(OWNER);
   assert.deepEqual([(await owner.next()).type, (await owner.next()).type], ['state', 'track']);
   const first = await owner.next();
+  const closest = [...new Array(35).fill(null), 120]; // 120 m off, heard a second ago
   assert.deepEqual(first, {
-    type: 'nearby', boats: [{ mmsi: 239000001, name: 'NEIGHBOUR', position: watch().nearbyMessage().boats[0].position, age: 1, line: [] }],
+    type: 'nearby', boats: [{ mmsi: 239000001, name: 'NEIGHBOUR', position: watch().nearbyMessage().boats[0].position, age: 1, line: [], closest }],
   }, 'her own MMSI, as Signal K gives it, left out');
   const crew = await openApp(plugin, CREW);
   const extension = await open(OWNER, { extension: true });

@@ -8,7 +8,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Nearby, lineOf } = require('../lib/ais/nearby');
+const { Nearby, lineOf, closestOf } = require('../lib/ais/nearby');
 const { buildNearby, position: told } = require('../lib/anchor/state');
 const { controlledClock, BASE } = require('./helpers/fakes');
 const { EQUATOR, at } = require('./helpers/anchor');
@@ -71,6 +71,11 @@ function nearbyAt(own = EQUATOR, start = BASE) {
   };
   return h;
 }
+
+/** `n` pieces of her closest with no distance. */
+const nulls = (n) => new Array(n).fill(null);
+/** Her closest with one distance, `meters`, heard in the newest 10 minutes. */
+const newest = (meters) => [...nulls(35), meters];
 
 /** Fixes kept `meters` east of EQUATOR, 6 minutes apart, the oldest first. */
 function fixesAt(...meters) {
@@ -176,11 +181,11 @@ test('the message: exactly its members, the ages whole seconds and at least 0, p
   h.read();
   const message = h.message();
   assert.deepEqual(message.boats.slice(0, 2), [
-    { mmsi: 239123456, name: 'TEST TARGET', position: { lat: 12.3456789, lon: -45.6789124 }, age: 41, heading: 208, line: [] },
-    { mmsi: 237654321, position: { lat: 12.3446789, lon: -45.6799124 }, age: 0, line: [] },
-  ], 'nothing unknown: a name of blanks left out, a report from the future of age 0');
+    { mmsi: 239123456, name: 'TEST TARGET', position: { lat: 12.3456789, lon: -45.6789124 }, age: 41, heading: 208, line: [], closest: newest(9) },
+    { mmsi: 237654321, position: { lat: 12.3446789, lon: -45.6799124 }, age: 0, line: [], closest: newest(150) },
+  ], 'nothing unknown: a name of blanks left out, a report from the future of age 0; 8.9 m and 150.3 m off, in whole metres');
   assert.deepEqual(message.boats.slice(2).map((b) => [b.mmsi, b.heading]), [[237000001, 270], [237000002, 0], [237000003, 10], [237000004, undefined]]);
-  assert.deepEqual(Object.keys(message.boats[5]), ['mmsi', 'position', 'age', 'line']);
+  assert.deepEqual(Object.keys(message.boats[5]), ['mmsi', 'position', 'age', 'line', 'closest']);
 });
 
 test('the message: her length overall and beam, metres to 1 decimal, as her AIS gives them, after her name; left out when not known, 0, or not a number above 0', () => {
@@ -198,9 +203,9 @@ test('the message: her length overall and beam, metres to 1 decimal, as her AIS 
   h.read();
   const boats = h.boats();
   assert.deepEqual(boats[0], {
-    mmsi: 239000001, name: 'TEST TARGET', length: 14, beam: 4.3, position: told(at(EQUATOR, 10)), age: 0, heading: 208, line: [],
+    mmsi: 239000001, name: 'TEST TARGET', length: 14, beam: 4.3, position: told(at(EQUATOR, 10)), age: 0, heading: 208, line: [], closest: newest(10),
   });
-  assert.deepEqual(Object.keys(boats[0]), ['mmsi', 'name', 'length', 'beam', 'position', 'age', 'heading', 'line'], 'in the protocol\'s order');
+  assert.deepEqual(Object.keys(boats[0]), ['mmsi', 'name', 'length', 'beam', 'position', 'age', 'heading', 'line', 'closest'], 'in the protocol\'s order');
   assert.deepEqual(boats.slice(1).map((b) => [b.mmsi, b.length, b.beam]), [
     [239000002, 12, undefined],
     [239000003, undefined, 3.5],
@@ -211,8 +216,8 @@ test('the message: her length overall and beam, metres to 1 decimal, as her AIS 
     [239000008, undefined, undefined],
     [239000009, undefined, undefined],
   ]);
-  assert.deepEqual(Object.keys(boats[1]), ['mmsi', 'length', 'position', 'age', 'line']);
-  assert.deepEqual(Object.keys(boats[3]), ['mmsi', 'position', 'age', 'line']);
+  assert.deepEqual(Object.keys(boats[1]), ['mmsi', 'length', 'position', 'age', 'line', 'closest']);
+  assert.deepEqual(Object.keys(boats[3]), ['mmsi', 'position', 'age', 'line', 'closest']);
 });
 
 test('her fixes: one each 5 minutes at most, so one each 6 minutes of AIS\'s 3-minute reports at anchor; her line ends at her newest kept fix, not her report', () => {
@@ -355,4 +360,92 @@ test('only the boats heard within 1 km are kept, however many the tree has', () 
   h.read();
   assert.equal(h.nearby._boats.size, 95, 'those 55 m to 995 m off, of 500 up to 5 km off');
   assert.equal(h.boats().length, 25, 'those 55 m to 295 m off');
+});
+
+test('her closest: 36 pieces of 10 minutes, the oldest first, counted back from the send; each the smallest distance dated in it, in whole metres, else null', () => {
+  const h = nearbyAt();
+  const hear = (meters) => {
+    h.report(239000001, at(EQUATOR, meters));
+    h.read();
+  };
+  const closest = () => h.boats()[0].closest;
+  hear(120.4);
+  assert.deepEqual(closest(), newest(120));
+  h.time.advance(4 * MINUTE);
+  hear(80.6);
+  h.time.advance(3 * MINUTE);
+  hear(99.6);
+  assert.deepEqual(closest(), newest(81), 'the smallest of the newest 10 minutes, rounded');
+  h.time.advance(5 * MINUTE);
+  hear(150.4);
+  assert.deepEqual(closest(), [...nulls(34), 120, 81]);
+  h.time.advance(5 * MINUTE);
+  assert.deepEqual(closest(), [...nulls(34), 81, 150], '5 minutes on, nothing read: counted back from the send');
+  h.report(239000002, at(EQUATOR, 210.6), { ago: 11 * MINUTE });
+  h.read();
+  assert.deepEqual(h.boats()[1].closest, [...nulls(34), 211, null], 'dated as her report is: 11 minutes old');
+});
+
+test('her closest\'s pieces: a distance exactly 10 minutes old in the one before the newest; one 6 hours old in none', () => {
+  const now = 7 * HOUR;
+  assert.deepEqual(closestOf([{ t: now - 10 * MINUTE, m: 8 }, { t: now - 10 * MINUTE + 1, m: 9 }], now), [...nulls(34), 8, 9]);
+  assert.deepEqual(closestOf([{ t: now - 6 * HOUR, m: 5 }, { t: now - 6 * HOUR + 1, m: 7 }], now), [7, ...nulls(35)]);
+  assert.deepEqual(closestOf([], now), nulls(36));
+});
+
+test('her closest: no distance without a fix of the boat\'s, nor at a read with no new report of hers, though the boat moves, so a piece with none is a gap, not her last distance again; a new one from the boat\'s latest fix', () => {
+  const h = nearbyAt(null);
+  const spot = at(EQUATOR, 120.4);
+  h.report(239000001, spot);
+  h.read();
+  assert.equal(h.nearby._boats.size, 0, 'no fix of the boat\'s yet');
+  h.own = EQUATOR;
+  h.read();
+  h.run(25 * MINUTE, () => {
+    h.own = at(EQUATOR, 20);
+  });
+  assert.deepEqual(h.boats()[0].closest, [...nulls(33), 120, null, null]);
+  assert.equal(h.nearby._boats.get(239000001).distances.length, 1, 'one distance, for her one report');
+  h.run(30 * 1000, () => h.report(239000001, spot));
+  assert.deepEqual(h.boats()[0].closest, [...nulls(33), 120, null, 100], 'from the boat\'s latest fix, 20 m on');
+});
+
+test('her closest: kept while she is heard within 1 km, so a boat 600 m off has it once within 300 m; forgotten with her fixes, once she is heard further than 1 km or not heard for an hour', () => {
+  const h = nearbyAt();
+  const spot = at(EQUATOR, 600);
+  h.report(239000001, spot);
+  h.read();
+  h.run(20 * MINUTE, () => h.report(239000001, spot));
+  h.own = at(EQUATOR, 400); // the boat anchors again, 200 m from her
+  h.run(30 * 1000, () => h.report(239000001, spot));
+  assert.deepEqual(h.boats()[0].closest, [...nulls(33), 600, 600, 200]);
+  h.run(30 * 1000, () => h.report(239000001, at(EQUATOR, 1401)));
+  assert.deepEqual([h.boats(), h.nearby._boats.has(239000001)], [[], false], '1,001 m off: forgotten');
+  h.run(30 * 1000, () => h.report(239000001, spot));
+  assert.deepEqual(h.boats()[0].closest, newest(200), 'back: started over');
+  h.run(HOUR); // her AIS off
+  assert.deepEqual(h.boats()[0].closest, [...nulls(29), 200, ...nulls(6)], 'an hour: still there');
+  h.run(30 * 1000);
+  assert.deepEqual([h.boats(), h.nearby._boats.has(239000001)], [[], false], 'an hour and 30 s: forgotten');
+  h.report(239000001, spot);
+  h.read();
+  assert.deepEqual(h.boats()[0].closest, newest(200), 'heard again: started over');
+});
+
+test('her closest: kept 6 hours, a distance each read with a new report, so 720 at most; 120 for a boat reporting every 3 minutes at anchor', () => {
+  const h = nearbyAt();
+  h.report(239000001, at(EQUATOR, 100.4));
+  h.report(239000002, at(EQUATOR, 200.4));
+  h.read();
+  let reads = 0;
+  h.run(7 * HOUR, () => {
+    reads += 1;
+    h.report(239000001, at(EQUATOR, 100.4 + (reads % 10)));
+    if (reads % 6 === 0) h.report(239000002, at(EQUATOR, 200.4));
+  });
+  const kept = (mmsi) => h.nearby._boats.get(mmsi).distances;
+  assert.equal(kept(239000001).length, 720);
+  assert.equal((h.time.mono - kept(239000001)[0].t) / MINUTE, 6 * 60 - 0.5, 'the oldest under 6 hours old');
+  assert.equal(kept(239000002).length, 120);
+  assert.deepEqual(h.boats().map((b) => b.closest), [new Array(36).fill(100), new Array(36).fill(200)]);
 });
