@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const {
   parseConfiguration, sampledKeys, configurationFromV1, defaultConfiguration, ConfigurationStore, DEFAULT_MONITORING,
@@ -109,4 +110,41 @@ test('her phones and her registered device keys are read from every configuratio
   assert.deepEqual(defaultConfiguration().anchorAlarm, { phones: [] });
   assert.equal(defaultConfiguration().deviceKeys, null);
   assert.deepEqual(configurationFromV1({ version: 8 }).anchorAlarm, { phones: [] });
+});
+
+test('her relay is read from every configuration, and kept with the cache, owner-only: a wss:// URL, a pass of 1 to 4,096 characters, and its seconds above 0; else she has none', (t) => {
+  const relay = { url: 'wss://relay.example.test/v1/boat', pass: 'an-opaque-pass', expiresIn: 10800 };
+  const c = parseConfiguration({ ...SERVED, anchorAlarm: { phones: [], relay: { ...relay, futureField: 1 } } });
+  assert.deepEqual(c.anchorAlarm, { phones: [], relay });
+  const file = path.join(tmpdir(t), 'configuration.json');
+  const store = new ConfigurationStore(file, { owner: 'tag' });
+  store.save(c);
+  assert.deepEqual(store.load().anchorAlarm, { phones: [], relay });
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const longest = { ...relay, url: `wss://relay.example.test/${'a'.repeat(2048 - 25)}`, pass: 'p'.repeat(4096), expiresIn: 0.5 };
+  assert.equal(longest.url.length, 2048);
+  assert.deepEqual(parseConfiguration({ ...SERVED, anchorAlarm: { relay: longest } }).anchorAlarm, { phones: [], relay: longest });
+  for (const [what, bad] of [
+    ['ws://', { ...relay, url: 'ws://relay.example.test/v1/boat' }],
+    ['https://', { ...relay, url: 'https://relay.example.test/v1/boat' }],
+    ['not a URL', { ...relay, url: 'relay.example.test/v1/boat' }],
+    ['no host', { ...relay, url: 'wss://' }],
+    ['a URL too long', { ...relay, url: `${longest.url}a` }],
+    ['no URL', { pass: relay.pass, expiresIn: relay.expiresIn }],
+    ['an empty pass', { ...relay, pass: '' }],
+    ['a pass that is not text', { ...relay, pass: 42 }],
+    ['a pass too long', { ...relay, pass: 'p'.repeat(4097) }],
+    ['no time left', { ...relay, expiresIn: 0 }],
+    ['a time below 0', { ...relay, expiresIn: -5 }],
+    ['a time that is not a number', { ...relay, expiresIn: '10800' }],
+    ['a time that is not finite', { ...relay, expiresIn: Infinity }],
+    ['no time', { url: relay.url, pass: relay.pass }],
+    ['a URL alone', relay.url],
+    ['a list', [relay]],
+    ['null', null],
+  ]) {
+    assert.deepEqual(parseConfiguration({ ...SERVED, anchorAlarm: { phones: [], relay: bad } }).anchorAlarm, { phones: [] }, what);
+  }
+  assert.deepEqual(parseConfiguration(SERVED).anchorAlarm, { phones: [] }, 'not said: none');
+  assert.deepEqual(defaultConfiguration().anchorAlarm, { phones: [] });
 });

@@ -49,7 +49,7 @@ function defaultScript(method, p, body) {
   return { status: 404 };
 }
 
-function setup(t, script = defaultScript, { aisEntries = [], anchorOnly, watchReport } = {}) {
+function setup(t, script = defaultScript, { aisEntries = [], anchorOnly, watchReport, onCommands } = {}) {
   const { clock, time } = controlledClock();
   const journal = new Journal(path.join(tmpdir(t), 'journal'), { fsync: false }).open();
   const client = scriptedClient(script);
@@ -60,14 +60,15 @@ function setup(t, script = defaultScript, { aisEntries = [], anchorOnly, watchRe
     settings.applied.push(c.configVersion);
   };
   const aisSent = [];
+  const logs = [];
   const uplink = new Uplink({
-    client, policy, journal, settings, clock, random: () => 0.5, anchorOnly, watchReport,
+    client, policy, journal, settings, clock, random: () => 0.5, anchorOnly, watchReport, onCommands, log: (line) => logs.push(line),
     metadata: () => ({ integration: 'Signal K', availableKeys: [] }),
     keysVersion: () => 1,
     ais: { pending: () => aisEntries, sent: (entries) => aisSent.push(...entries) },
   });
   const sample = (i) => ({ t: BASE + i * 60000, position: { lat: 48, lon: -123 } });
-  return { clock, time, journal, client, policy, settings, uplink, sample, aisSent };
+  return { clock, time, journal, client, policy, settings, uplink, sample, aisSent, logs };
 }
 
 const paths = (client) => client.requests.map((r) => `${r.method} ${r.path}`);
@@ -712,4 +713,43 @@ test('a change of the watch seen while a telemetry request is out sends another 
   during = () => policy.watchSeen(clock.monoNow(), { key: 'w1 silenced', sounding: false });
   await settle(uplink, clock);
   assert.equal(bodies(client).length, 6, 'nothing new while out: no other');
+});
+
+test('commands from ashore in a telemetry answer, at anchorAlarm.commands, go to onCommands in order, a keepalive\'s too; the answer\'s own commands, another queue, never', async (t) => {
+  const items = [{ phone: 'p1', command: '{"id":"a"}', sig: 's1' }, { phone: 'p2', command: '{"id":"b"}', sig: 's2' }];
+  let answer = served(0, { anchorAlarm: { commands: items }, commands: [{ id: 'website' }] });
+  const script = (method, p, body) => (p === '/telemetry' ? answer : defaultScript(method, p, body));
+  const taken = [];
+  let fails = false;
+  const onCommands = (commands) => {
+    if (fails) throw new Error('broken');
+    taken.push(commands);
+  };
+  const { uplink, client, clock, time, sample, journal, logs } = setup(t, script, { onCommands });
+  const posts = () => client.requests.filter((r) => r.path === '/telemetry');
+  await settle(uplink, clock);
+  assert.deepEqual(posts().map((r) => r.body.samples.length), [0], 'a keepalive');
+  assert.deepEqual(taken, [items]);
+
+  for (const extra of [{ commands: items }, { anchorAlarm: { commands: 'all' } }, { anchorAlarm: [items] }, { anchorAlarm: { commands: [] } }, {}]) {
+    answer = served(0, extra);
+    time.advance(61 * 1000);
+    await settle(uplink, clock);
+    assert.deepEqual(taken, [items], JSON.stringify(extra));
+  }
+  assert.equal(posts().length, 6);
+
+  journal.append(sample(1));
+  answer = served(1, { anchorAlarm: { commands: items.slice(1) } });
+  time.advance(61 * 1000);
+  await settle(uplink, clock);
+  assert.deepEqual(taken, [items, items.slice(1)], 'with samples too');
+  assert.equal(journal.count, 0);
+
+  fails = true;
+  journal.append(sample(2));
+  time.advance(61 * 1000);
+  await settle(uplink, clock);
+  assert.equal(journal.count, 0, 'telemetry goes on');
+  assert.ok(logs.includes('telemetry: the commands from ashore could not be taken (broken)'), logs.join('\n'));
 });
