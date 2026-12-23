@@ -326,3 +326,112 @@ test('a configuration wanted while the Collector ID is refused waits for the hou
   assert.equal(p.configDue(10 * MIN), false);
   assert.equal(p.configDue(60 * MIN), true);
 });
+
+// The anchor watch as its summary tells it (Watch.summary()): a key that changes with it, and whether its alarm sounds.
+const ON = { key: 'w1', sounding: false };
+const SOUNDING = { key: 'w1 raised', sounding: true };
+
+test('while a watch is on, telemetry goes at least once a minute, whatever the interval; without one, at the interval', () => {
+  const p = started();
+  p.setIntervals(300, 3600);
+  p.telemetryResult(204, 0, false, 0, MID);
+  assert.equal(p.telemetryDue(299 * S), false, 'no watch: every 5 minutes, as before');
+  assert.equal(p.telemetryDue(300 * S), true);
+  p.watchSeen(300 * S, ON);
+  p.telemetryResult(204, 0, false, 300 * S, MID);
+  assert.equal(p.telemetryDue(359 * S), false);
+  assert.equal(p.telemetryDue(360 * S), true, 'a watch on: every minute');
+  p.telemetryResult(200, 3, false, 360 * S, MID);
+  assert.equal(p.telemetryDue(419 * S), false);
+  assert.equal(p.telemetryDue(420 * S), true, 'after a batch too');
+  p.watchSeen(420 * S, null);
+  p.telemetryResult(204, 0, false, 420 * S, MID);
+  assert.equal(p.telemetryDue(719 * S), false, 'the watch over: every 5 minutes again');
+  assert.equal(p.telemetryDue(720 * S), true);
+});
+
+test('a change of the watch sends telemetry at once, within the drain gap too; the same watch again does not', () => {
+  const p = started();
+  p.telemetryResult(200, 60, true, 0, MID); // a batch with more behind it: the next in 30 s
+  p.sampleQueued(1 * S);
+  assert.equal(p.telemetryDue(1 * S), false, 'a sample waits for the drain gap');
+  let now = 1 * S;
+  for (const [what, watch] of [['dropped', ON], ['adjusted', { key: 'w1 r2', sounding: false }], ['an alarm raised', SOUNDING],
+    ['silenced', { key: 'w1 silenced', sounding: false }], ['weighed', null], ['dropped again', { key: 'w2', sounding: false }]]) {
+    assert.equal(p.watchSeen(now, watch), true, what);
+    assert.equal(p.telemetryDue(now), true, `${what}: at once`);
+    p.telemetryResult(200, 60, true, now, MID);
+    now += 1 * S;
+    assert.equal(p.watchSeen(now, watch && { ...watch }), false, `${what}: then the same`);
+    assert.equal(p.telemetryDue(now), false, `${what}: the drain gap holds`);
+  }
+  assert.equal(p.watchSeen(now, null), true);
+  assert.equal(p.watchSeen(now, null), false, 'none, then none');
+});
+
+test('a change of the watch waits for a retry\'s deadline, at most 30 s away while its alarm sounds', () => {
+  const p = started();
+  let now = 0;
+  for (let i = 0; i < 4; i++) {
+    p.telemetryResult(503, 0, false, now, MID);
+    now = p.nextTelemetryMs();
+  }
+  p.telemetryResult(503, 0, false, now, MID); // the next in 5 minutes
+  assert.equal(p.nextTelemetryMs(), now + 5 * MIN);
+  assert.equal(p.watchSeen(now + 10 * S, ON), true);
+  assert.equal(p.nextTelemetryMs(), now + 5 * MIN, 'dropped: the retry keeps its deadline');
+  assert.equal(p.watchSeen(now + 20 * S, SOUNDING), true);
+  assert.equal(p.telemetryDue(now + 49 * S), false);
+  assert.equal(p.telemetryDue(now + 50 * S), true, 'an alarm raised: 30 s later at most');
+
+  const r = started();
+  r.setIntervals(300, 3600);
+  r.telemetryResult(422, 0, false, 0, MID); // refused: retried 5 minutes later
+  assert.equal(r.watchSeen(10 * S, SOUNDING), true);
+  r.sampleQueued(11 * S);
+  assert.equal(r.telemetryDue(39 * S), false);
+  assert.equal(r.telemetryDue(40 * S), true, 'an alarm raised: 30 s later at most, and a sample does not push it back');
+
+  const q = started();
+  q.telemetryResult(429, 0, false, 0, MID);
+  q.watchSeen(1 * S, SOUNDING);
+  assert.equal(q.telemetryDue(29 * S), false, 'a request to slow down holds');
+  assert.equal(q.telemetryDue(30 * S), true);
+});
+
+test('while the watch\'s alarm sounds, a telemetry retry waits 30 s at most; then the backoff again; an inactive link\'s probes keep their times', () => {
+  const p = started();
+  p.watchSeen(0, SOUNDING);
+  let now = 0;
+  const waits = [];
+  for (const status of [0, 503, 500, 0, 0, 0]) {
+    p.telemetryResult(status, 5, false, now, 1); // the jitter at its highest
+    const next = p.nextTelemetryMs();
+    waits.push(next - now);
+    now = next;
+  }
+  assert.deepEqual(waits, [30 * S, 30 * S, 30 * S, 30 * S, 30 * S, 30 * S]);
+  assert.equal(p.link, LinkState.RETRYING);
+  p.watchSeen(now, { key: 'w1 silenced', sounding: false });
+  p.telemetryResult(0, 5, false, now, MID);
+  assert.equal(p.nextTelemetryMs() - now, 5 * MIN, 'silenced: the backoff again');
+
+  const r = started();
+  r.watchSeen(0, SOUNDING);
+  now = 0;
+  for (const [status, rows] of [[400, 0], [413, 0], [422, 0], [400, 1], [400, 1]]) {
+    r.telemetryResult(status, rows, false, now, MID);
+    assert.equal(r.nextTelemetryMs() - now, 30 * S, `HTTP ${status} to ${rows} sample(s): its retry 30 s later at most`);
+    now = r.nextTelemetryMs();
+  }
+
+  const q = started();
+  q.watchSeen(0, SOUNDING);
+  q.telemetryResult(403, 0, false, 0, MID);
+  assert.equal(q.nextTelemetryMs(), 5 * MIN, 'an inactive link\'s probe keeps its time');
+  assert.equal(q.watchSeen(1 * MIN, { key: 'w1 resounded', sounding: true }), true);
+  assert.equal(q.telemetryDue(1 * MIN), false, 'a change does not hurry it');
+  q.telemetryResult(401, 0, false, 5 * MIN, MID);
+  q.watchSeen(6 * MIN, null);
+  assert.equal(q.telemetryDue(6 * MIN), false, 'nor a halt');
+});

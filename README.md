@@ -56,6 +56,7 @@ The Anchor Alarm App can sound its alarm on a Fusion stereo. The plugin reaches 
 ## What it sends
 
 - **Telemetry, once a minute** while a GPS position arrives: the position, the highest speed over ground and the strongest apparent wind of the minute, with its angle, the course and heading, engine hours while an engine runs, the anchor watch if an anchor alarm plugin keeps one, and every reading you chose under **Settings › Sensors** on saillogger.com. A reading that did not arrive is left out, never sent as zero.
+- **The anchor watch**, while one is on: its state as the Anchor Alarm App gets it, with the anchor, the radius, the boat's position, the alarms and who silenced one (the crew member and the phone's name), the wind and the Fusion stereo's state. It goes with the telemetry, at least once a minute, and at once when the watch changes: when the anchor is dropped, moved or weighed, or its radius changed, and when an alarm sounds, is silenced, sounds again, clears or ends. Saillogger uses it to alert the crew's phones ashore and to raise an alarm if the boat goes quiet, and keeps only the latest while the watch is on. When the watch ends, the plugin tells Saillogger so.
 - **Boat details**, hourly: the boat's name, MMSI, dimensions and type as Signal K knows them, the plugin version, the device it runs on and a serial number derived from its machine ID, and the list of readings the boat offers, so you can pick them on saillogger.com.
 - **AIS targets**, every five minutes, if you turned that on in Saillogger: new position reports of the targets your receiver hears, with their names and details.
 - **DSC calls** from your VHF radio, right away ([below](#dsc-calls)).
@@ -64,7 +65,7 @@ Every request names the installation, by an ID the plugin makes at random the fi
 
 ## Anchor-only boats
 
-A boat set up in Saillogger as anchor-only is not logged: the plugin takes no samples. It still sends a keepalive every telemetry interval, the boat details without the list of readings, the AIS targets if you turned them on, and DSC calls.
+A boat set up in Saillogger as anchor-only is not logged: the plugin takes no samples. It still sends a keepalive every telemetry interval, the boat details without the list of readings, the AIS targets if you turned them on, and DSC calls. While an anchor watch is on, the keepalive carries the watch's state ([above](#what-it-sends)), at least once a minute. Saillogger keeps only the latest report.
 
 ## Offline and at sea
 

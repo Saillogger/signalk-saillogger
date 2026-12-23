@@ -121,7 +121,7 @@ test('start: configuration, then metadata naming the boat and the plugin, then t
   ]);
   assert.deepEqual(Object.keys(metadata).sort(),
     ['agentVersion', 'availableKeys', 'integration', 'length', 'mmsi', 'name', 'platform', 'serialNumber', 'shipType']);
-  assert.deepEqual(sent(mock, '/telemetry')[0].body, { samples: [] });
+  assert.deepEqual(sent(mock, '/telemetry')[0].body, { samples: [], watch: null });
 });
 
 test('a sample goes with what the boat reported, in SI, and leaves the journal', async (t) => {

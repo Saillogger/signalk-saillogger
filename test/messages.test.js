@@ -38,9 +38,10 @@ async function until(predicate, what, ms = 4000) {
 /**
  * The paired plugin, her phones OWNER and CREW, its watch ticked by the
  * test on a controlled clock, with a recording stereo, and the boat
- * check's timers the test's: { app, runtime, stereo, checkTimers, watch(),
- * second(position), open(who, options), advance(ms) }. Anything the plugin
- * sends to NMEA 2000 is kept in app.sent: nothing should be.
+ * check's timers the test's: { app, runtime, stereo, checkTimers, mock,
+ * watch(), second(position), open(who, options), advance(ms) }, mock the
+ * fake Saillogger. Anything the plugin sends to NMEA 2000 is kept in
+ * app.sent: nothing should be.
  */
 async function startPlugin(t, { watchPort = {} } = {}) {
   const mock = fakeServer({
@@ -81,7 +82,7 @@ async function startPlugin(t, { watchPort = {} } = {}) {
     c.welcome = answer;
     return c;
   };
-  return { app, runtime, stereo, checkTimers, watch, second, open, advance: (ms) => time.time.advance(ms) };
+  return { app, runtime, stereo, checkTimers, mock, watch, second, open, advance: (ms) => time.time.advance(ms) };
 }
 
 let syncs = 0;
@@ -196,6 +197,25 @@ test('the state again when it changes, looked at each tick, on every app session
   second();
   await both((state) => assert.equal(state.channels.phones, 0));
   assert.ok([...ownerExtension.lines, ...crewExtension.lines].every((line) => line.type !== 'state'), 'never on an extension');
+});
+
+test('telemetry tells Saillogger the state an app session gets, the phones that can sound counted alike', async (t) => {
+  const plugin = await startPlugin(t);
+  const owner = await openApp(plugin, OWNER);
+  await plugin.open(OWNER, { extension: true });
+  await plugin.open(CREW, { extension: true });
+  const posts = () => plugin.mock.requests.filter((r) => r.path === '/telemetry');
+  await until(() => posts().length > 0, 'the keepalive');
+  const before = posts().length;
+  assert.equal((await ask(owner, { type: 'drop', id: 'd1', radius: 30, position: { ...EQUATOR } })).status, 'applied');
+  plugin.second(EQUATOR);
+  await until(() => posts().length > before, 'the watch told');
+  const { watch } = posts().at(-1).body;
+  await until(() => owner.lines.slice(owner.read).some((line) => line.type === 'state' && line.boat.position), 'the state after the tick');
+  const state = owner.lines.slice(owner.read).filter((line) => line.type === 'state').at(-1);
+  assert.deepEqual(watch, state);
+  assert.equal(watch.channels.phones, 2);
+  assert.deepEqual(watch.boat, { position: EQUATOR, fixAge: 0 });
 });
 
 test('the state every second while it gives the boat\'s position, changed or not: the same fix each second, of age 0 each time, sent each time', async (t) => {

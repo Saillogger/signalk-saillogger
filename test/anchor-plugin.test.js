@@ -73,15 +73,15 @@ function writeLink(dir, { anchorOnly = false } = {}) {
   new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source: 'app', collectorId: ID, anchorOnly, label: 'Test Boat' }));
 }
 
-/** The plugin on `dir`, the watch ticked by the test on `time`: { app, runtime, watch(), second(position) }. */
+/** The plugin on `dir`, the watch ticked by the test on `time`, with `anchor` its options: { app, runtime, watch(), second(position) }. */
 function startPlugin(t, {
-  mock, dir, app = new FakeApp({ dataDir: dir }), options = {}, time = controlledClock(), stereo = {}, watchPort = {},
+  mock, dir, app = new FakeApp({ dataDir: dir }), options = {}, time = controlledClock(), stereo = {}, watchPort = {}, anchor = {},
 } = {}) {
   const runtime = new Runtime(app, options, testRuntime({
     env: { SAILLOGGER_API_URL: mock.url },
     pairing: { timing: { fastMs: 20, slowMs: 40, fastForMs: 200, windowMs: 3000, backoffMaxMs: 100, ackFirstMs: 20, ackMaxMs: 100, ackForMs: 2000 } },
     clock: time.clock,
-    anchor: { autoTick: false },
+    anchor: { autoTick: false, ...anchor },
     stereo,
     watchPort,
   }));
@@ -373,6 +373,214 @@ test('anchor-only: the watch judges while the telemetry carries no samples', asy
   assert.equal(watch().judge.state(), 'dragging');
   assert.ok(mock.requests.filter((r) => r.path === '/telemetry').every((r) => r.body.samples.length === 0));
   assert.match(app.line.status, /anchor-only/);
+});
+
+test('telemetry tells Saillogger the watch: null from the start until taken; its state at once as it is dropped, adjusted, and as an alarm is raised, silenced, sounds again, clears or ends; null at once as it is weighed', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const { watch, second } = startPlugin(t, { mock, dir });
+  const posts = () => mock.requests.filter((r) => r.path === '/telemetry');
+  await until(() => posts().length === 1, 'the keepalive');
+  assert.deepEqual(posts()[0].body, { samples: [], watch: null }, 'no watch on: null, from the start');
+  /** Does `change`, ticking: the watch told by the one telemetry request it brings at once. */
+  const told = async (what, change) => {
+    const before = posts().length;
+    change();
+    await until(() => posts().length > before, what);
+    await sleep(50);
+    assert.equal(posts().length, before + 1, `${what}: one request`);
+    assert.deepEqual(posts().at(-1).body.samples, [], what);
+    return posts().at(-1).body.watch;
+  };
+  const quiet = async (what, change) => {
+    const before = posts().length;
+    change();
+    await sleep(100);
+    assert.equal(posts().length, before, `${what}: no request`);
+  };
+  const dropped = await told('dropped', () => {
+    fromApp(watch(), DROP);
+    second();
+  });
+  assert.equal(dropped.type, 'state');
+  assert.deepEqual(dropped.anchor, watch().state().anchor);
+  assert.deepEqual(Object.keys(dropped), Object.keys(watch().state()));
+  const { watchId } = dropped.anchor;
+  const adjusted = await told('adjusted', () => {
+    fromApp(watch(), { type: 'adjust', watchId, revision: 1, radius: 40 });
+    second();
+  });
+  assert.deepEqual([adjusted.anchor.radius, adjusted.anchor.revision], [40, 2]);
+  await quiet('acquired, holding', () => {
+    for (let i = 0; i < 4; i++) second(at(EQUATOR, 20));
+  });
+  const raised = await told('a drag raised', () => {
+    for (let i = 0; i < 30 && watch().judge.state() !== 'dragging'; i++) second(at(EQUATOR, 45));
+  });
+  assert.equal(raised.anchor.state, 'dragging');
+  const [{ id }] = raised.anchor.incidents;
+  assert.deepEqual(raised.anchor.incidents, [{ id, kind: 'drag', sounding: 1 }]);
+  const silenced = await told('silenced', () => {
+    fromApp(watch(), { type: 'silence', incidents: [{ id, sounding: 1 }] });
+    second(at(EQUATOR, 45));
+  });
+  assert.equal(silenced.anchor.silenced, true);
+  const resounded = await told('sounding again', () => {
+    for (let i = 0; i < 300 && watch().state().anchor.incidents[0].sounding === 1; i++) second(at(EQUATOR, 45));
+  });
+  assert.deepEqual(resounded.anchor.incidents, [{ id, kind: 'drag', sounding: 2 }]);
+  const cleared = await told('cleared', () => {
+    for (let i = 0; i < 60 && watch().judge.state() !== 'holding'; i++) second(at(EQUATOR, 20));
+  });
+  assert.equal(cleared.anchor.state, 'holding');
+  assert.deepEqual(cleared.anchor.incidents, [{ id, kind: 'drag', sounding: 2 }], 'it sounds on until silenced');
+  const ended = await told('ended', () => {
+    fromApp(watch(), { type: 'silence', incidents: [{ id, sounding: 2 }] });
+    second(at(EQUATOR, 20));
+  });
+  assert.equal(ended.anchor.incidents, undefined);
+  const weighed = await told('weighed', () => {
+    fromApp(watch(), { type: 'weigh', watchId });
+    second();
+  });
+  assert.equal(weighed, null);
+  await quiet('null taken, then nothing to tell', () => second());
+});
+
+test('a run that starts with a watch on tells its state from its first telemetry; one that starts with none, null', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const app = new FakeApp({ dataDir: dir });
+  const posts = (from) => mock.requests.slice(from).filter((r) => r.path === '/telemetry');
+  const first = startPlugin(t, { mock, dir, app });
+  fromApp(first.watch(), DROP);
+  const { watchId } = first.watch().record;
+  await until(() => posts(0).length > 0, 'the first run\'s keepalive');
+  await first.runtime.stop();
+
+  let from = mock.requests.length;
+  const resumed = startPlugin(t, { mock, dir, app });
+  await until(() => posts(from).length > 0, 'the second run\'s keepalive');
+  const { watch } = posts(from)[0].body;
+  assert.equal(watch.type, 'state');
+  assert.equal(watch.anchor.watchId, watchId, 'the watch resumed');
+  await sleep(50);
+  resumed.second();
+  await sleep(100);
+  assert.equal(posts(from).length, 1, 'known from the start: its first tick no change');
+  fromApp(resumed.watch(), { type: 'weigh', watchId });
+  await resumed.runtime.stop();
+
+  from = mock.requests.length;
+  startPlugin(t, { mock, dir, app });
+  await until(() => posts(from).length > 0, 'the third run\'s keepalive');
+  assert.deepEqual(posts(from)[0].body, { samples: [], watch: null });
+});
+
+test('a watch that has not judged for 45 s is left out of telemetry, never told as none, until it judges again', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const { runtime, watch, second, time } = startPlugin(t, { mock, dir });
+  const posts = () => mock.requests.filter((r) => r.path === '/telemetry');
+  await until(() => posts().length === 1, 'the keepalive');
+  /** Does `change`: the one telemetry request it brings, its body. */
+  const next = async (what, change) => {
+    const before = posts().length;
+    change();
+    await until(() => posts().length > before, what);
+    await sleep(50);
+    assert.equal(posts().length, before + 1, `${what}: one request`);
+    return posts().at(-1).body;
+  };
+  const dropped = await next('dropped', () => {
+    fromApp(watch(), DROP);
+    second();
+  });
+  const { watchId } = dropped.watch.anchor;
+  const judge = watch().judge.tick;
+  watch().judge.tick = () => {
+    throw new Error('stuck');
+  };
+  for (let i = 0; i < 30; i++) second();
+  const early = await next('adjusted, 31 s unjudged', () => {
+    fromApp(watch(), { type: 'adjust', watchId, revision: 1, radius: 40 });
+    second();
+  });
+  assert.equal(early.watch.anchor.radius, 40, 'within 45 s: told');
+  for (let i = 0; i < 20; i++) second();
+  const stuck = await next('adjusted, 52 s unjudged', () => {
+    fromApp(watch(), { type: 'adjust', watchId, revision: 2, radius: 50 });
+    second();
+  });
+  assert.deepEqual(stuck, { samples: [] }, 'stuck: left out');
+  const weighed = await next('weighed while stuck', () => {
+    fromApp(watch(), { type: 'weigh', watchId });
+    second();
+  });
+  assert.deepEqual(weighed, { samples: [] }, 'left out, never null');
+  watch().judge.tick = judge;
+  const judging = await next('judging again, a minute on', () => {
+    time.time.advance(60 * 1000);
+    second();
+    runtime.parts.uplink.wake();
+  });
+  assert.deepEqual(judging, { samples: [], watch: null }, 'then none, pending since the state went');
+});
+
+test('a watch that could not start is left out of telemetry, never told as none', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const broken = {
+    withOwnGnss() {
+      throw new Error('no clock');
+    },
+  };
+  const { app, runtime, time } = startPlugin(t, { mock, dir, anchor: { clock: broken } });
+  const posts = () => mock.requests.filter((r) => r.path === '/telemetry');
+  await until(() => posts().length === 1, 'the keepalive');
+  assert.equal(runtime.parts.watch, null);
+  assert.ok(app.debugLines.includes('the anchor watch could not start: no clock'), app.debugLines.join('\n'));
+  time.time.advance(60 * 1000);
+  runtime.parts.uplink.wake();
+  await until(() => posts().length === 2, 'the next keepalive');
+  assert.deepEqual(posts().map((r) => r.body), [{ samples: [] }, { samples: [] }]);
+});
+
+test('a saved watch that cannot be used is left out of telemetry, never told as none, until a drop', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const app = new FakeApp({ dataDir: dir });
+  const posts = (from) => mock.requests.slice(from).filter((r) => r.path === '/telemetry');
+  const first = startPlugin(t, { mock, dir, app });
+  fromApp(first.watch(), DROP);
+  await until(() => posts(0).length > 0, 'the first run\'s keepalive');
+  await first.runtime.stop();
+  fs.writeFileSync(path.join(anchorDir(dir), 'state.json'), '{"v":1,"watch":');
+
+  const from = mock.requests.length;
+  const { runtime, watch, second, time } = startPlugin(t, { mock, dir, app });
+  await until(() => posts(from).length === 1, 'the keepalive');
+  assert.deepEqual(watch().faults(), ['recovery_needed']);
+  assert.deepEqual(posts(from)[0].body, { samples: [] }, 'left out, never null');
+  time.time.advance(60 * 1000);
+  second();
+  runtime.parts.uplink.wake();
+  await until(() => posts(from).length === 2, 'the next keepalive');
+  assert.deepEqual(posts(from)[1].body, { samples: [] });
+  fromApp(watch(), DROP);
+  second();
+  await until(() => posts(from).length === 3, 'the drop told');
+  const { watch: dropped } = posts(from)[2].body;
+  assert.equal(dropped.type, 'state');
+  fromApp(watch(), { type: 'weigh', watchId: dropped.anchor.watchId });
+  second();
+  await until(() => posts(from).length === 4, 'the weigh told');
+  assert.deepEqual(posts(from)[3].body, { samples: [], watch: null }, 'a watch of its own ended: none');
 });
 
 test('a telemetry 403 while armed: the watch keeps judging', async (t) => {
