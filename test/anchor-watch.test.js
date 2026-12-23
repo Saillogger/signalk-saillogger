@@ -106,6 +106,75 @@ function subscribed(t, { replay = [], ...options } = {}) {
   return h;
 }
 
+test('its summary, for telemetry, changes as the watch does, and only then: a drop, an adjust, and each alarm raised, silenced, sounding again, cleared or ended, and a weigh', (t) => {
+  const { w, seconds, until } = newWatch(t);
+  assert.equal(w.summary(), null, 'none on');
+  let last = null;
+  /** The summary after `what`: with a key of its own, or the last one's again when `same`. */
+  const look = (what, { same = false } = {}) => {
+    const summary = w.summary();
+    const key = summary && summary.key;
+    if (same) assert.equal(key, last, `${what}: the same`);
+    else assert.notEqual(key, last, `${what}: changed`);
+    last = key;
+    return summary;
+  };
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  assert.equal(look('dropped').sounding, false);
+  until('holding', at(EQUATOR, 20));
+  look('holding, acquired', { same: true });
+  assert.deepEqual(w.execute({ id: 'c2', type: 'adjust', watchId: 'id1', revision: 1, radius: 40 }, WHO), APPLIED);
+  look('adjusted');
+  until('dragging', at(EQUATOR, 45));
+  assert.equal(look('a drag raised').sounding, true);
+  seconds(3, at(EQUATOR, 45));
+  look('dragging on', { same: true });
+  assert.deepEqual(w.execute({ id: 'c3', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] }, WHO), APPLIED);
+  assert.equal(look('silenced').sounding, false);
+  seconds(10, at(EQUATOR, 45));
+  look('its silence counting down', { same: true });
+  for (let i = 0; i < 300 && w.state().anchor.incidents[0].sounding === 1; i++) seconds(1, at(EQUATOR, 45));
+  assert.equal(look('sounding again').sounding, true);
+  until('holding', at(EQUATOR, 20));
+  assert.equal(look('cleared').sounding, true, 'a drag cleared sounds on until silenced');
+  assert.deepEqual(w.state().anchor.incidents, [{ id: 'id2', kind: 'drag', sounding: 2 }]);
+  assert.deepEqual(w.execute({ id: 'c4', type: 'silence', incidents: [{ id: 'id2', sounding: 2 }] }, WHO), APPLIED);
+  assert.equal(look('ended, silenced once cleared').sounding, false);
+  assert.equal(w.state().anchor.incidents, undefined);
+  assert.deepEqual(w.execute({ id: 'c5', type: 'settings', stereo: { volume: 20 } }, WHO), APPLIED);
+  look('new settings', { same: true });
+  assert.deepEqual(w.execute({ id: 'c6', type: 'weigh', watchId: 'id1' }, WHO), APPLIED);
+  assert.equal(look('weighed'), null);
+  assert.deepEqual(w.execute({ id: 'c7', ...DROP }, WHO), APPLIED);
+  look('dropped again');
+  assert.deepEqual(w.execute({ id: 'c8', type: 'weigh', watchId: 'id3' }, WHO), APPLIED);
+  assert.deepEqual(w.execute({ id: 'c9', ...DROP }, WHO), APPLIED);
+  look('weighed and dropped again between two looks');
+});
+
+test('the time since the watch last judged: from its start until its first judgement; judging that fails does not count', (t) => {
+  const dir = tmpdir(t);
+  const { clock } = controlledClock(BASE);
+  const unstarted = new Watch({ app: { selfContext: SELF }, clock, dir: path.join(dir, 'anchor-watch'), autoTick: false });
+  assert.equal(unstarted.checkedAgo(), Infinity, 'not started');
+  const { w, second } = newWatch(t);
+  const judge = w.judge.tick;
+  w.judge.tick = () => {
+    throw new Error('stuck');
+  };
+  assert.equal(w.checkedAgo(), 0, 'just started');
+  for (let i = 0; i < 50; i++) second(at(EQUATOR, 5));
+  assert.equal(w.checkedAgo(), 50 * 1000, 'never judged: since the start');
+  w.judge.tick = judge;
+  second(at(EQUATOR, 5));
+  assert.equal(w.checkedAgo(), 0, 'judged');
+  w.judge.tick = () => {
+    throw new Error('stuck');
+  };
+  for (let i = 0; i < 20; i++) second(at(EQUATOR, 5));
+  assert.equal(w.checkedAgo(), 20 * 1000, 'since the last judgement');
+});
+
 test('a drop, a drag raised and silenced, then a weigh: the answers, the state and what is saved', (t) => {
   const { w, dir, until, seconds, alarms } = newWatch(t);
   assert.equal(w.state().anchor, null);

@@ -780,7 +780,7 @@ test('a boat claimed anchor-only takes no samples; keepalives, metadata without 
   assert.equal(metadata.agentVersion, constants.VERSION);
   assert.equal('availableKeys' in metadata, false);
   assert.equal('capabilities' in metadata, false);
-  assert.deepEqual(sent(mock, '/telemetry')[0].body, { samples: [] });
+  assert.deepEqual(sent(mock, '/telemetry')[0].body, { samples: [], watch: null });
   assert.equal(runtime.parts.sampler.running, false);
   app.push('navigation.position', { latitude: 30.3, longitude: -40.5 });
   await sleep(100);
