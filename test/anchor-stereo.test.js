@@ -16,13 +16,13 @@ const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, BT, AUX, UPNP
 
 loopbackOnly();
 
-const { StereoController, RESTORE_FILE, STEREOS_FILE, silencedTitle, knownZone } = require('../lib/anchor/stereo');
+const { StereoController, RESTORE_FILE, STEREOS_FILE, PROOF_FILE, silencedTitle, knownZone } = require('../lib/anchor/stereo');
 const { TIMING } = require('../lib/fusion/stereo');
 const { BUILT_IN } = require('../lib/fusion/alarm');
 const { silentTrack } = require('../lib/fusion/silent-track');
 const { Watch, TEST_PLAY_MS } = require('../lib/anchor/watch');
 const { SILENCE_MS } = require('../lib/anchor/judge');
-const { controlledClock, sleep } = require('./helpers/fakes');
+const { controlledClock, sleep, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 const { SELF, EQUATOR, at, n2kFix } = require('./helpers/anchor');
 
@@ -1094,4 +1094,235 @@ test('fusion-stereos.json: one that cannot be read left as it is, and logged; a 
     `${kept} cannot be read (EISDIR): the stereos looked for on the network`,
     `${kept} cannot be written (EISDIR): after a restart, the stereo would be found only if it answers on the network`,
   ]);
+});
+
+/**
+ * A controller on a clock the test moves, with a stand-in for its Fusion
+ * alarm: `fusion.on`, the stereo an alarm would sound on (soundsOn()), and
+ * `found(stereo, played, state)`, the one its alarm has found, or none,
+ * with the levels it set for the play confirmed, and its state.
+ */
+function proofRig(t, { dir = tmpdir(t), wall0 = BASE } = {}) {
+  const { clock, time } = controlledClock(wall0);
+  const lines = [];
+  const controller = new StereoController({ app: {}, dataDir: dir, clock, log: (line) => lines.push(line) });
+  const fusion = { on: null, soundsOn: () => fusion.on, network: { clock, known: [], remember() {}, watch: () => () => {}, start() {} } };
+  controller._fusionAlarm = () => fusion;
+  const found = (stereo, played = [14, 14, 14, 14], state = 'confirmed') => {
+    controller._alarm = stereo ? { status: () => ({ state, stereo, played }) } : null;
+  };
+  controller.start();
+  return { controller, fusion, found, time, lines, file: path.join(dir, PROOF_FILE) };
+}
+
+const ON_14 = { on: true, volume: 14 };
+const THE_STEREO = { serial: SERIAL, name: 'Test Stereo' };
+
+test('the stereo\'s proof: a play it confirmed, kept in fusion-proof.json, 0600, with its serial number, the volume and when; told for that stereo alone, while an alarm would sound on it, at that volume', (t) => {
+  const { controller, fusion, found, time, lines, file } = proofRig(t);
+  fusion.on = THE_STEREO;
+  assert.equal(controller.proof(ON_14), null, 'none yet');
+  controller.prove('test', ON_14);
+  assert.equal(fs.existsSync(file), false, 'the alarm has found no stereo: none');
+  found(THE_STEREO);
+  controller.prove('test', ON_14);
+  assert.deepEqual(readKept(file), { version: 1, serial: SERIAL, kind: 'test', volume: 14, at: BASE });
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  time.advance(90500);
+  assert.deepEqual(controller.proof(ON_14), { kind: 'test', ago: 90500 });
+  assert.equal(controller.proof({ on: true, volume: 15 }), null, 'another volume');
+  assert.equal(controller.proof({ on: false, volume: 14 }), null, 'off');
+  fusion.on = { serial: '2222222222', name: 'Other Stereo' };
+  assert.equal(controller.proof(ON_14), null, 'another stereo is the one an alarm would sound on');
+  fusion.on = null;
+  assert.equal(controller.proof(ON_14), null, 'none an alarm would sound on');
+  fusion.on = THE_STEREO;
+  assert.deepEqual(controller.proof(ON_14), { kind: 'test', ago: 90500 }, 'that stereo again');
+
+  found(THE_STEREO, [20, 20, 20, 20]);
+  controller.prove('alarm', { on: true, volume: 20 });
+  assert.deepEqual(readKept(file), { version: 1, serial: SERIAL, kind: 'alarm', volume: 20, at: BASE + 90500 });
+  assert.deepEqual(controller.proof({ on: true, volume: 20 }), { kind: 'alarm', ago: 0 });
+  assert.equal(controller.proof(ON_14), null, 'the last one alone');
+  controller.prove('alarm', { on: false, volume: 14 });
+  assert.equal(readKept(file).volume, 20, 'none for the stereo off');
+  controller.clearProof();
+  assert.equal(fs.existsSync(file), false, 'cleared: removed');
+  assert.equal(controller.proof({ on: true, volume: 20 }), null);
+  assert.deepEqual(lines, []);
+});
+
+test('the stereo\'s proof only at the volume its alarm played: the levels it set for the play confirmed, as asked, a zone left as it is aside; none for another, or with no play confirmed', (t) => {
+  const { controller, fusion, found, file } = proofRig(t);
+  fusion.on = THE_STEREO;
+  const proven = (played, state = 'confirmed') => {
+    controller.clearProof();
+    found(THE_STEREO, played, state);
+    controller.prove('test', ON_14);
+    return controller.proof(ON_14);
+  };
+  assert.deepEqual(proven([14, 14, 14, 14]), { kind: 'test', ago: 0 });
+  assert.deepEqual(proven([14, null, 14, null]), { kind: 'test', ago: 0 }, 'zones left as they are');
+  assert.equal(proven([20, 20, 20, 20]), null, 'played at 20, the settings 14 since');
+  assert.equal(proven([14, 14, 20, 14]), null, 'a zone at another');
+  assert.equal(proven([null, null, null, null]), null, 'every zone left as it is');
+  assert.equal(proven(null), null, 'no levels set');
+  assert.equal(proven([14, 14, 14, 14], 'playing'), null, 'not confirmed');
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('the stereo\'s proof through a restart: back from fusion-proof.json with its age; one that cannot be used removed and logged; one that cannot be read, or dated later than now, left as it is and unused', (t) => {
+  const dir = tmpdir(t);
+  const first = proofRig(t, { dir });
+  first.found(THE_STEREO);
+  first.controller.prove('alarm', ON_14);
+  const again = proofRig(t, { dir, wall0: BASE + 90 * 60 * 1000 });
+  again.fusion.on = THE_STEREO;
+  assert.deepEqual(again.controller.proof(ON_14), { kind: 'alarm', ago: 90 * 60 * 1000 });
+  again.time.advance(1000);
+  assert.deepEqual(again.controller.proof(ON_14), { kind: 'alarm', ago: 90 * 60 * 1000 + 1000 }, 'counted on');
+  assert.deepEqual(again.lines, []);
+
+  const file = again.file;
+  const good = { version: 1, serial: SERIAL, kind: 'test', volume: 14, at: BASE - 60000 };
+  const bad = [
+    '{',
+    JSON.stringify({ ...good, version: 2 }),
+    JSON.stringify({ ...good, serial: 'no serial' }),
+    JSON.stringify({ ...good, kind: 'phone' }),
+    JSON.stringify({ ...good, volume: 25 }),
+    JSON.stringify({ ...good, at: 'yesterday' }),
+  ];
+  for (const text of bad) {
+    fs.writeFileSync(file, text);
+    const later = proofRig(t, { dir });
+    later.fusion.on = THE_STEREO;
+    assert.equal(later.controller.proof(ON_14), null, text);
+    assert.equal(fs.existsSync(file), false, text);
+    assert.deepEqual(later.lines, [`${file} cannot be used: removed, no play of the stereo known as confirmed`], text);
+  }
+  const ahead = { ...good, at: BASE + 1000 };
+  fs.writeFileSync(file, JSON.stringify(ahead));
+  const behind = proofRig(t, { dir }); // a clock behind, as after a power cut
+  behind.fusion.on = THE_STEREO;
+  assert.equal(behind.controller.proof(ON_14), null, 'dated later than now: unused');
+  assert.deepEqual(readKept(file), ahead, 'kept');
+  assert.deepEqual(behind.lines, [`${file} is dated later than now, as by a clock behind: kept, unused until the plugin starts again`]);
+  const right = proofRig(t, { dir, wall0: BASE + 61000 });
+  right.fusion.on = THE_STEREO;
+  assert.deepEqual(right.controller.proof(ON_14), { kind: 'test', ago: 60000 }, 'used once the clock has passed it');
+
+  fs.rmSync(file);
+  fs.mkdirSync(file); // can be neither read nor written over
+  const unreadable = proofRig(t, { dir });
+  assert.equal(fs.statSync(file).isDirectory(), true, 'left as it is');
+  unreadable.found(THE_STEREO);
+  unreadable.fusion.on = THE_STEREO;
+  unreadable.controller.prove('test', ON_14);
+  unreadable.controller.prove('test', ON_14);
+  assert.deepEqual(unreadable.controller.proof(ON_14), { kind: 'test', ago: 0 }, 'kept all the same, until a restart');
+  fs.rmdirSync(file);
+  unreadable.controller.prove('test', ON_14);
+  assert.equal(readKept(file).kind, 'test', 'written once it can be');
+  assert.deepEqual(unreadable.lines, [
+    `${file} cannot be read (EISDIR): no play of the stereo known as confirmed`,
+    `${file} cannot be written (EISDIR): after a restart, the stereo's last confirmed play would be forgotten`,
+  ], 'a write that fails logged once');
+});
+
+test('how long ago the stereo an alarm would sound on was last heard: none until it has been since start, then ms since, growing while it is not heard', (t) => {
+  const { controller, fusion, time } = proofRig(t);
+  assert.equal(controller.heardAgo(), null, 'no stereo');
+  fusion.on = { serial: SERIAL, seenAt: null };
+  assert.equal(controller.heardAgo(), null, 'one only remembered');
+  fusion.on.seenAt = time.mono;
+  assert.equal(controller.heardAgo(), 0);
+  time.advance(2500);
+  assert.equal(controller.heardAgo(), 2500);
+  time.advance(10 * 60 * 1000);
+  assert.equal(controller.heardAgo(), 602500, 'on past the time it counts as missing');
+  fusion.on = { serial: '2222222222', seenAt: time.mono - 40 };
+  assert.equal(controller.heardAgo(), 40, 'another stereo an alarm would sound on: its own');
+});
+
+test('a test of the stereo confirmed, with the stand-ins: its proof in the state and in fusion-proof.json, kept once the stereo is put back, until the volume changes; stereoAge since the stereo was last heard', async (t) => {
+  const dir = tmpdir(t);
+  const { w, seconds, phase, fromApp, stereoSettings, controller } = await rig(t, { dir });
+  await until(() => controller.heardAgo() !== null, 'the stereo heard');
+  const age = w.state().channels.stereoAge;
+  assert.ok(Number.isInteger(age) && age >= 0 && age < 5, `stereoAge ${age}`);
+  assert.equal(Object.hasOwn(w.state().channels, 'stereoProof'), false, 'none confirmed yet');
+  fromApp({ type: 'test', channel: 'stereo' }, { later: () => {} });
+  await until(() => phase() === 'audible', 'the test audible');
+  seconds(1);
+  assert.deepEqual(w.state().channels.stereoProof, { kind: 'test', age: 0 });
+  assert.deepEqual(readKept(path.join(dir, PROOF_FILE)).serial, SERIAL);
+  seconds(TEST_PLAY_MS / 1000);
+  await until(() => phase() === 'idle', 'put back');
+  assert.equal(w.state().channels.stereoProof.kind, 'test', 'kept once put back');
+  stereoSettings({ volume: 20 });
+  assert.equal(Object.hasOwn(w.state().channels, 'stereoProof'), false, 'a new volume');
+  assert.equal(fs.existsSync(path.join(dir, PROOF_FILE)), false);
+});
+
+test('a test of the stereo whose volume changes as it plays, its levels set: confirmed at the old one, so no proof, in the state or on disk; the next test, played at the new one, its proof', async (t) => {
+  const dir = tmpdir(t);
+  const { stereo, w, seconds, phase, fromApp, stereoSettings } = await rig(t, {
+    dir, stereo: { tickMs: 1000 }, timing: { relevelMs: 300, confirmMs: 10000, stallMs: 5000 },
+  });
+  stereoSettings({ volume: 20 });
+  const answers = [];
+  fromApp({ type: 'test', channel: 'stereo' }, { later: (a) => answers.push(a) });
+  await until(() => stereo.track.progress >= 1, 'the test playing', 10000);
+  seconds(1);
+  stereoSettings({ volume: 3 });
+  await until(() => phase() === 'audible', 'the test confirmed', 10000);
+  seconds(1);
+  assert.deepEqual(answers, [{ status: 'applied' }]);
+  assert.deepEqual(stereo.volumes, [20, 20, 20, 20], 'played at 20');
+  assert.equal(Object.hasOwn(w.state().channels, 'stereoProof'), false);
+  assert.equal(fs.existsSync(path.join(dir, PROOF_FILE)), false);
+
+  seconds(TEST_PLAY_MS / 1000);
+  await until(() => phase() === 'idle', 'put back', 10000);
+  fromApp({ type: 'test', channel: 'stereo' }, { later: (a) => answers.push(a) });
+  await until(() => phase() === 'audible', 'the next test confirmed', 10000);
+  seconds(1);
+  assert.deepEqual(answers.at(-1), { status: 'applied' });
+  assert.deepEqual(stereo.volumes, [3, 3, 3, 3]);
+  assert.deepEqual(w.state().channels.stereoProof, { kind: 'test', age: 0 });
+  assert.equal(readKept(path.join(dir, PROOF_FILE)).volume, 3);
+});
+
+test('an alarm raised as a test of the stereo plays out, its volume changed since the test was confirmed: still on the test\'s play, at the old volume, so no proof', async (t) => {
+  const dir = tmpdir(t);
+  const { stereo, w, seconds, phase, fromApp, stereoSettings } = await rig(t, { dir });
+  stereoSettings({ volume: 20 });
+  fromApp(DROP);
+  seconds(5, at(EQUATOR, 45)); // outside: the drag's dwell under way
+  fromApp({ type: 'test', channel: 'stereo' }, { later: () => {} });
+  await until(() => phase() === 'audible', 'the test confirmed');
+  seconds(1, at(EQUATOR, 45));
+  assert.deepEqual(w.state().channels.stereoProof, { kind: 'test', age: 0 });
+  stereoSettings({ volume: 3 });
+  seconds(8, at(EQUATOR, 45));
+  assert.equal(w.judge.state(), 'dragging');
+  assert.equal(w.state().channels.stereo, 'sounding');
+  assert.deepEqual(stereo.volumes, [20, 20, 20, 20], 'the test\'s play, at 20');
+  assert.equal(Object.hasOwn(w.state().channels, 'stereoProof'), false);
+  assert.equal(fs.existsSync(path.join(dir, PROOF_FILE)), false);
+});
+
+test('an alarm whose volume changes once the stereo confirms it, before the watch finds it sounding: confirmed at the old one, so no proof', async (t) => {
+  const dir = tmpdir(t);
+  const { stereo, w, drag, phase, seconds, stereoSettings } = await rig(t, { dir });
+  stereoSettings({ volume: 20 });
+  drag();
+  await until(() => phase() === 'audible', 'the alarm confirmed');
+  stereoSettings({ volume: 3 });
+  seconds(1, at(EQUATOR, 45));
+  assert.equal(w.state().channels.stereo, 'sounding');
+  assert.deepEqual(stereo.volumes, [20, 20, 20, 20], 'played at 20');
+  assert.equal(Object.hasOwn(w.state().channels, 'stereoProof'), false);
+  assert.equal(fs.existsSync(path.join(dir, PROOF_FILE)), false);
 });

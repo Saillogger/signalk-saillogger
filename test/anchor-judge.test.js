@@ -191,6 +191,25 @@ test('the furthest is the largest median, kept through a new radius', () => {
   assert.ok(Math.abs(judge.furthest - 21) < 1e-6);
 });
 
+test('when the furthest last grew: its median\'s time, kept while none goes further and through a new radius, none after an anchor move', () => {
+  const { run, tick, judge } = setup({ radius: 30 });
+  assert.equal(judge.furthestAt, null);
+  run(1, 3, 20);
+  assert.equal(judge.furthestAt, 3000);
+  tick(4000, 99); // one spike: the median stays 20
+  assert.equal(judge.furthestAt, 3000, 'no further');
+  tick(5000, 21, { arrived: 4500 });
+  assert.equal(judge.furthestAt, 4500, 'when its newest sample arrived');
+  run(6, 7, 10);
+  assert.equal(judge.furthestAt, 4500, 'nearer');
+  judge.adjust(8000, { radius: 50 });
+  assert.equal(judge.furthestAt, 4500);
+  judge.adjust(9000, { anchor: at(EQUATOR, 5) });
+  assert.equal(judge.furthestAt, null);
+  tick(10000, 10);
+  assert.equal(judge.furthestAt, 10000, 'the first median from the new anchor');
+});
+
 test('a silenced drag sounds again only when its silence runs out, however far the boat goes', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 13, 50); // raised at 13
@@ -343,6 +362,24 @@ test('a resume keeps the circle and the furthest, acquiring with 60 s to find a 
   assert.deepEqual(judge.incidents(5000), []);
   assert.deepEqual(judge.tick(64999, null), []);
   assert.deepEqual(judge.tick(65000, null).map((e) => [e.action, e.kind]), [['raised', 'position_lost']]);
+});
+
+test('a resume keeps when the furthest last grew, if known; not known, it is once the furthest grows again', () => {
+  const sample = (s, meters) => ({ source: 'A', position: at(EQUATOR, meters), at: s * 1000 });
+  const known = new Judge({ newId: () => 'R1' });
+  known.resume(5000, { anchor: EQUATOR, radius: 30, furthest: 25, furthestAt: 1000 });
+  assert.deepEqual([known.furthest, known.furthestAt], [25, 1000]);
+  const none = new Judge({ newId: () => 'R1' });
+  none.resume(5000, { anchor: EQUATOR, radius: 30, furthest: null, furthestAt: 1000 });
+  assert.equal(none.furthestAt, null, 'no furthest, no time');
+
+  const before = new Judge({ newId: () => 'R1' });
+  before.resume(5000, { anchor: EQUATOR, radius: 30, furthest: 25 });
+  assert.deepEqual([before.furthest, before.furthestAt], [25, null], 'saved without it');
+  for (const s of [6, 7, 8]) before.tick(s * 1000, sample(s, 20));
+  assert.deepEqual([before.furthest, before.furthestAt], [25, null], 'nearer: still not known');
+  for (const s of [9, 10]) before.tick(s * 1000, sample(s, 26));
+  assert.equal(before.furthestAt, 10000);
 });
 
 test('a switch of receiver empties the window and starts the dwells again', () => {

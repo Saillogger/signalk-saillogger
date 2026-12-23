@@ -89,6 +89,22 @@ function recordingStereo() {
       if (this.why) return this.why;
       return this.taken ? this.playing : 'ready';
     },
+    // Its proof as the watch tells it, apart from the calls; when it was last heard and its proof, as a test sets them.
+    proofs: [],
+    ago: null,
+    proven: null,
+    prove(kind, settings) {
+      this.proofs.push(['prove', kind, settings]);
+    },
+    clearProof() {
+      this.proofs.push(['clear']);
+    },
+    heardAgo() {
+      return this.ago;
+    },
+    proof() {
+      return this.proven;
+    },
   };
 }
 

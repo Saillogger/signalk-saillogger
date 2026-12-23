@@ -1769,6 +1769,22 @@ test('a Play that switches the stereo to UPnP: its zone levels set again relevel
   assert.deepEqual(stereo.state, { power: true, mute: false, source: BT, volumes: [6, 3, 0, 1] });
 });
 
+test('played: the level the confirmed attempt set on each zone, as asked, before the zone\'s limit; a new volume counted from the next attempt that sets them', async (t) => {
+  const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { limits: [24, 10, 24, 24] } });
+  const alarm = fusion.sound({ file: sound, volume: [12, 12, null, 12] });
+  assert.equal(alarm.status().played, null, 'none confirmed yet');
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual(alarm.status().played, [12, 12, null, 12]);
+  assert.deepEqual(stereo.volumes, [12, 10, 0, 12], 'its second zone held at its limit, its third left as it is');
+  alarm.setVolume(20);
+  assert.deepEqual(alarm.status().played, [12, 12, null, 12], 'not yet set');
+  stereo.freeze();
+  await until(() => renderer.plays().length === 2 && alarm.state === 'confirmed', 'played again');
+  assert.deepEqual(alarm.status().played, [20, 20, null, 20]);
+  assert.deepEqual(stereo.volumes, [20, 10, 0, 20]);
+  await alarm.stop();
+});
+
 test('the sound ending, or its progress stalling: played again with a new title until stopped', async (t) => {
   const { stereo, renderer, fusion, sound } = await rig(t, { stereo: { trackSeconds: 5 } });
   const states = [];
@@ -2130,6 +2146,41 @@ test('no stereo heard before: all those answering within findMs counted, the one
   await until(() => alarm.state === 'retrying', 'a failed attempt');
   assert.equal(alarm.status().stereo.serial, '900000001', 'the lowest, its digits read as a number');
   await alarm.stop();
+});
+
+test('the stereo an alarm sounds on, or would: the one its alarm found; else the one it takes of those answering, then of those heard, then of those only remembered', () => {
+  const { clock, time } = controlledClock();
+  const fusion = new FusionAlarm({}, { clock, upnp: NO_UPNP });
+  const { network } = fusion;
+  assert.equal(fusion.soundsOn(), null, 'none');
+  // Documentation addresses, only remembered: nothing is started, so nothing is reached.
+  const remembered = network.remember('3000000000', '192.0.2.13');
+  network.remember('4000000000', '192.0.2.14');
+  assert.equal(fusion.soundsOn(), remembered, 'only remembered: the lowest serial number');
+  const heard = network.remember('5000000000', '192.0.2.15');
+  network._seen(heard);
+  assert.equal(fusion.soundsOn(), heard, 'heard, before those only remembered');
+  time.advance(TIMING.missingMs);
+  const answering = network.remember('6000000000', '192.0.2.16');
+  network._seen(answering);
+  assert.equal(fusion.soundsOn(), answering, 'answering, before one not heard for missingMs');
+  const lower = network.remember('900000001', '192.0.2.17');
+  network._seen(lower);
+  assert.equal(fusion.soundsOn(), lower, 'of those answering, the lowest serial number, its digits read as a number');
+  fusion._alarm = { status: () => ({ stereo: { serial: '6000000000', name: 'Saloon' } }) };
+  assert.equal(fusion.soundsOn(), answering, 'the one its alarm found, first');
+  fusion._alarm = { status: () => ({ stereo: null }) };
+  assert.equal(fusion.soundsOn(), lower, 'its alarm has found none');
+
+  const named = (stereo) => new FusionAlarm({}, { clock, upnp: NO_UPNP, network, stereo }).soundsOn();
+  assert.equal(named('6000000000'), answering, 'one configured by serial number');
+  assert.equal(named('5000000000'), heard, 'one configured, not heard for missingMs, though others answer');
+  assert.equal(named('3000000000'), remembered, 'one configured, only remembered');
+  answering.name = 'Deck';
+  assert.equal(named('deck'), answering, 'by unit name');
+  lower.name = 'Deck';
+  assert.equal(named('deck'), null, 'several with that name: none');
+  assert.equal(named('Saloon'), null, 'none with that name');
 });
 
 test('putBack: what an earlier alarm found set back once on the stereo found by its serial number, what it does not know left as it is; no alarm meanwhile', async (t) => {

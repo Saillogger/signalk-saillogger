@@ -15,6 +15,7 @@ const WATCH = {
   anchor: { ...EQUATOR },
   radius: 40,
   furthest: 31.5,
+  furthestAt: Date.UTC(2026, 10, 20, 13, 40),
 };
 
 function data(extra = {}) {
@@ -85,7 +86,10 @@ test('what is read back is checked field by field', (t) => {
   ];
   for (const fields of bad) assert.throws(() => loads({ ...WATCH, ...fields }), Error, JSON.stringify(fields));
   for (const furthest of [-1, 'far', { distance: 31.5 }, undefined]) {
-    assert.equal(loads({ ...WATCH, furthest }).watch.furthest, null, JSON.stringify(furthest));
+    assert.deepEqual(loads({ ...WATCH, furthest }).watch, { ...WATCH, furthest: null, furthestAt: null }, JSON.stringify(furthest));
+  }
+  for (const furthestAt of [undefined, null, 'yesterday', -1, Date.UTC(2020, 0, 1), Date.UTC(2100, 0, 1), Infinity]) {
+    assert.deepEqual(loads({ ...WATCH, furthestAt }).watch, { ...WATCH, furthestAt: null }, `saved before it, or not a time: ${furthestAt}`);
   }
   const odd = loads({ ...WATCH, placed: 'bow', by: 'someone' });
   assert.deepEqual(odd.watch, WATCH, 'what a watch does not have is left out');

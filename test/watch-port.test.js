@@ -55,10 +55,12 @@ async function startPort(t, options = {}) {
 /** The phone's hello and auth on `c`, its proof for the device key: the device's hello, and its answer to the auth. */
 const handshake = (c, who = OWNER, options = {}) => phoneHandshake(c, who, { deviceKeyId: DEVICE.id, ...options });
 
+/** A session of `who`'s, once welcomed, its first ping taken. */
 async function session(port, who = OWNER, options = {}) {
   const c = await connect(port);
   const { answer } = await handshake(c, who, options);
   assert.equal(answer.type, 'welcome', JSON.stringify(answer));
+  assert.equal((await c.next()).type, 'ping', 'the first ping, straight after welcome');
   return c;
 }
 
@@ -284,14 +286,16 @@ test('room for 16 sessions, then busy; a phone has one of each kind, the newer r
   assert.deepEqual(wp.sessions.map((s) => `${s.member} ${s.kind}`), ['7 extension', '4821 app', '7 app']);
 });
 
-test('a ping every 15 s, with the watch\'s last check when there is one; a phone silent for 45 s is closed', async (t) => {
+test('a ping straight after welcome, then every 15 s, with the watch\'s last check when there is one; a phone silent for 45 s is closed', async (t) => {
   let checkedAt;
   const { wp } = await startPort(t, {
     timing: { pingMs: 40, silenceMs: 200 },
     pingFields: () => ({ t: 1765000000000, ...(checkedAt !== undefined ? { checkedAt } : {}) }),
   });
   assert.deepEqual([DEFAULTS.pingMs, DEFAULTS.silenceMs], [15 * 1000, 45 * 1000]);
-  const c = await session(wp.port);
+  const c = await connect(wp.port);
+  assert.equal((await handshake(c)).answer.type, 'welcome');
+  assert.deepEqual(await c.next(), { type: 'ping', t: 1765000000000 }, 'straight after welcome');
   assert.deepEqual(await c.next(), { type: 'ping', t: 1765000000000 });
   checkedAt = 1764999999500;
   assert.deepEqual(await c.next(), { type: 'ping', t: 1765000000000, checkedAt });
