@@ -94,7 +94,7 @@ async function startPlugin(t, {
     if (position) app.pushDelta(n2kFix(A, position));
     watch().tick();
   };
-  /** A session of `who`'s on the watch port, once welcomed: so the phone is seen aboard. */
+  /** A session of `who`'s on the watch port, once welcomed. */
   const open = async (who, { extension = false } = {}) => {
     const c = await connect(runtime.parts.watchPort.port);
     const { answer } = await handshake(c, who, { deviceKeyId: runtime.deviceKey.id, extension });

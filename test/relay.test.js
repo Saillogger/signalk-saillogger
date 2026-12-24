@@ -435,7 +435,6 @@ test('of the phones the relay names as looking, 32 at most are taken; the state 
 
 test('a state or a track that cannot be built is logged at most once a minute, and nothing throws: the socket stays up, and a command from ashore is still answered', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER, { extension: true }); // seen aboard, and no app session aboard to build a state of its own
   const { conn } = await socket(plugin);
   const watch = plugin.watch();
   watch.state = () => {
