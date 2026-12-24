@@ -158,6 +158,26 @@ test('a gzipped answer is read', async (t) => {
   assert.deepEqual((await c.post('/ais', { targets: [] })).body, { ok: true });
 });
 
+test('an answer too large is no answer: on the wire, or gzipped and inflating past the cap', async (t) => {
+  const json = (bytes) => `{"pad":"${' '.repeat(bytes)}"}`;
+  const { url } = await serve(t, (req, res) => {
+    if (req.url.endsWith('/wire')) return res.end(json(1024 * 1024)); // just over 1 MiB as sent
+    res.setHeader('Content-Encoding', 'gzip');
+    // Valid JSON either way: 4 MiB inflated from about 4 KiB, or 900 KiB.
+    return res.end(zlib.gzipSync(json(req.url.endsWith('/small') ? 900 * 1024 : 4 * 1024 * 1024)));
+  });
+  const c = client(url);
+  t.after(() => c.close());
+  const wire = await c.get('/wire');
+  assert.equal(wire.status, 0);
+  assert.equal(wire.body, null);
+  const bomb = await c.get('/configuration');
+  assert.equal(bomb.status, 0, 'as on the wire');
+  assert.equal(bomb.body, null);
+  assert.equal(bomb.error.code, 'ERR_BUFFER_TOO_LARGE', 'stopped at the cap, not inflated whole');
+  assert.equal((await c.get('/small')).body.pad.length, 900 * 1024, 'under the cap once inflated: read');
+});
+
 test('no server at all is status 0', async () => {
   const c = client('http://127.0.0.1:9/api/v2/collector');
   const answer = await c.get('/configuration');
