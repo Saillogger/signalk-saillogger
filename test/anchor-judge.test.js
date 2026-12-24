@@ -234,6 +234,59 @@ test('drag and GPS lost together, then both conditions clear and the incidents s
   assert.deepEqual(judge.incidents(96000).map((i) => [i.id, i.condition, i.audible]), [['I1', false, true], ['I2', false, true]]);
 });
 
+test('a drag back while its incident still sounds: that incident, one higher, however often she comes and goes', () => {
+  const { run, judge } = setup({ radius: 30 });
+  assert.deepEqual(brief(run(1, 13, 50)), [[13, 'raised', 'I1', 1]]);
+  assert.deepEqual(brief(run(14, 35, 10)), [[35, 'cleared', 'I1', 1]]);
+  assert.deepEqual(brief(run(36, 47, 50)), [[47, 'resounded', 'I1', 2]], 'outside from the median at 37 s');
+  assert.equal(judge.state(), 'dragging');
+  assert.deepEqual(judge.incidents(47000).map((i) => [i.id, i.kind, i.sounding, i.condition, i.audible]), [['I1', 'drag', 2, true, true]]);
+  assert.deepEqual(judge.checkSilence([{ id: 'I1', sounding: 1 }]), { ok: false, reason: 'alarm_changed' }, 'a silence of it as it was, cleared');
+  const events = [];
+  let s = 48;
+  for (let k = 0; k < 100; k++) {
+    events.push(...run(s, s + 24, 10));
+    events.push(...run(s + 25, s + 39, 50));
+    s += 40;
+  }
+  assert.deepEqual([...new Set(events.map((e) => e.incident))], ['I1']);
+  assert.deepEqual(events.map((e) => e.action), Array.from({ length: 200 }, (_, i) => (i % 2 ? 'resounded' : 'cleared')));
+  assert.deepEqual(judge.incidents(s * 1000).map((i) => [i.id, i.sounding]), [['I1', 102]]);
+});
+
+test('a carried-on incident keeps its place in the list, before one raised after it', () => {
+  const { run, judge } = setup({ radius: 30 });
+  run(1, 13, 50);
+  run(14, 73, null);
+  run(74, 96, 10);
+  assert.deepEqual(judge.incidents(96000).map((i) => [i.id, i.condition]), [['I1', false], ['I2', false]], 'both cleared, sounding on');
+  assert.deepEqual(brief(run(97, 108, 50)), [[108, 'resounded', 'I1', 2]], 'outside from the median at 98 s');
+  assert.deepEqual(judge.incidents(108000).map((i) => [i.id, i.kind, i.sounding, i.condition]), [['I1', 'drag', 2, true], ['I2', 'position_lost', 1, false]]);
+});
+
+test('GPS lost again while its incident still sounds: that incident, one higher; once it has ended, a new one', () => {
+  const { run, judge } = setup({ radius: 30 });
+  run(1, 13, 10);
+  assert.deepEqual(brief(run(14, 73, null)), [[73, 'raised', 'I1', 1]]);
+  assert.deepEqual(brief(run(74, 76, 10)), [[76, 'cleared', 'I1', 1]]);
+  assert.deepEqual(brief(run(77, 136, null)), [[136, 'resounded', 'I1', 2]], 'a minute after the median at 76 s');
+  assert.equal(judge.state(), 'position_lost');
+  assert.deepEqual(judge.silence(136000, [{ id: 'I1' }], { member: 'M' }).map((e) => [e.action, e.incident]), [['silenced', 'I1']], 'silenced, not ended: her GPS is lost again');
+  const ended = run(137, 139, 10);
+  assert.deepEqual(brief(ended), [[139, 'ended', 'I1', 2]]);
+  assert.equal(ended[0].reason, 'cleared');
+  assert.deepEqual(brief(run(140, 199, null)), [[199, 'raised', 'I2', 1]]);
+});
+
+test('her stereo lost again while its incident still sounds: that incident, one higher', () => {
+  const { judge } = setup();
+  const told = (events) => events.map((e) => [e.action, e.incident, e.sounding]);
+  assert.deepEqual(told(judge.stereo(1000, 'stereo_unreachable')), [['raised', 'I1', 1]]);
+  assert.deepEqual(told(judge.stereo(2000, 'ready')), [['cleared', 'I1', 1]]);
+  assert.deepEqual(told(judge.stereo(3000, 'stereo_unreachable')), [['resounded', 'I1', 2]]);
+  assert.deepEqual(judge.incidents(3000).map((i) => [i.id, i.kind, i.sounding, i.condition]), [['I1', 'stereo_unreachable', 2, true]]);
+});
+
 test('silencing an incident whose condition has cleared ends it, keeping who', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 13, 50);

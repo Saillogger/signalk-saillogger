@@ -106,6 +106,22 @@ function subscribed(t, { replay = [], ...options } = {}) {
   return h;
 }
 
+test('a drag back while its alarm still sounds: told as that alarm sounding again, a new summary, and a silence of it as it was refused', (t) => {
+  const { w, until, alarms } = newWatch(t);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  until('holding', at(EQUATOR, 10));
+  until('dragging', at(EQUATOR, 50));
+  until('holding', at(EQUATOR, 10));
+  const cleared = w.summary().key;
+  until('dragging', at(EQUATOR, 50));
+  assert.notEqual(w.summary().key, cleared, 'posted at once');
+  assert.deepEqual(alarms.map((a) => [a.action, a.incident.id, a.incident.sounding]), [['raised', 'id2', 1], ['cleared', 'id2', 1], ['resounded', 'id2', 2]]);
+  assert.deepEqual(w.state().anchor.incidents, [{ id: 'id2', kind: 'drag', sounding: 2 }]);
+  assert.deepEqual(w.execute({ id: 's1', type: 'silence', incidents: [{ id: 'id2', sounding: 1 }] }, WHO), refused('alarm_changed'));
+  assert.deepEqual(w.execute({ id: 's2', type: 'silence', incidents: [{ id: 'id2', sounding: 2 }] }, WHO), APPLIED);
+  assert.equal(w.judge.sounding(), false);
+});
+
 test('its summary, for telemetry, changes as the watch does, and only then: a drop, an adjust, and each alarm raised, silenced, sounding again, cleared or ended, and a weigh', (t) => {
   const { w, seconds, until } = newWatch(t);
   assert.equal(w.summary(), null, 'none on');

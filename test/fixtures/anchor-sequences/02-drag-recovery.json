@@ -19,7 +19,7 @@
     {"s":52,"fixes":[{"src":"A","lat":0,"lon":-139.9998201359,"method":"GNSS Fix"}],"repeat":8,"expect":{"state":"holding","incidents":[["D1","drag","cleared",true,1,0]],"alarms":[]}},
     {"s":60,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"holding","incidents":[["D1","drag","cleared",true,1,0]],"alarms":[],"median":20}},
     {"s":61,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":10,"expect":{"state":"holding","incidents":[["D1","drag","cleared",true,1,0]],"alarms":[],"median":40}},
-    {"s":71,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"dragging","incidents":[["D1","drag","cleared",true,1,0],["D2","drag","active",true,1,0]],"alarms":[["raised","D2",1]]}},
-    {"s":72,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":4,"expect":{"state":"dragging","incidents":[["D1","drag","cleared",true,1,0],["D2","drag","active",true,1,0]],"alarms":[]}}
+    {"s":71,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"expect":{"state":"dragging","incidents":[["D1","drag","active",true,2,0]],"alarms":[["resounded","D1",2]]}},
+    {"s":72,"fixes":[{"src":"A","lat":0,"lon":-139.9996402719,"method":"GNSS Fix"}],"repeat":4,"expect":{"state":"dragging","incidents":[["D1","drag","active",true,2,0]],"alarms":[]}}
   ]
 }
