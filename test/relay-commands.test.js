@@ -14,7 +14,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { Commands, COMMANDS_DIR, ANSWERS_FILE } = require('../lib/relay/commands');
+const { Commands, COMMANDS_DIR, ANSWERS_FILE, signedBytes } = require('../lib/relay/commands');
+const { phoneFrom } = require('../lib/local/phones');
 const { readTag, ownerTag } = require('../lib/store/owner');
 const { sleep, controlledClock } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
@@ -484,6 +485,30 @@ test('only a key her list does not have asks for her configuration: not a listed
   assert.equal(asked, 0);
   commands.receive(signed(STRANGER, command('q5')), 'over the relay');
   assert.equal(asked, 1);
+});
+
+test('a frozen vector, a command as the apps sign it: its key and thumbprint are taken, the bytes signed are the label, a zero byte and the text\'s UTF-8, and it runs; with a byte changed it is refused', (t) => {
+  const vector = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'relay-command-vector.json'), 'utf8'));
+  const listed = phoneFrom({ keyId: vector.keyId, key: vector.key, role: 'owner', member: '7' });
+  assert.ok(listed, 'the key, with its RFC 7638 thumbprint');
+  assert.equal(signedBytes(vector.command).toString('hex'), vector.signedBytesHex);
+  const { installation, expires } = JSON.parse(vector.command);
+  const { clock } = controlledClock(expires - 5 * MINUTE);
+  const results = [];
+  const commands = new Commands({
+    dir: path.join(tmpdir(t), COMMANDS_DIR),
+    instanceId: installation,
+    phones: () => [listed],
+    run: (command, who, reply) => reply({ type: 'result', id: command.id, status: 'applied' }),
+    clock,
+    onResult: (to, r) => results.push(r),
+  });
+  commands.receive({ phone: vector.keyId, command: vector.command.replace('"radius":30', '"radius":31'), sig: vector.sig }, 'over the relay');
+  commands.receive({ phone: vector.keyId, command: vector.command, sig: vector.sig }, 'over the relay');
+  assert.deepEqual(results, [
+    { type: 'result', id: 'vector-1', status: 'refused', reason: 'unauthorized' },
+    { type: 'result', id: 'vector-1', status: 'applied' },
+  ]);
 });
 
 test('a command aboard is answered on its session even when the relay fails as it is applied', async (t) => {
