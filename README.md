@@ -36,6 +36,22 @@ It also keeps in memory where the boats its AIS receiver hears within a kilometr
 
 It also sends the Anchor Alarm App the boat's heading, so that it can show which way the boat is pointing, and the true wind: its speed and the direction it comes from, each averaged over the last 10 seconds so that they hold steady, the strongest gust of the last hour, which the plugin keeps in memory only, and how long ago Signal K last gave a value of the wind. Where Signal K has a magnetic heading but no magnetic variation, the plugin makes the heading true with NOAA's World Magnetic Model (WMM2025) at the boat's position.
 
+## Live view ashore
+
+While it is paired and Saillogger gives it a relay, the plugin keeps a connection open to Saillogger's relay, over a secure WebSocket, whether an anchor is watched or not. Through it, the Anchor Alarm App shows the boat live from ashore:
+
+- While a phone looks at the boat from ashore, the plugin sends it what the Anchor Alarm App gets aboard: the anchor watch's state every 5 seconds, and at once after a command, and the alarms as they happen. On an anchor-only boat, a phone that starts looking also gets the boat's track of the last 24 hours, a position a minute.
+- It sends no state while its anchor watch has not checked the boat for 45 seconds.
+- While no phone looks, the plugin sends only its answers to commands, and to the relay's checks that the connection is alive.
+
+From ashore, the Anchor Alarm App can drop, move and weigh the anchor, change the radius and the stereo's settings, and silence an alarm. It sends each command both over the relay and through Saillogger, which passes it on in its answer to the plugin's next telemetry. The plugin runs each command once, whichever copy comes first, as it runs the same command aboard, and answers the phone over the relay. It runs a command from ashore only when:
+
+- a phone Saillogger lists for the boat signed it, with its own key, for this installation;
+- that phone has opened a session with the plugin aboard, on the boat's network, at least once;
+- it has not expired, and expires at most 10 minutes ahead by the boat's clock.
+
+A stereo test and the boat check are only taken aboard. A copy the plugin refuses does not stand in the way of the other. The plugin keeps on disk, with the other data it keeps for the boat, the phones it has seen aboard and its answers to the commands it ran recently.
+
 ## Anchor alarm on a Fusion stereo
 
 The Anchor Alarm App can sound its alarm on a Fusion stereo. The plugin reaches the stereo over the boat's network:
@@ -60,6 +76,7 @@ The Anchor Alarm App can sound its alarm on a Fusion stereo. The plugin reaches 
 - **Boat details**, hourly: the boat's name, MMSI, dimensions and type as Signal K knows them, the plugin version, the device it runs on and a serial number derived from its machine ID, and the list of readings the boat offers, so you can pick them on saillogger.com.
 - **AIS targets**, every five minutes, if you turned that on in Saillogger: new position reports of the targets your receiver hears, with their names and details.
 - **DSC calls** from your VHF radio, right away ([below](#dsc-calls)).
+- **The live view**, while a phone looks at the boat from ashore ([above](#live-view-ashore)).
 
 Every request names the installation, by an ID the plugin makes at random the first time it starts.
 
