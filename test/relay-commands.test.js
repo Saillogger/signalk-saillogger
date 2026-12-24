@@ -2,8 +2,8 @@
 
 /*
  * Commands from ashore inside the whole plugin (lib/relay/commands.js):
- * signed by a phone on her list that has been aboard, over the relay or in
- * the answer to a telemetry post, they run as aboard; each id once,
+ * signed by any key on her list, over the relay or in the answer to a
+ * telemetry post, they run as aboard; each id once,
  * whichever road brings it first, after a restart too, a copy refused by
  * the checks standing in no other's way; the result to the phone over the
  * relay. Saillogger is a fake server, the relay the
@@ -14,7 +14,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { Commands, COMMANDS_DIR, ABOARD_FILE, ANSWERS_FILE } = require('../lib/relay/commands');
+const { Commands, COMMANDS_DIR, ANSWERS_FILE } = require('../lib/relay/commands');
 const { readTag, ownerTag } = require('../lib/store/owner');
 const { sleep, controlledClock } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
@@ -78,9 +78,6 @@ const result = (id, who, status, reason) => ({ type: 'result', id, status, ...(r
 
 test('a drop from ashore, with no watch on, runs as aboard: the state to every phone looking at once, then the result to the phone that sent it alone', async (t) => {
   const plugin = await startPlugin(t);
-  const aboard = await plugin.open(OWNER);
-  aboard.socket.destroy();
-  await aboard.waitClosed();
   const conn = await socket(plugin);
   await look(conn, [OWNER.entry.keyId, CREW.entry.keyId]);
   assert.equal(plugin.watch().armed, false, 'no watch on');
@@ -94,9 +91,50 @@ test('a drop from ashore, with no watch on, runs as aboard: the state to every p
   assert.ok(plugin.app.debugLines.includes('commands from ashore: member 7\'s drop over the relay: applied'), plugin.app.debugLines.join('\n'));
 });
 
+test('a command from ashore runs from any key on her list, though it has never opened a session aboard: a browser signed in to the Saillogger app is listed as a phone is, and never comes aboard', async (t) => {
+  const browser = phone({ role: 'owner', member: '7' }); // signed in as the owner, beside the owner's phone
+  const plugin = await startPlugin(t, { served: { phones: [OWNER.entry, CREW.entry, browser.entry] } });
+  const conn = await socket(plugin);
+  conn.send({ type: 'command', ...signed(browser, ashore(plugin, { id: 'w1', ...DROP })) });
+  assert.deepEqual(await conn.nextOf('result'), result('w1', browser, 'applied'), 'over the relay');
+  assert.equal(plugin.watch().armed, true);
+  await throughSaillogger(plugin, [signed(browser, ashore(plugin, { id: 'w2', type: 'weigh', watchId: plugin.watch().record.watchId }))]);
+  assert.deepEqual(await conn.nextOf('result'), result('w2', browser, 'applied'), 'through Saillogger');
+  assert.equal(plugin.watch().armed, false);
+  assert.equal(plugin.runtime.parts.watchPort.stats.sessions, 0, 'no session aboard, ever');
+  assert.ok(plugin.app.debugLines.includes('commands from ashore: member 7\'s weigh through Saillogger: applied'), plugin.app.debugLines.join('\n'));
+});
+
+test('a key Saillogger lists after her last fetch is refused, and has her configuration fetched at once, a minute after the last at the soonest: a copy of its command then runs; many such commands within a minute ask once', async (t) => {
+  const plugin = await startPlugin(t);
+  const conn = await socket(plugin);
+  const browser = phone({ role: 'owner', member: '7' }); // signed in a moment ago
+  plugin.served.phones = [OWNER.entry, CREW.entry, browser.entry]; // from her next configuration on
+  plugin.time.time.advance(61 * 1000); // a minute since her configuration came
+  await keepAlive(conn);
+  const before = plugin.configurations();
+  const drop = signed(browser, ashore(plugin, { id: 'n1', ...DROP }));
+  conn.send({ type: 'command', ...drop });
+  assert.deepEqual(await conn.nextOf('result'), result('n1', browser, 'refused', 'unauthorized'), 'not on her list yet');
+  await until(() => plugin.configurations() === before + 1, 'her configuration, fetched at once, not at the hour');
+  await until(() => plugin.runtime.parts.settings.current.anchorAlarm.phones.length === 3, 'her new list');
+
+  const from = conn.messages.length;
+  for (let i = 0; i < 20; i++) conn.send({ type: 'command', ...signed(STRANGER, ashore(plugin, { id: `s${i}`, ...DROP })) });
+  await sync(conn);
+  assert.deepEqual(new Set(since(conn, from).map((m) => `${m.type} ${m.status} ${m.reason}`)), new Set(['result refused unauthorized']));
+  plugin.runtime.parts.uplink.wake();
+  await sleep(100);
+  assert.equal(plugin.configurations(), before + 1, 'not within a minute of the last');
+  await throughSaillogger(plugin, [drop]);
+  assert.deepEqual(await conn.nextOf('result'), result('n1', browser, 'applied'), 'its copy through Saillogger, a minute later');
+  assert.equal(plugin.watch().armed, true);
+  await sleep(100);
+  assert.equal(plugin.configurations(), before + 2, 'once for the 20, a minute after the last');
+});
+
 test('a silence from ashore tells who silenced: the member her list has for the phone, whatever the command says, and the name it gives, at most 64 characters', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(CREW, { extension: true });
   const conn = await socket(plugin);
   const drag = dragging(plugin);
   await look(conn, [OWNER.entry.keyId]);
@@ -110,15 +148,13 @@ test('a silence from ashore tells who silenced: the member her list has for the 
   assert.equal(plugin.watch().judge.silencedUntil() !== null, true);
 });
 
-test('a command from ashore is refused, and runs nothing: unauthorized from a phone not on her list or never seen aboard, signed wrong, for another installation, or of a type not taken from ashore; expired once its time has come, or expiring more than 10 minutes ahead', async (t) => {
+test('a command from ashore is refused, and runs nothing: unauthorized from a phone not on her list, signed wrong, for another installation, or of a type not taken from ashore; expired once its time has come, or expiring more than 10 minutes ahead', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const drop = (id, extra = {}, options) => ashore(plugin, { id, ...DROP, ...extra }, options);
   const changed = signed(OWNER, drop('r4'));
   const cases = [
     ['a phone not on her list', signed(STRANGER, drop('r1')), STRANGER, 'unauthorized'],
-    ['a phone on her list, never seen aboard', signed(CREW, drop('r2')), CREW, 'unauthorized'],
     ['signed with another phone\'s key', signed(OWNER, drop('r3'), { key: CREW.privateKey }), OWNER, 'unauthorized'],
     ['its text changed once signed', { ...changed, command: changed.command.replace('"radius":30', '"radius":60') }, OWNER, 'unauthorized'],
     ['no signature', { ...signed(OWNER, drop('r5')), sig: undefined }, OWNER, 'unauthorized'],
@@ -143,7 +179,6 @@ test('a command from ashore is refused, and runs nothing: unauthorized from a ph
   const lines = plugin.app.debugLines.filter((line) => line.startsWith('commands from ashore: '));
   for (const line of [
     'over the relay, from a phone not on the boat\'s list: refused (unauthorized)',
-    'member 4821\'s drop over the relay, from a phone never seen aboard: refused (unauthorized)',
     'over the relay, from member 7\'s phone, its signature wrong: refused (unauthorized)',
     'member 7\'s drop over the relay, for another installation: refused (unauthorized)',
     'member 7\'s test over the relay, not taken from ashore: refused (unauthorized)',
@@ -158,9 +193,27 @@ test('a command from ashore is refused, and runs nothing: unauthorized from a ph
   }
 });
 
+test('a command from ashore is refused as expired, and runs nothing, while the boat\'s clock has no time to trust', (t) => {
+  const { clock } = controlledClock(0); // 1970: no time to trust
+  const lines = [];
+  const results = [];
+  const commands = new Commands({
+    dir: path.join(tmpdir(t), COMMANDS_DIR),
+    instanceId: 'installation-1',
+    phones: () => [OWNER.entry],
+    run: () => assert.fail('nothing runs'),
+    clock,
+    log: (line) => lines.push(line),
+    onResult: (phone, r) => results.push(r),
+  });
+  assert.equal(clock.wallNow(), null);
+  commands.receive(signed(OWNER, { id: 'z1', ...DROP, installation: 'installation-1', expires: SERVER_TIME + MINUTE }), 'over the relay');
+  assert.deepEqual(results, [{ type: 'result', id: 'z1', status: 'refused', reason: 'expired' }]);
+  assert.ok(lines.includes('commands from ashore: member 7\'s drop over the relay, no time to judge it by: refused (expired)'), lines.join('\n'));
+});
+
 test('a command from ashore whose text gives no id is dropped unanswered, and logged at most once a minute', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const from = conn.messages.length;
   for (const text of [
@@ -179,9 +232,8 @@ test('a command from ashore whose text gives no id is dropped unanswered, and lo
   assert.equal(dropped.length, 1, dropped.join('\n'));
 });
 
-test('each id runs once, whichever road brings it first: a copy by the other road gets the first answer, after a restart too; the phones seen aboard are kept too', async (t) => {
+test('each id runs once, whichever road brings it first: a copy by the other road gets the first answer, after a restart too', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
 
   const drop = signed(OWNER, ashore(plugin, { id: 'c1', ...DROP }));
@@ -201,9 +253,6 @@ test('each id runs once, whichever road brings it first: a copy by the other roa
   assert.deepEqual(await conn.nextOf('result'), result('c2', OWNER, 'applied'), 'then by the relay: the first answer, not watch_changed');
   assert.equal(plugin.watch().state().anchor.revision, revision, 'run once');
 
-  const crew = signed(CREW, ashore(plugin, { id: 'c3', type: 'weigh', watchId }));
-  conn.send({ type: 'command', ...crew });
-  assert.deepEqual(await conn.nextOf('result'), result('c3', CREW, 'refused', 'unauthorized'), 'never seen aboard');
   const wider = ashore(plugin, { id: 'c4', type: 'adjust', watchId, revision, radius: 45 });
   conn.send({ type: 'command', ...signed(OWNER, wider, { key: STRANGER.privateKey }) });
   assert.deepEqual(await conn.nextOf('result'), result('c4', OWNER, 'refused', 'unauthorized'), 'signed wrong');
@@ -228,19 +277,12 @@ test('each id runs once, whichever road brings it first: a copy by the other roa
   assert.equal(again.watch().state().anchor.revision, last, 'nothing run again');
   const closer = signed(OWNER, ashore(again, { id: 'c5', type: 'adjust', watchId, revision: last, radius: 35 }));
   after.send({ type: 'command', ...closer });
-  assert.deepEqual(await after.nextOf('result'), result('c5', OWNER, 'applied'), 'a new id from a phone seen aboard before the restart, with no session since: run');
+  assert.deepEqual(await after.nextOf('result'), result('c5', OWNER, 'applied'), 'a new id: run');
   assert.equal(again.watch().state().anchor.radius, 35);
-  after.send({ type: 'command', ...crew });
-  assert.deepEqual(await after.nextOf('result'), result('c3', CREW, 'refused', 'unauthorized'), 'the weigh: its phone still never aboard');
-  await again.open(CREW);
-  after.send({ type: 'command', ...crew });
-  assert.deepEqual(await after.nextOf('result'), result('c3', CREW, 'applied'), 'the weigh refused before runs, its phone aboard since');
-  assert.equal(again.watch().armed, false);
 });
 
 test('a copy refused by the checks is not kept: the next is checked anew, and runs once it passes, the phone told refused, then applied, for the one id', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const early = signed(OWNER, ashore(plugin, { id: 'e1', ...DROP }, { expiresIn: 10 * MINUTE + 30 * 1000 }));
   conn.send({ type: 'command', ...early });
@@ -249,22 +291,10 @@ test('a copy refused by the checks is not kept: the next is checked anew, and ru
   await throughSaillogger(plugin, [early]);
   assert.deepEqual(await conn.nextOf('result'), result('e1', OWNER, 'applied'), 'its copy through Saillogger a minute later, within 10 minutes: run');
   assert.equal(plugin.watch().armed, true);
-
-  const { watchId } = plugin.watch().record;
-  const crew = signed(CREW, ashore(plugin, { id: 'e2', type: 'weigh', watchId }));
-  conn.send({ type: 'command', ...crew });
-  assert.deepEqual(await conn.nextOf('result'), result('e2', CREW, 'refused', 'unauthorized'), 'its phone never aboard');
-  await plugin.open(CREW);
-  conn.send({ type: 'command', ...crew });
-  assert.deepEqual(await conn.nextOf('result'), result('e2', CREW, 'applied'), 'its phone aboard since: run');
-  assert.equal(plugin.watch().armed, false);
-  conn.send({ type: 'command', ...crew });
-  assert.deepEqual(await conn.nextOf('result'), result('e2', CREW, 'applied'), 'once run, its answer kept');
 });
 
-test('commands signed by a phone on her list, from ashore, refused as never seen aboard or as expiring far ahead, keep and write nothing', async (t) => {
+test('commands signed by a phone on her list, from ashore, refused as expiring far ahead, keep and write nothing', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const far = Date.UTC(2099, 0, 1);
   for (let i = 0; i < 50; i++) {
@@ -274,7 +304,7 @@ test('commands signed by a phone on her list, from ashore, refused as never seen
   await sync(conn);
   const results = conn.messages.filter((m) => m && m.type === 'result');
   assert.equal(results.length, 100);
-  assert.deepEqual(new Set(results.map((m) => `${m.to === CREW.entry.keyId ? 'crew' : 'owner'} ${m.status} ${m.reason}`)), new Set(['crew refused unauthorized', 'owner refused expired']));
+  assert.deepEqual(new Set(results.map((m) => `${m.to === CREW.entry.keyId ? 'crew' : 'owner'} ${m.status} ${m.reason}`)), new Set(['crew refused expired', 'owner refused expired']));
   assert.equal(plugin.watch().armed, false);
   assert.equal(fs.existsSync(path.join(plugin.dir, COMMANDS_DIR, ANSWERS_FILE)), false, 'nothing written');
   assert.equal(plugin.runtime.parts.commands._answers.size, 0, 'nothing kept');
@@ -311,14 +341,13 @@ test('the lines logged at most once a minute are forgotten a minute on, however 
 
 test('commands come in telemetry\'s answers too, at anchorAlarm.commands, with the same checks: each result over the relay to its phone while the socket is open, else nowhere; the answer\'s own commands are never read', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const drop = signed(OWNER, ashore(plugin, { id: 't1', ...DROP }));
-  const crew = signed(CREW, ashore(plugin, { id: 't2', ...DROP }));
+  const forged = signed(CREW, ashore(plugin, { id: 't2', ...DROP }), { key: STRANGER.privateKey });
   const website = signed(OWNER, ashore(plugin, { id: 't3', ...DROP, radius: 50 }));
   const posts = () => plugin.mock.requests.filter((r) => r.path === '/telemetry');
   const before = posts().length;
-  await throughSaillogger(plugin, [drop, crew], { website: [website] });
+  await throughSaillogger(plugin, [drop, forged], { website: [website] });
   assert.deepEqual(await conn.nextOf('result'), result('t1', OWNER, 'applied'));
   assert.deepEqual(await conn.nextOf('result'), result('t2', CREW, 'refused', 'unauthorized'));
   await sync(conn);
@@ -338,23 +367,17 @@ test('commands come in telemetry\'s answers too, at anchorAlarm.commands, with t
   assert.equal(plugin.stand.connections.length, 1, 'no socket: the result goes nowhere');
 });
 
-test('the phones seen aboard, by the app or the extension, and the answers are kept in commands/, owner-only, claimed for the Collector ID; they go with the pairing', async (t) => {
+test('the answers are kept in commands/, owner-only, claimed for the Collector ID; they go with the pairing', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
-  await plugin.open(CREW, { extension: true });
-  await plugin.open(OWNER);
   const dir = path.join(plugin.dir, COMMANDS_DIR);
   const read = (file) => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
-  assert.deepEqual(read(ABOARD_FILE), { v: 1, phones: [OWNER.entry.keyId, CREW.entry.keyId] });
   const conn = await socket(plugin);
   const item = signed(CREW, ashore(plugin, { id: 'k1', ...DROP }));
   conn.send({ type: 'command', ...item });
   assert.deepEqual(await conn.nextOf('result'), result('k1', CREW, 'applied'));
   assert.deepEqual(read(ANSWERS_FILE), { v: 1, answers: [['k1', { expires: JSON.parse(item.command).expires, status: 'applied' }]] });
-  for (const file of [ABOARD_FILE, ANSWERS_FILE]) {
-    assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600, file);
-    assert.ok(!fs.readFileSync(path.join(dir, file), 'utf8').includes(item.sig), 'no signature kept');
-  }
+  assert.equal(fs.statSync(path.join(dir, ANSWERS_FILE)).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(path.join(dir, ANSWERS_FILE), 'utf8').includes(item.sig), 'no signature kept');
   assert.equal(readTag(dir), ownerTag('TESTCOLLECTOR1234X'));
   await plugin.runtime.session.onUnlinked(plugin.runtime.session);
   assert.equal(fs.existsSync(dir), false, 'gone with the pairing');
@@ -377,7 +400,6 @@ test('a command aboard runs as before: its result on its session alone, never ov
 
 test('copies sent again and again, forged, answered before or refused, are each logged at most once a minute; a command already expired is not kept, and does not stand in the way of its id sent again in time', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const drop = signed(OWNER, ashore(plugin, { id: 'l1', ...DROP }));
   conn.send({ type: 'command', ...drop });
@@ -407,7 +429,6 @@ test('copies sent again and again, forged, answered before or refused, are each 
 
 test('a text with a lone surrogate is refused: UTF-8 carries it as U+FFFD, so the signature over that text does not cover it', async (t) => {
   const plugin = await startPlugin(t);
-  await plugin.open(OWNER);
   const conn = await socket(plugin);
   const honest = signed(OWNER, ashore(plugin, { id: 'u1', ...DROP, name: 'Ay\uFFFDe' }));
   const twisted = { ...honest, command: honest.command.replace('\uFFFD', '\uD800') };
@@ -436,11 +457,33 @@ test('of the commands in a telemetry answer, one that fails is logged, and the r
     log: (line) => lines.push(line),
     onResult: (phone, r) => results.push(r),
   });
-  commands.seen(OWNER.entry.keyId);
   const item = (id) => signed(OWNER, { id, ...DROP, installation: 'installation-1', expires: clock.wallNow() + MINUTE });
   commands.receiveAll([item('boom'), item('fine')], 'through Saillogger');
   assert.deepEqual(results, [{ type: 'result', id: 'fine', status: 'applied' }]);
   assert.ok(lines.includes('commands from ashore: one through Saillogger could not be taken (it broke)'), lines.join('\n'));
+});
+
+test('only a key her list does not have asks for her configuration: not a listed key, signed well or wrong, nor an item that names no key', (t) => {
+  const { clock } = controlledClock();
+  let asked = 0;
+  const commands = new Commands({
+    dir: path.join(tmpdir(t), COMMANDS_DIR),
+    instanceId: 'installation-1',
+    phones: () => [OWNER.entry],
+    run: (command, who, reply) => reply({ type: 'result', id: command.id, status: 'applied' }),
+    clock,
+    onUnknownKey: () => {
+      asked += 1;
+    },
+  });
+  const command = (id) => ({ id, ...DROP, installation: 'installation-1', expires: clock.wallNow() + MINUTE });
+  commands.receive(signed(OWNER, command('q1')), 'over the relay');
+  commands.receive(signed(OWNER, command('q2'), { key: CREW.privateKey }), 'over the relay');
+  commands.receive({ ...signed(OWNER, command('q3')), phone: 42 }, 'over the relay');
+  commands.receive({ ...signed(OWNER, command('q4')), phone: undefined }, 'over the relay');
+  assert.equal(asked, 0);
+  commands.receive(signed(STRANGER, command('q5')), 'over the relay');
+  assert.equal(asked, 1);
 });
 
 test('a command aboard is answered on its session even when the relay fails as it is applied', async (t) => {
@@ -473,7 +516,6 @@ test('a command that runs to no answer is logged, and not kept: the next copy ru
     log: (line) => lines.push(line),
     onResult: (phone, r) => results.push(r),
   });
-  commands.seen(OWNER.entry.keyId);
   const item = signed(OWNER, { id: 'n1', ...DROP, installation: 'installation-1', expires: clock.wallNow() + MINUTE });
   commands.receive(item, 'over the relay');
   assert.deepEqual(results, [], 'no answer');
