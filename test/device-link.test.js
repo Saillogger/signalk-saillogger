@@ -810,7 +810,7 @@ test('a boat claimed anchor-only takes no samples; keepalives, metadata without 
 
   assert.equal((await localGet(port, INFO)).body.anchorOnly, true);
   await until(() => /^Paired with Saillogger: Test Boat · anchor-only, not logging\./.test(status(app)), 'the anchor-only status');
-  assert.doesNotMatch(status(app), /GPS|sample/);
+  assert.doesNotMatch(status(app), /No GPS|sample/);
 });
 
 test('the configuration makes a boat anchor-only and back; link.json follows', async (t) => {

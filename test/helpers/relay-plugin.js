@@ -57,7 +57,7 @@ async function startPlugin(t, {
   }
   if (!mock) {
     mock = fakeServer({
-      'GET /configuration': () => (mock.down ? { status: 503 } : { status: 200, body: configuration(mock.served) }),
+      'GET /configuration': () => (mock.down ? { status: 503 } : { status: 200, body: { ...configuration(mock.served), serverTime: time.time.system } }),
       'POST /metadata': { status: 200 },
       'POST /telemetry': (body) => mock.telemetry(body),
     });

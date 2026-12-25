@@ -216,6 +216,41 @@ test('a GNSS time corrects a system clock that is far off, while it is current',
   assert.equal(clock.correction(), 0, 'a week-rollover GPS is no clock');
 });
 
+test('Saillogger\'s time goes before a GNSS time: a receiver that gives the local time moves no sample', () => {
+  const { clock, time, put } = setup();
+  const watch = clock.withOwnGnss(); // the anchor watch's clock
+  const hours = (n) => n * 3600 * 1000;
+  const local = () => {
+    const value = new Date(time.system + hours(2)).toISOString();
+    put('navigation.datetime', value);
+    watch.noteGnss(value);
+  };
+  put('navigation.position', HERE);
+  local();
+  assert.equal(clock.correction(), hours(2), 'Saillogger not heard yet: the GNSS time');
+  clock.noteServer(time.system - 1500);
+  assert.deepEqual([clock.correction(), watch.correction()], [0, 0], 'the system clock is right');
+  time.advance(hours(5));
+  local();
+  assert.deepEqual([clock.correction(), watch.correction()], [0, 0], 'offline since');
+  time.system += hours(-3);
+  local();
+  assert.deepEqual([clock.correction(), watch.correction()], [hours(2), hours(2)], 'the system clock set since: the GNSS time');
+  clock.noteServer(time.system + hours(3));
+  assert.deepEqual([clock.correction(), watch.correction()], [hours(3), hours(3)], 'Saillogger heard again');
+  clock.noteServer(0);
+  assert.equal(clock.correction(), hours(3), 'not a time');
+});
+
+test('a system clock off with no GNSS time is corrected by Saillogger\'s', () => {
+  const { clock, time } = setup();
+  time.system = 1000; // not set, as on a Raspberry Pi without a battery
+  assert.equal(clock.wallNow(), null);
+  clock.noteServer(BASE);
+  time.advance(5000);
+  assert.equal(clock.wallNow(), BASE + 5000);
+});
+
 test('a replayed GNSS time is not taken for the time now', () => {
   const { clock, time, put } = setup();
   put('navigation.datetime', new Date(time.system - 3600 * 1000).toISOString(), {

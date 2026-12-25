@@ -678,11 +678,11 @@ test('a phone\'s time zone and 12/24-hour setting, from its auth and its phone m
 test('on a clock it does not trust, the watch port\'s pings still carry the watch\'s last check, counted on the same clock as their time', async (t) => {
   const owner = phone({ role: 'owner', member: '7' });
   const mock = await saillogger(t, {
-    'GET /configuration': { status: 200, body: { configVersion: 1, serverTime: SERVER_TIME, monitoring: {}, anchorAlarm: { phones: [owner.entry] } } },
+    'GET /configuration': { status: 200, body: { configVersion: 1, serverTime: 0, monitoring: {}, anchorAlarm: { phones: [owner.entry] } } },
   });
   const dir = tmpdir(t);
   writeLink(dir);
-  const time = controlledClock(Date.UTC(2020, 0, 1)); // before any time the plugin trusts, and no GNSS time
+  const time = controlledClock(Date.UTC(2020, 0, 1)); // before any time the plugin trusts, and no GNSS time, nor Saillogger's
   const { runtime, watch, second } = startPlugin(t, { mock, dir, time, watchPort: { timing: { pingMs: 40 } } });
   await until(() => runtime.parts.watchPort.port !== null && runtime.parts.settings.current.anchorAlarm.phones.length === 1, 'the watch port, and her phones');
   assert.equal(watch().clock.wallNow(), null, 'no time to trust');

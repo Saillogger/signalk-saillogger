@@ -90,7 +90,7 @@ A boat set up in Saillogger as anchor-only is not logged: the plugin takes no sa
 
 Every sample is written to disk before it is sent, so neither a lost connection nor a restart loses one. If the disk stops taking writes (a memory card gone read-only, a full disk), samples are kept in memory and still sent, and the status line says so; those kept in memory do not survive a restart. While offline, samples wait on the device, up to a tenth of the free disk space and at most 32 MB (weeks of logging), and the oldest give way first if that fills up. When the connection returns they are sent, oldest first.
 
-On a computer without a battery-backed clock that starts without internet, the plugin uses the GPS time Signal K publishes (`navigation.datetime`) when the system clock is clearly wrong, so a passage is not logged at the wrong time.
+The plugin logs by the system clock, unless that is more than a minute off the time Saillogger gives in its answers, which it then uses. Until Saillogger has answered, the GPS time Signal K publishes (`navigation.datetime`) stands in for it, so that a computer without a battery-backed clock that starts without internet does not log a passage at the wrong time.
 
 ## DSC calls
 

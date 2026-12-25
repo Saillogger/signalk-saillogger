@@ -64,7 +64,7 @@ async function throughSaillogger(plugin, commands, { website } = {}) {
   plugin.mock.telemetry = () => {
     plugin.mock.telemetry = () => ({ status: 204 });
     answered = true;
-    const body = { accepted: 0, serverTime: SERVER_TIME, anchorAlarm: { commands } };
+    const body = { accepted: 0, serverTime: plugin.time.time.system, anchorAlarm: { commands } };
     if (website) body.commands = website;
     return { status: 200, body };
   };

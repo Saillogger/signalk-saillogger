@@ -35,6 +35,13 @@ test('paired: the boat\'s label, and whether it logs', () => {
   assert.deepEqual(line({ anchorOnly: true }), { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging.' });
 });
 
+test('a system clock that is off is said, either way, and which time is used instead', () => {
+  for (const hours of [3, -3]) {
+    assert.deepEqual(line({ session: { ...OK, clockCorrectionMs: hours * 3600 * 1000 } }),
+      { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. The system clock is 180 min off the GPS\'s or Saillogger\'s time, which is used instead.' });
+  }
+});
+
 test('anchor-only, the line says nothing of uploads, samples or the GPS', () => {
   const session = { ...OK, waiting: 3, evicted: 2, positionAgoMs: null, storage: { degraded: true, inMemory: 3, error: 'EACCES' } };
   assert.match(line({ session }).status, /Last upload just now.*3 samples waiting.*No GPS position.*cannot be written to disk.*2 old samples dropped/);
