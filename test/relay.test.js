@@ -33,6 +33,13 @@ function seconds(plugin, n, position = null) {
   for (let i = 0; i < n; i++) plugin.second(position);
 }
 
+/** An AIS boat of `mmsi`, `metres` from EQUATOR, reporting now. */
+function neighbour(plugin, mmsi, metres) {
+  const { lat, lon } = at(EQUATOR, metres);
+  const timestamp = new Date(plugin.watch().clock.systemNow()).toISOString();
+  plugin.app.vessels[`urn:mrn:imo:mmsi:${mmsi}`] = { mmsi, navigation: { position: { value: { latitude: lat, longitude: lon }, timestamp } } };
+}
+
 /** Drops at EQUATOR, and drags 45 m out until a drag sounds: its incident. */
 function dragging(plugin) {
   plugin.watch().execute({ id: 'd1', ...DROP }, {});
@@ -289,7 +296,8 @@ test('no state while the watch has not judged for 45 s, neither every 5 s nor to
   seconds(plugin, 20);
   conn.send({ type: 'viewers', phones: [OWNER.entry.keyId, CREW.entry.keyId] });
   await sync(conn);
-  assert.deepEqual(since(conn, from).map((m) => [m.type, m.to]), [['track', CREW.entry.keyId]], 'judged 45 s ago or more: no state, the track alone');
+  assert.deepEqual(since(conn, from).map((m) => [m.type, m.to]), [['track', CREW.entry.keyId], ['nearby', CREW.entry.keyId]],
+    'judged 45 s ago or more: no state, the track and the boats nearby alone');
   plugin.watch().judge.tick = judge;
   from = conn.messages.length;
   seconds(plugin, 5);
@@ -315,8 +323,9 @@ test('each alarm goes to the phones looking as it happens, as the watch port\'s 
   assert.deepEqual(silenced.incident.silence, { left: 300, member: '4821', name: 'Tom\'s phone' });
 });
 
-test('on an anchor-only boat, a phone that starts looking gets her track after its state, a point a minute, the latest of each; on a boat that logs, none', async (t) => {
-  const plugin = await startPlugin(t, { served: { relay: null } });
+test('a phone that starts looking gets her track after its state, a point a minute, the latest of each, then the boats nearby as aboard, on a boat that logs too', async (t) => {
+  const plugin = await startPlugin(t, { served: { relay: null, anchorOnly: false } });
+  neighbour(plugin, '239000001', 120);
   for (let i = 0; i < 30; i++) {
     plugin.time.time.advance(9000);
     plugin.second(at(EQUATOR, i));
@@ -341,16 +350,48 @@ test('on an anchor-only boat, a phone that starts looking gets her track after i
   for (const [age] of track.points) {
     assert.equal(age, Math.min(...now.filter(([a]) => Math.floor(a / 60) === Math.floor(age / 60)).map(([a]) => a)), 'the latest of its minute');
   }
+  const nearby = await conn.next();
+  assert.deepEqual(nearby, { ...plugin.watch().nearbyMessage(), to: OWNER.entry.keyId }, 'straight after the track');
+  assert.deepEqual(nearby.boats.map((b) => b.mmsi), [239000001]);
   conn.send({ type: 'viewers', phones: [OWNER.entry.keyId, CREW.entry.keyId] });
   await conn.nextOf('state');
-  assert.equal((await conn.next()).to, CREW.entry.keyId, 'to each as it starts looking');
+  assert.deepEqual([await conn.next(), await conn.next()].map((m) => [m.type, m.to]), [['track', CREW.entry.keyId], ['nearby', CREW.entry.keyId]],
+    'to each as it starts looking');
+});
 
-  const logging = await startPlugin(t, { served: { anchorOnly: false } });
-  const other = await socket(logging);
-  other.conn.send({ type: 'viewers', phones: [OWNER.entry.keyId] });
-  await other.conn.nextOf('state');
-  await sync(other.conn);
-  assert.ok(!other.conn.messages.some((m) => m.type === 'track'), 'a boat that logs: none');
+test('while a phone looks, the boats nearby go to every phone looking every 3 minutes, whole, none close or not; nothing while none looks', async (t) => {
+  const plugin = await startPlugin(t);
+  const { conn } = await socket(plugin);
+  neighbour(plugin, '239000001', 120);
+  /** What comes in the next `n` seconds, but the states: [type, to, how many boats]. */
+  const after = async (n) => {
+    const from = conn.messages.length;
+    for (let left = n; left > 0; left -= 60) {
+      seconds(plugin, Math.min(left, 60), EQUATOR);
+      await sync(conn);
+    }
+    return since(conn, from).filter((m) => !isState(m)).map((m) => [m.type, m.to, m.boats && m.boats.length]);
+  };
+  const look = async (...phones) => {
+    const from = conn.messages.length;
+    conn.send({ type: 'viewers', phones: phones.map((who) => who.entry.keyId) });
+    await sync(conn);
+    return since(conn, from).filter((m) => m.type === 'nearby').map((m) => [m.to, m.boats.length]);
+  };
+  assert.deepEqual(await after(200), [], 'none looks: nothing');
+  assert.deepEqual(await look(OWNER), [[OWNER.entry.keyId, 1]]);
+  assert.deepEqual(await after(120), []);
+  assert.deepEqual(await look(OWNER, CREW), [[CREW.entry.keyId, 1]], 'at once, to the phone new alone');
+  assert.deepEqual(await after(59), [], 'not within 3 minutes');
+  assert.deepEqual(await after(1), [['nearby', undefined, 1]], 'to every phone looking: no "to"');
+  delete plugin.app.vessels['urn:mrn:imo:mmsi:239000001'];
+  assert.deepEqual(await after(179), []);
+  assert.deepEqual(await after(1), [['nearby', undefined, 0]], 'none close: an empty list');
+  assert.deepEqual(await look(), []);
+  assert.deepEqual(await after(200), [], 'none looks: nothing');
+  assert.deepEqual(await look(CREW), [[CREW.entry.keyId, 0]], 'looking again: again at once');
+  assert.deepEqual(await after(179), [], 'and 3 minutes from then');
+  assert.deepEqual(await after(1), [['nearby', undefined, 0]]);
 });
 
 test('a track is thinned to the latest point in each minute counted back from now', () => {
@@ -407,19 +448,30 @@ test('with less than 30 minutes of the pass left, her configuration is asked for
   assert.equal(plugin.app.debugLines.filter((line) => line === asked).length, 1, 'a fresh pass: not again');
 });
 
-test('of the phones the relay names as looking, 32 at most are taken; the state and the track that go to those starting to look are each built once', async (t) => {
+test('of the phones the relay names as looking, 32 at most are taken; each gets the state, before any gets more, then the track and the boats nearby, however large, each built once', async (t) => {
   const plugin = await startPlugin(t);
   const { conn } = await socket(plugin);
   const watch = plugin.watch();
-  const built = { state: 0, track: 0 };
-  const { state, trackMessage } = watch;
+  const built = { state: 0, track: 0, nearby: 0 };
+  const { state } = watch;
+  // The most there can be: 24 hours of the boat's track, and 30 boats nearby, each with a whole line.
+  const point = (age) => [age, -33.8688123, -151.2093456];
+  const points = Array.from({ length: 8640 }, (_, i) => point(86399 - i * 10));
+  const boats = Array.from({ length: 30 }, (_, i) => ({
+    mmsi: 239000000 + i, name: 'A NAME OF 20 LETTERS', length: 123.4, beam: 21.3, position: { lat: -33.8688123, lon: -151.2093456 }, age: 3599, heading: 359.9,
+    line: Array.from({ length: 150 }, (_, k) => point(86399 - k * 500)), closest: new Array(36).fill(300),
+  }));
   watch.state = (options) => {
     built.state += 1;
     return state.call(watch, options);
   };
   watch.trackMessage = () => {
     built.track += 1;
-    return trackMessage.call(watch);
+    return { type: 'track', points };
+  };
+  watch.nearbyMessage = () => {
+    built.nearby += 1;
+    return { type: 'nearby', boats };
   };
   const phones = Array.from({ length: 1000 }, (_, i) => `phone-${i}`);
   const from = conn.messages.length;
@@ -427,13 +479,13 @@ test('of the phones the relay names as looking, 32 at most are taken; the state 
   await sync(conn);
   const sent = since(conn, from);
   assert.equal(MAX_VIEWERS, 32);
-  assert.deepEqual(sent.filter(isState).map((m) => m.to), phones.slice(0, 32));
-  assert.deepEqual(sent.filter((m) => m.type === 'track').map((m) => m.to), phones.slice(0, 32));
-  assert.deepEqual(built, { state: 1, track: 1 });
+  const each = (type) => phones.slice(0, 32).map((phone) => [type, phone]);
+  assert.deepEqual(sent.map((m) => [m.type, m.to]), [...each('state'), ...each('track'), ...each('nearby')]);
+  assert.deepEqual(built, { state: 1, track: 1, nearby: 1 });
   assert.equal(plugin.runtime.parts.relay.status.viewers, 32);
 });
 
-test('a state or a track that cannot be built is logged at most once a minute, and nothing throws: the socket stays up, and a command from ashore is still answered', async (t) => {
+test('a state, a track or boats nearby that cannot be built are logged at most once a minute, and nothing throws: the socket stays up, and a command from ashore is still answered', async (t) => {
   const plugin = await startPlugin(t);
   const { conn } = await socket(plugin);
   const watch = plugin.watch();
@@ -442,6 +494,9 @@ test('a state or a track that cannot be built is logged at most once a minute, a
   };
   watch.trackMessage = () => {
     throw new Error('no track');
+  };
+  watch.nearbyMessage = () => {
+    throw new Error('no boats');
   };
   conn.send({ type: 'viewers', phones: [OWNER.entry.keyId, CREW.entry.keyId] });
   await sync(conn);
@@ -453,10 +508,11 @@ test('a state or a track that cannot be built is logged at most once a minute, a
   assert.deepEqual(await conn.nextOf('result'), { type: 'result', id: 'f1', status: 'applied', to: OWNER.entry.keyId });
   await sync(conn);
   assert.equal(conn.closed, false);
-  assert.ok(!conn.messages.some((m) => m.type === 'state' || m.type === 'track'));
+  assert.ok(!conn.messages.some((m) => ['state', 'track', 'nearby'].includes(m.type)));
   const lines = plugin.app.debugLines;
   assert.equal(lines.filter((line) => line === 'relay: the state could not be built (no state)').length, 1, lines.join('\n'));
   assert.equal(lines.filter((line) => line === 'relay: the track could not be built (no track)').length, 1);
+  assert.equal(lines.filter((line) => line === 'relay: the boats nearby could not be built (no boats)').length, 1);
 });
 
 test('a relay that sends more than 200 frames in 10 s is closed with 1008, logged at most once a minute, and opened again a random 0 to 60 s later', async (t) => {

@@ -30,9 +30,9 @@ The plugin answers the Anchor Alarm App on port **27853**, in plain HTTP, on the
 
 While it is paired, the Anchor Alarm App opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the Anchor Alarm App which. Only the phones Saillogger lists for the boat can open a session.
 
-While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it only to the Anchor Alarm App when it connects, so that it can show where the boat has been. Unpairing or a restart forgets it.
+While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it to the Anchor Alarm App when it connects, and to a phone or a browser that starts looking from ashore ([below](#live-view-ashore)), so that it can show where the boat has been. Unpairing or a restart forgets it.
 
-It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and how far each has been from yours over the last 6 hours, and forgets a boat it has not heard for an hour. It sends those within 300 metres only to the Anchor Alarm App, when it connects and every 30 seconds, so that it can show the boats around yours, their length and beam, where each has lain at anchor, and how close each has come in each 10 minutes of the last 6 hours. Unpairing or a restart forgets them.
+It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and how far each has been from yours over the last 6 hours, and forgets a boat it has not heard for an hour. It sends those within 300 metres to the Anchor Alarm App, when it connects and every 30 seconds, and to the phones and browsers looking from ashore ([below](#live-view-ashore)), so that it can show the boats around yours, their length and beam, where each has lain at anchor, and how close each has come in each 10 minutes of the last 6 hours. Unpairing or a restart forgets them.
 
 It also sends the Anchor Alarm App the boat's heading, so that it can show which way the boat is pointing, and the true wind: its speed and the direction it comes from, each averaged over the last 10 seconds so that they hold steady, the strongest gust of the last hour, which the plugin keeps in memory only, and how long ago Signal K last gave a value of the wind. Where Signal K has a magnetic heading but no magnetic variation, the plugin makes the heading true with NOAA's World Magnetic Model (WMM2025) at the boat's position.
 
@@ -40,7 +40,8 @@ It also sends the Anchor Alarm App the boat's heading, so that it can show which
 
 While it is paired and Saillogger gives it a relay, the plugin keeps a connection open to Saillogger's relay, over a secure WebSocket, whether an anchor is watched or not. Through it, the Anchor Alarm App and the Saillogger app in a browser show the boat live from ashore:
 
-- While a phone or a browser looks at the boat from ashore, the plugin sends it what the Anchor Alarm App gets aboard: the anchor watch's state every 5 seconds, and at once after a command, and the alarms as they happen. On an anchor-only boat, one that starts looking also gets the boat's track of the last 24 hours, a position a minute.
+- While a phone or a browser looks at the boat from ashore, the plugin sends it what the Anchor Alarm App gets aboard: the anchor watch's state every 5 seconds, and at once after a command, and the alarms as they happen.
+- One that starts looking also gets the boat's track of the last 24 hours, a position a minute, and the boats nearby with where each has lain at anchor. The boats nearby are sent again every 3 minutes, not every 30 seconds as aboard, to use less of the boat's internet.
 - It sends no state while its anchor watch has not checked the boat for 45 seconds.
 - While no phone or browser looks, the plugin sends only its answers to commands, and to the relay's checks that the connection is alive.
 

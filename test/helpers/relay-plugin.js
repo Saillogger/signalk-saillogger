@@ -86,7 +86,9 @@ async function startPlugin(t, {
   t.after(() => runtime.stop());
   const configurations = () => mock.requests.filter((r) => r.path === '/configuration').length;
   const fetched = configurations();
-  await until(() => runtime.parts && runtime.parts.watchPort && runtime.parts.watchPort.port !== null && configurations() > fetched,
+  // Her configuration taken, not only asked for: its answer, still on its way, would undo a fetch() wanted since.
+  const taken = () => configurations() > fetched && (mock.down || runtime.parts.settings.current.configVersion >= 0);
+  await until(() => runtime.parts && runtime.parts.watchPort && runtime.parts.watchPort.port !== null && taken(),
     'the watch port, and her configuration');
   const watch = () => runtime.parts.watch;
   const second = (position = null) => {
