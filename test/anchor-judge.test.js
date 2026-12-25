@@ -435,20 +435,41 @@ test('a resume keeps when the furthest last grew, if known; not known, it is onc
   assert.equal(before.furthestAt, 10000);
 });
 
-test('a switch of receiver empties the window and starts the dwells again', () => {
+test('a switch of receiver empties the window, and she stays outside since when she was until a median says she is not', () => {
   const { run, judge } = setup({ radius: 30 });
   run(1, 8, 50); // outside since 3 s
   assert.deepEqual(run(9, 10, 50, { source: 'B' }), []);
   assert.equal(judge.distance() > 49, true, 'the last median stays until a new one');
-  assert.deepEqual(brief(run(11, 21, 50, { source: 'B' })), [[21, 'raised', 'I1', 1]], 'B\'s first median at 11 s');
+  assert.deepEqual(brief(run(11, 21, 50, { source: 'B' })), [[13, 'raised', 'I1', 1]], 'B\'s first median at 11 s');
+  const inside = setup({ radius: 30 });
+  inside.run(1, 12, 50);
+  assert.deepEqual(inside.run(13, 60, 20, { source: 'B' }), [], 'B has her inside');
+  assert.deepEqual(brief(inside.run(61, 72, 50)), [], 'outside again from the median at 63 s');
+  assert.deepEqual(brief(inside.run(73, 73, 50)), [[73, 'raised', 'I1', 1]]);
 });
 
-test('told of a switch with no sample from the new receiver: the window and dwells start again, the loss time kept', () => {
+test('a drag is raised though the receiver followed keeps dropping out, and clears only on 20 s of one', () => {
+  const { tick, judge } = setup({ radius: 30 });
+  /** Two receivers in turn, 9 s each, both `meters` from the anchor. */
+  const turns = (fromS, toS, meters) => {
+    const events = [];
+    for (let s = fromS; s <= toS; s++) {
+      const source = Math.floor((s - 1) / 9) % 2 ? 'B' : 'A';
+      events.push(...tick(s * 1000, meters, { source }).map((e) => ({ s, ...e })));
+    }
+    return events;
+  };
+  assert.deepEqual(brief(turns(1, 60, 50)), [[13, 'raised', 'I1', 1]], 'outside from the median at 3 s');
+  assert.deepEqual(turns(61, 180, 20), []);
+  assert.equal(judge.state(), 'dragging');
+});
+
+test('told of a switch with no sample from the new receiver: the window starts again, the time outside and the loss time kept', () => {
   const { run, judge } = setup({ radius: 30 });
-  run(1, 9, 50); // outside since the median at 3 s
+  run(1, 11, 50); // outside since the median at 3 s
   judge.switched();
-  assert.deepEqual(run(10, 11, 50), [], 'two samples: no median yet');
-  assert.deepEqual(brief(run(12, 22, 50)), [[22, 'raised', 'I1', 1]], 'the dwell counted from the median at 12 s');
+  assert.deepEqual(run(12, 13, 50), [], 'two samples: no median yet');
+  assert.deepEqual(brief(run(14, 14, 50)), [[14, 'raised', 'I1', 1]]);
   const lost = setup({ radius: 30 });
   lost.run(1, 3, 20);
   lost.judge.switched();
