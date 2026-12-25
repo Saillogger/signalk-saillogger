@@ -34,6 +34,15 @@ test('the served configuration is read, its keys each once', () => {
   assert.ok(keys.includes('environment.depth.belowKeel'));
 });
 
+test('a chosen reading keeps its name, whatever its sensor is called', () => {
+  const chosen = ['environment.inside.Main Cabin.temperature', 'environment.inside.küche.temperature', 'electrical.batteries.LiFePO4 (stb) #1.voltage'];
+  const c = parseConfiguration({ ...SERVED, monitoring: { insideTemperatureKey: chosen[0], additionalDataKeys: chosen } });
+  assert.equal(c.monitoring.insideTemperatureKey, chosen[0]);
+  assert.deepEqual(c.monitoring.additionalDataKeys, chosen);
+  const refused = ['environment.*', 'environment.inside.*.temperature', 'a.b\nc', 'a.\u0000', 'a.(b\u2028c)', 'a.b\u2029c', `a.${'b'.repeat(200)}`, 'x.__proto__.y z', 'environment depth.x'];
+  assert.deepEqual(parseConfiguration({ ...SERVED, monitoring: { additionalDataKeys: refused } }).monitoring.additionalDataKeys, []);
+});
+
 test('anything odd in it reads as a default, never as a path', () => {
   const c = parseConfiguration({
     configVersion: 'x',

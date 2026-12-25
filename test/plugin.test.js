@@ -157,6 +157,21 @@ test('a sample goes with what the boat reported, in SI, and leaves the journal',
   await until(() => runtime.parts.journal.count === 0, 'the journal to empty');
 });
 
+test('chosen readings go under their own names, spaces and signs in them', async (t) => {
+  const cabin = 'environment.inside.Main Cabin.temperature';
+  const battery = 'electrical.batteries.LiFePO4 (stb) #1.voltage';
+  const { mock, app, runtime } = await startRuntime(t, {
+    routes: { 'GET /configuration': configured({ monitoring: { insideTemperatureKey: cabin, additionalDataKeys: [battery] } }) },
+  });
+  await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+  const paths = app.subscriptions[app.subscriptions.length - 1].command.subscribe.map((row) => row.path);
+  assert.deepEqual(paths.slice(-2), [cabin, 'electrical.batteries.LiFePO4 * #1.voltage'], 'no sign older versions of Signal K would read as a pattern');
+  app.push('navigation.position', { latitude: 48.253, longitude: -123.104 });
+  app.push(cabin, 294.2);
+  app.push(battery, 13.3);
+  assert.deepEqual(runtime.parts.sampler.tick().values, { [cabin]: 294.2, [battery]: 13.3 });
+});
+
 test('a GPS that gives the local time as UTC moves no sample', async (t) => {
   const { mock, app, runtime } = await startRuntime(t);
   await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
