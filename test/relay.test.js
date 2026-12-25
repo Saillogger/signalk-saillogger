@@ -250,10 +250,14 @@ test('while a phone looks, the state goes every 5 s, watch or not, as the watch 
   await sync(conn);
   assert.deepEqual(since(conn, 1), [], 'none looks: nothing');
   await plugin.open(OWNER, { extension: true }); // a phone that can sound, as the state counts them
+  const timestamp = new Date(plugin.watch().clock.systemNow()).toISOString();
+  const wind = [{ path: 'environment.wind.speedApparent', value: 6 }, { path: 'environment.wind.angleApparent', value: 0.3 }];
+  plugin.app.pushDelta({ context: 'vessels.self', updates: [{ $source: 'test.wind', timestamp, values: wind }] });
   conn.send({ type: 'viewers', phones: [OWNER.entry.keyId] });
   const first = await conn.nextOf('state');
   assert.deepEqual(first, { ...plugin.watch().state({ phones: 1 }), to: OWNER.entry.keyId });
   assert.equal(first.anchor, null, 'no watch on');
+  assert.deepEqual(first.wind, { speed: 6, max: 6, age: 0 }, 'the wind too');
   seconds(plugin, 4);
   await sync(conn);
   let from = conn.messages.length;
