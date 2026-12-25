@@ -69,8 +69,8 @@ async function saillogger(t, routes = {}) {
   return mock;
 }
 
-function writeLink(dir, { anchorOnly = false } = {}) {
-  new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source: 'app', collectorId: ID, anchorOnly, label: 'Test Boat' }));
+function writeLink(dir, { source = 'app', anchorOnly = false } = {}) {
+  new LinkFile(path.join(dir, LINK_FILE)).write(newLink({ source, collectorId: ID, anchorOnly, label: 'Test Boat' }));
 }
 
 /** The plugin on `dir`, the watch ticked by the test on `time`, with `anchor` its options: { app, runtime, watch(), second(position) }. */
@@ -310,6 +310,25 @@ test('Unpair from the settings while armed: the watch ends with the pairing, and
   assert.equal(runtime.parts, null);
 });
 
+test('another Collector ID in the settings while armed: the watch ends with the pairing it replaces', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { source: 'legacy' });
+  const app = new FakeApp({ dataDir: dir });
+  const first = startPlugin(t, { mock, dir, app });
+  fromApp(first.watch(), DROP);
+  await first.runtime.stop();
+
+  const { runtime, watch } = startPlugin(t, { mock, dir, app, options: { uuid: 'OTHERCOLLECTOR5678Y' } });
+  assert.equal(runtime.link.collectorId, 'OTHERCOLLECTOR5678Y');
+  assert.equal(watch().armed, false);
+  assert.equal(fs.existsSync(path.join(anchorDir(dir), 'state.json')), false);
+  assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'));
+  await until(() => /^The anchor watch ended, so no anchor is being watched\. Paired with Saillogger/.test(app.line.error || ''), 'the line');
+  fromApp(watch(), DROP);
+  await until(() => /^Paired with Saillogger.* Anchor watch: /.test(app.line.status || ''), 'the line once an anchor is watched again');
+});
+
 /** `fs[name]` refusing `refused(file)` with EACCES until restored. */
 function refuse(t, name, refused) {
   const real = fs[name];
@@ -346,7 +365,7 @@ test('Unpair that cannot remove the rest of the data, or link.json: still paired
     assert.ok(app.debugLines.includes('the anchor watch ended with the pairing'), what);
     assert.equal(watch().armed, false, what);
     assert.equal(fs.existsSync(path.join(anchorDir(dir), 'state.json')), false, what);
-    await until(() => /^Paired with Saillogger: Test Boat\b.* Could not unpair from Saillogger: /.test(app.line.status || app.line.error || ''), `the line: ${what}`);
+    await until(() => /^The anchor watch ended, so no anchor is being watched\. Paired with Saillogger: Test Boat\b.* Could not unpair from Saillogger: /.test(app.line.error || ''), `the line: ${what}`);
     await runtime.stop();
   }
 });

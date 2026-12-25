@@ -227,7 +227,7 @@ test('the plugin: its schema keeps the option names and ends with Unpair, the Co
   assert.deepEqual(plugin.schema.properties.unpair, {
     type: 'boolean',
     title: 'Unpair from Saillogger',
-    description: 'Forgets the pairing with Saillogger and the data not sent yet, so the plugin can be paired again. '
+    description: 'Forgets the pairing with Saillogger, the Collector ID and the data not sent yet, so the plugin can be paired again. '
       + 'The plugin clears this box once done; if it still shows ticked, reload the page before you save again.',
   });
   assert.equal(plugin.schema.required, undefined);

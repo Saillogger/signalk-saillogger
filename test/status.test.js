@@ -147,5 +147,9 @@ test('an anchor watch that ended with the pairing is an error until the plugin i
   });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, watchEnded: true }),
     { error: 'The anchor watch ended with the pairing. Pairing with Saillogger…' });
-  assert.deepEqual(line({ watchEnded: true }), line({}));
+  // Another Collector ID in the old one's place: paired.
+  assert.deepEqual(line({ watchEnded: true }),
+    { error: 'The anchor watch ended, so no anchor is being watched. Paired with Saillogger: Test Boat · logging. Last upload just now.' });
+  const session = { ...OK, anchor: { armed: true, state: 'holding', faults: [] } };
+  assert.deepEqual(line({ watchEnded: true, session }), line({ session }));
 });

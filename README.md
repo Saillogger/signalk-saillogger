@@ -10,7 +10,7 @@ See [announcements](https://community.saillogger.com/category/5/announcements-an
 2. Install this plugin from the Signal K app store. Until it is paired with a boat, it collects nothing and sends nothing.
 3. Pair it with your boat, in either of two ways:
    - from the **Anchor Alarm by Saillogger** app, on a phone connected to the boat's network ([below](#pairing));
-   - or copy your boat's **Collector ID** from **Settings › Boat** on saillogger.com, in the **Identity** card, and paste it into the plugin's configuration. The plugin stores it, then clears the field.
+   - or copy your boat's **Collector ID** from **Settings › Boat** on saillogger.com, in the **Identity** card, and paste it into the plugin's configuration.
 
 The plugin's status line in the Signal K admin says whether it is paired and what it is doing. Keep the Collector ID private: whoever holds it can report as your boat. Only one device should report a boat at a time, or its trips are logged twice.
 
@@ -19,10 +19,12 @@ The plugin's status line in the Signal K admin says whether it is paired and wha
 - The Anchor Alarm App pairs the plugin with your boat over the boat's network.
 - Until it is paired, the plugin contacts Saillogger only while a pairing is under way.
 - Once paired, it stays paired across restarts and upgrades.
+- While it is paired, the plugin's configuration shows the boat's Collector ID, also when you paired it from the Anchor Alarm App.
 - Paired, the plugin has a device key of its own, made when it is paired and kept with its pairing: the Anchor Alarm App trusts the plugin by it. The plugin registers it with Saillogger.
 - When the Anchor Alarm App asks you to, pair the plugin again from it: the plugin keeps its pairing and its device key, and only for the boat it is paired with. To move it to another boat, unpair it first.
-- If Saillogger ends the pairing, the plugin deletes it, its device key and the data it kept for the boat, and can be paired again from the Anchor Alarm App.
-- To unpair it yourself, tick **Unpair from Saillogger** in the plugin's configuration and save. The plugin deletes its pairing, its device key and the data it kept for the boat, and can be paired again. Your boat on saillogger.com is not affected. The plugin clears the box once done; if it still shows ticked, reload the page before you save the configuration again.
+- If you paired it with a Collector ID, you can enter another one in its place: the plugin reports as that boat from then on, and sends it the samples and DSC calls not sent yet. Paired from the Anchor Alarm App, the plugin does not use another ID, and its status line says so.
+- If Saillogger ends the pairing, the plugin deletes it, its device key, the data it kept for the boat and the Collector ID in its configuration, and can be paired again from the Anchor Alarm App.
+- To unpair it yourself, tick **Unpair from Saillogger** in the plugin's configuration and save; emptying the Collector ID field does not unpair it. The plugin deletes its pairing, its device key, the data it kept for the boat and the Collector ID in its configuration, and can be paired again. Your boat on saillogger.com is not affected. The plugin clears the box once done; if it still shows ticked, reload the page before you save the configuration again.
 
 ## Local API
 
@@ -97,7 +99,9 @@ The plugin only listens, so Signal K's own handling of DSC and any other DSC plu
 
 ## Upgrading from version 5
 
-Your settings carry over. The Collector ID moves from the plugin's configuration into its pairing, and the field is cleared. A plugin paired before it had a device key makes one, and registers it with Saillogger, on its own. Samples that version 5.1 or later had not sent yet are sent first. Versions before 5.1 kept waiting samples in a cache that the upgrade removes without sending them, so let an older version finish sending before you upgrade.
+Your settings carry over, with the Collector ID: the plugin pairs itself with it. A plugin paired before it had a device key makes one, and registers it with Saillogger, on its own. Samples that version 5.1 or later had not sent yet are sent first. Versions before 5.1 kept waiting samples in a cache that the upgrade removes without sending them, so let an older version finish sending before you upgrade.
+
+If you go back to version 5, it carries on with the same settings. Samples version 6 had not sent yet stay on the device, and are sent once you install version 6 again.
 
 ## Troubleshooting
 
