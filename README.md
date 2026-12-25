@@ -84,7 +84,7 @@ Every request names the installation, by an ID the plugin makes at random the fi
 
 ## Anchor-only boats
 
-A boat set up in Saillogger as anchor-only is not logged: the plugin takes no samples. It still sends a keepalive every telemetry interval, the boat details without the list of readings, the AIS targets if you turned them on, and DSC calls. While an anchor watch is on, the keepalive carries the watch's state ([above](#what-it-sends)), at least once a minute. Saillogger keeps only the latest report.
+A boat set up in Saillogger as anchor-only is not logged: the plugin takes no samples. It still sends a keepalive every telemetry interval, the boat details without the list of readings, the AIS targets when Saillogger asks for them, and DSC calls. While an anchor watch is on, the keepalive carries the watch's state ([above](#what-it-sends)), at least once a minute. Saillogger keeps only the latest report.
 
 ## Offline and at sea
 
