@@ -180,6 +180,16 @@ test('a GPS that gives the local time as UTC moves no sample', async (t) => {
   assert.ok(Math.abs(runtime.parts.sampler.tick().t - Date.now()) < 5000);
 });
 
+test('the status line says which samples Saillogger refused, and why', async (t) => {
+  const refused = { status: 200, body: { accepted: 0, rejected: [{ index: 0, reason: 'timestamp in the future' }], serverTime: Date.now() } };
+  const { app, runtime } = await startRuntime(t, {
+    routes: { 'POST /telemetry': (body) => (body.samples.length > 0 ? refused : { status: 204 }) },
+  });
+  app.push('navigation.position', { latitude: 48.253, longitude: -123.104 });
+  assert.ok(runtime.parts.sampler.tick());
+  await until(() => / 1 sample refused by Saillogger \(timestamp in the future\)\./.test(app.statuses[app.statuses.length - 1]), 'the status');
+});
+
 test('AIS targets go when the configuration asks, the boat herself left out', async (t) => {
   const { mock, runtime } = await startRuntime(t, {
     routes: { 'GET /configuration': configured({ sendAisTargets: true }), 'POST /ais': { status: 200 } },
@@ -260,7 +270,7 @@ test('the plugin: its schema keeps the option names and ends with Unpair, the Co
     return body;
   };
   plugin.start({});
-  assert.match(app.statuses.pop(), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
+  assert.match(app.statuses.pop(), /^Not paired with Saillogger\. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network\./);
   assert.equal(status().running, true);
   assert.equal(status().pairing.state, 'unpaired');
   plugin.start({ uuid: 'not an id' });
