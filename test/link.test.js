@@ -12,9 +12,9 @@ const fs = require('fs');
 const path = require('path');
 const { LinkFile, newLink, LINK_FILE } = require('../lib/pairing/link-file');
 const { loadInstance, isInstanceId, INSTANCE_FILE } = require('../lib/pairing/instance');
-const { importCollectorIdOption, holdsOption, INVALID_OPTION } = require('../lib/pairing/option-import');
-const { asksToUnpair, withoutUnpair, saveOptions } = require('../lib/pairing/unpair-option');
-const { ownerTag, claimDir, readTag, OWNER_FILE } = require('../lib/store/owner');
+const { importCollectorIdOption, showCollectorId, INVALID_OPTION, UNUSED_OPTION } = require('../lib/pairing/option-import');
+const { asksToUnpair, unpairedOptions, saveOptions } = require('../lib/pairing/unpair-option');
+const { ownerTag, claimDir, releaseDir, readTag, OWNER_FILE } = require('../lib/store/owner');
 const { writeFileAtomic } = require('../lib/store/atomic-file');
 const { ConfigurationStore, parseConfiguration } = require('../lib/uplink/config');
 const { discardV1, BUFFER_FILE, CONFIG_FILE } = require('../lib/legacy/v1');
@@ -234,6 +234,19 @@ test('untagged data is emptied unless adopted; a tag that cannot be read counts 
   assert.equal(readTag(fresh), ownerTag(ID));
 });
 
+test('data released under its own tag goes to a claim that adopts; under another tag it is not released', (t) => {
+  const dir = path.join(tmpdir(t), 'journal');
+  claimDir(dir, ownerTag(ID));
+  fs.writeFileSync(path.join(dir, 'segment-1'), 'waiting');
+  releaseDir(dir, ownerTag(OTHER_ID));
+  assert.equal(readTag(dir), ownerTag(ID));
+  releaseDir(dir, ownerTag(ID));
+  releaseDir(dir, ownerTag(ID));
+  assert.deepEqual(claimDir(dir, ownerTag(OTHER_ID), { adopt: true }), { adopted: true });
+  assert.equal(fs.readFileSync(path.join(dir, 'segment-1'), 'utf8'), 'waiting');
+  releaseDir(path.join(dir, 'missing'), ownerTag(ID));
+});
+
 test('the cached configuration loads only under the ID it was saved with, or adopted from before the tags', (t) => {
   const file = path.join(tmpdir(t), 'configuration.json');
   const served = parseConfiguration({ configVersion: 4, serverTime: 1, monitoring: {}, anchorOnly: true });
@@ -248,36 +261,20 @@ test('the cached configuration loads only under the ID it was saved with, or ado
   assert.equal(new ConfigurationStore(file, { owner: ownerTag(ID), adopt: true }).load().configVersion, 4);
 });
 
-/** A Signal K app that saves the plugin's options; `stored` says whether link.json existed then. */
-function optionsApp(file, { fail = null } = {}) {
-  return {
-    saved: [],
-    savePluginOptions(options, callback) {
-      this.saved.push({ options, stored: fs.existsSync(file) });
-      callback(fail);
-    },
-  };
-}
-
-function importing(t, options, { link = null, fail = null } = {}) {
-  const file = path.join(tmpdir(t), LINK_FILE);
-  const linkFile = new LinkFile(file);
+function importing(t, options, { link = null } = {}) {
+  const linkFile = new LinkFile(path.join(tmpdir(t), LINK_FILE));
   if (link) linkFile.write(link);
-  const app = optionsApp(file, { fail });
   const lines = [];
-  const removed = []; // what link.json held each time the old pairing's data was removed
-  const removeData = () => {
-    removed.push(linkFile.read().link);
-    return null;
-  };
+  const replaced = []; // the pairing replaced, and what link.json held then
+  const replacing = (old) => replaced.push([old, linkFile.read().link]);
   const result = importCollectorIdOption({
-    options, read: linkFile.read(), linkFile, app, removeData, log: (line) => lines.push(line),
+    options, read: linkFile.read(), linkFile, replacing, log: (line) => lines.push(line),
   });
-  return { result, linkFile, app, lines, removed, file };
+  return { result, linkFile, lines, replaced };
 }
 
-test('a Collector ID in the options becomes a pairing, and leaves the saved options once it is on disk', (t) => {
-  const { result, linkFile, app, lines, removed } = importing(t, { uuid: ` ${ID} `, source: 'gps.1' });
+test('a Collector ID in the options becomes a pairing', (t) => {
+  const { result, linkFile, lines, replaced } = importing(t, { uuid: ` ${ID} `, source: 'gps.1' });
   assert.deepEqual({ ...result, link: { ...result.link, pairedAt: null } }, {
     link: { v: 1, source: 'legacy', collectorId: ID, anchorOnly: false, boat: { label: null }, pairedAt: null },
     error: null,
@@ -286,158 +283,115 @@ test('a Collector ID in the options becomes a pairing, and leaves the saved opti
   });
   assert.ok(!Number.isNaN(Date.parse(result.link.pairedAt)));
   assert.deepEqual(linkFile.read(), { link: result.link });
-  assert.deepEqual(app.saved, [{ options: { source: 'gps.1' }, stored: true }]);
-  assert.deepEqual(removed, [], 'there was no pairing whose data is to go');
+  assert.deepEqual(replaced, []);
   assert.equal(lines.some((line) => line.includes(ID)), false);
 });
 
-test('on a plugin paired from the app, a Collector ID in the options is not used, and is cleared', (t) => {
+test('on a plugin paired from the app, another Collector ID in the options is not used, and that is reported', (t) => {
   const link = newLink({ source: 'app', collectorId: ID, anchorOnly: true, label: 'Test Boat', pairedAt: PAIRED_AT });
-  for (const uuid of [OTHER_ID, ID, 'not a collector id']) {
-    const { result, linkFile, app, lines, removed } = importing(t, { uuid, source: 'gps.1' }, { link });
-    assert.deepEqual(result, { link, error: null, unsaved: null, optionError: null }, uuid);
-    assert.deepEqual(removed, [], uuid);
-    assert.deepEqual(linkFile.read(), { link });
-    assert.deepEqual(app.saved.map((s) => s.options), [{ source: 'gps.1' }]);
-    assert.ok(lines.some((line) => /not used: the plugin is paired from the app/.test(line)));
-  }
+  const { result, linkFile, lines, replaced } = importing(t, { uuid: OTHER_ID, source: 'gps.1' }, { link });
+  assert.deepEqual(result, { link, error: null, unsaved: null, optionError: UNUSED_OPTION });
+  assert.deepEqual(replaced, []);
+  assert.deepEqual(linkFile.read(), { link });
+  assert.deepEqual(lines, ['the Collector ID in the settings is not used: the plugin is paired from the app']);
 });
 
-test('another Collector ID replaces a pairing made from the options, once the old pairing\'s data is removed', (t) => {
+test('another Collector ID replaces a pairing made from the options', (t) => {
   const link = newLink({ source: 'legacy', collectorId: OTHER_ID, pairedAt: PAIRED_AT });
-  const { result, linkFile, app, lines, removed } = importing(t, { uuid: ` ${ID} ` }, { link });
+  const { result, linkFile, lines, replaced } = importing(t, { uuid: ` ${ID} ` }, { link });
   assert.equal(result.link.source, 'legacy');
   assert.equal(result.link.collectorId, ID);
-  assert.deepEqual(removed, [link], 'removed while link.json still held the old pairing');
+  assert.deepEqual(replaced, [[link, link]], 'told while link.json still held the old pairing');
   assert.equal(result.unsaved, null);
   assert.equal(result.optionError, null);
   assert.deepEqual(linkFile.read(), { link: result.link });
-  assert.deepEqual(app.saved, [{ options: {}, stored: true }]);
   assert.ok(lines.includes('the Collector ID …234X from the settings replaces …678Y'));
 });
 
-test('the same Collector ID as a pairing made from the options is just cleared', (t) => {
-  const link = newLink({ source: 'legacy', collectorId: ID, pairedAt: PAIRED_AT });
-  for (const uuid of [ID, ` ${ID} `, ID.toLowerCase()]) {
-    const { result, linkFile, app, lines, removed } = importing(t, { uuid }, { link });
-    assert.deepEqual(result, { link, error: null, unsaved: null, optionError: null }, uuid);
-    assert.deepEqual(removed, [], uuid);
-    assert.deepEqual(linkFile.read(), { link });
-    assert.deepEqual(app.saved.map((s) => s.options), [{}]);
-    assert.deepEqual(lines, []);
+test('the pairing\'s own Collector ID in the options changes nothing, nor does an empty option', (t) => {
+  for (const source of ['app', 'legacy']) {
+    const link = newLink({ source, collectorId: ID, pairedAt: PAIRED_AT });
+    for (const uuid of [ID, ` ${ID} `, ID.toLowerCase(), undefined, '', '   ']) {
+      const { result, linkFile, lines, replaced } = importing(t, { uuid }, { link });
+      assert.deepEqual(result, { link, error: null, unsaved: null, optionError: null }, `${source}, ${uuid}`);
+      assert.deepEqual(replaced, [], `${source}, ${uuid}`);
+      assert.deepEqual(linkFile.read(), { link });
+      assert.deepEqual(lines, []);
+    }
   }
 });
 
-test('an option that is not a Collector ID is reported, and stays; a pairing there is runs on', (t) => {
+test('an option that is not a Collector ID is reported; a pairing there is runs on', (t) => {
   const unpaired = importing(t, { uuid: 'not a collector id' });
   assert.deepEqual(unpaired.result, { link: null, error: null, unsaved: null, optionError: INVALID_OPTION });
   assert.deepEqual(unpaired.linkFile.read(), { link: null });
-  assert.deepEqual(unpaired.app.saved, []);
-  const link = newLink({ source: 'legacy', collectorId: OTHER_ID, pairedAt: PAIRED_AT });
-  const paired = importing(t, { uuid: 'not a collector id' }, { link });
-  assert.deepEqual(paired.result, { link, error: null, unsaved: null, optionError: INVALID_OPTION });
-  assert.deepEqual(paired.linkFile.read(), { link });
-  assert.deepEqual(paired.app.saved, []);
-  assert.deepEqual(paired.removed, [], 'its data stays');
-  const empty = importing(t, { uuid: '   ' }, { link });
-  assert.deepEqual(empty.result, { link, error: null, unsaved: null, optionError: null });
-  assert.deepEqual(empty.app.saved, []);
+  for (const source of ['app', 'legacy']) {
+    const link = newLink({ source, collectorId: OTHER_ID, pairedAt: PAIRED_AT });
+    const paired = importing(t, { uuid: 'not a collector id' }, { link });
+    assert.deepEqual(paired.result, { link, error: null, unsaved: null, optionError: INVALID_OPTION }, source);
+    assert.deepEqual(paired.linkFile.read(), { link }, source);
+    assert.deepEqual(paired.replaced, [], source);
+  }
 });
 
 test('while link.json cannot be read, the option waits', (t) => {
   const file = path.join(tmpdir(t), LINK_FILE);
   fs.writeFileSync(file, 'garbled');
   const linkFile = new LinkFile(file);
-  const app = optionsApp(file);
-  const result = importCollectorIdOption({ options: { uuid: ID }, read: linkFile.read(), linkFile, app });
+  const result = importCollectorIdOption({ options: { uuid: ID }, read: linkFile.read(), linkFile });
   assert.equal(result.link, null);
   assert.equal(result.error.code, 'EINVAL');
   assert.equal(fs.readFileSync(file, 'utf8'), 'garbled');
-  assert.deepEqual(app.saved, []);
 });
 
-test('a pairing from the option that cannot be stored runs from memory, and the option stays', (t) => {
-  const dir = tmpdir(t);
-  const plain = path.join(dir, 'plain-file');
-  fs.writeFileSync(plain, 'x');
-  const linkFile = new LinkFile(path.join(plain, LINK_FILE));
-  const app = optionsApp(linkFile.file);
-  const lines = [];
-  const result = importCollectorIdOption({ options: { uuid: ID }, read: linkFile.read(), linkFile, app, log: (line) => lines.push(line) });
-  assert.equal(result.link.collectorId, ID);
-  assert.ok(result.unsaved);
-  assert.equal(result.optionError, null);
-  assert.deepEqual(app.saved, []);
-  assert.ok(lines.some((line) => /could not be stored .*it stays in the settings/.test(line)));
-  assert.equal(lines.some((line) => line.includes(ID)), false);
-});
-
-test('a replacement that cannot be stored leaves the plugin unpaired, the old pairing\'s data removed and the option there', (t) => {
-  const dir = tmpdir(t);
-  const linkFile = new LinkFile(path.join(dir, LINK_FILE));
+test('a pairing from the option that cannot be stored runs from memory, in place of another one too', (t) => {
   const old = newLink({ source: 'legacy', collectorId: OTHER_ID, pairedAt: PAIRED_AT });
-  linkFile.write(old);
-  fs.mkdirSync(`${linkFile.file}.tmp`); // the new link.json cannot be written
-  const app = optionsApp(linkFile.file);
-  const lines = [];
-  let removed = 0;
-  const result = importCollectorIdOption({
-    options: { uuid: ID }, read: linkFile.read(), linkFile, app, removeData: () => { removed += 1; }, log: (line) => lines.push(line),
-  });
-  assert.equal(result.link, null, 'neither ID is used');
-  assert.equal(result.unsaved, null);
-  assert.match(result.optionError, /^The Collector ID entered could not be stored \(EISDIR\), so nothing is sent: it stays in the settings/);
-  assert.equal(removed, 1);
-  assert.deepEqual(app.saved, [], 'the option stays, to be tried again');
-  assert.deepEqual(linkFile.read(), { link: old });
-  assert.ok(lines.includes('the Collector ID …234X from the settings replaces …678Y'));
-  assert.ok(lines.some((line) => /…234X could not be stored \(EISDIR\); it stays in the settings/.test(line)));
-  assert.equal(lines.some((line) => line.includes(ID) || line.includes(OTHER_ID)), false);
-});
-
-test('a replacement whose old data cannot all be removed is not stored, and neither pairing runs', (t) => {
-  const dir = tmpdir(t);
-  const linkFile = new LinkFile(path.join(dir, LINK_FILE));
-  const old = newLink({ source: 'legacy', collectorId: OTHER_ID, pairedAt: PAIRED_AT });
-  linkFile.write(old);
-  const app = optionsApp(linkFile.file);
-  const lines = [];
-  const result = importCollectorIdOption({
-    options: { uuid: ID }, read: linkFile.read(), linkFile, app, removeData: () => 'EACCES', log: (line) => lines.push(line),
-  });
-  assert.equal(result.link, null);
-  assert.equal(result.unsaved, null);
-  assert.match(result.optionError, /^The Collector ID entered could not be stored \(EACCES\), so nothing is sent: it stays in the settings/);
-  assert.deepEqual(linkFile.read(), { link: old }, 'the new one is not written');
-  assert.deepEqual(app.saved, []);
-  assert.ok(lines.includes('the Collector ID …234X is not stored: the old pairing\'s data could not all be removed (EACCES); it stays in the settings'));
-});
-
-test('the option holds something when it holds anything but an empty string', () => {
-  for (const uuid of [ID, ' ', '  \t', 'x', 0, false]) assert.equal(holdsOption({ uuid }), true, JSON.stringify(uuid));
-  for (const options of [{}, { uuid: '' }, { uuid: null }, { uuid: undefined }, null, undefined]) {
-    assert.equal(holdsOption(options), false, JSON.stringify(options));
+  for (const link of [null, old]) {
+    const linkFile = new LinkFile(path.join(tmpdir(t), LINK_FILE));
+    if (link) linkFile.write(link);
+    fs.mkdirSync(`${linkFile.file}.tmp`); // link.json cannot be written
+    const lines = [];
+    const result = importCollectorIdOption({ options: { uuid: ID }, read: linkFile.read(), linkFile, log: (line) => lines.push(line) });
+    assert.equal(result.link.collectorId, ID);
+    assert.equal(result.unsaved.code, 'EISDIR');
+    assert.equal(result.optionError, null);
+    assert.deepEqual(linkFile.read(), { link });
+    assert.equal(lines.pop(), 'the Collector ID …234X could not be stored (EISDIR); it stays in the settings');
+    assert.equal(lines.some((line) => line.includes(ID) || line.includes(OTHER_ID)), false);
   }
 });
 
-test('options that cannot be saved are logged; a Signal K without savePluginOptions is left alone', (t) => {
-  const failed = importing(t, { uuid: ID }, { fail: new Error('read-only settings') });
-  assert.equal(failed.result.link.collectorId, ID);
-  assert.ok(failed.lines.some((line) => /could not be cleared from the settings \(read-only settings\)/.test(line)));
-  const file = path.join(tmpdir(t), LINK_FILE);
-  const linkFile = new LinkFile(file);
-  const result = importCollectorIdOption({ options: { uuid: ID }, read: linkFile.read(), linkFile, app: {} });
-  assert.equal(result.link.collectorId, ID);
-  assert.deepEqual(linkFile.read(), { link: result.link });
+test('the option shows the Collector ID it is given, or nothing, and is saved only when that changes it', () => {
+  const shown = (uuid, collectorId, fail = null) => {
+    const options = { source: 'gps.1', ...(uuid === undefined ? {} : { uuid }) };
+    const before = { ...options };
+    const saved = [];
+    const lines = [];
+    const app = { savePluginOptions: (saving, callback) => { saved.push(saving); callback(fail); } };
+    const result = showCollectorId(options, collectorId, app, (line) => lines.push(line));
+    assert.deepEqual(options, before, 'left as they were');
+    assert.deepEqual(result, saved[0] || options);
+    return { saved, lines };
+  };
+  for (const uuid of [undefined, null, '', '  ', 'not a collector id', OTHER_ID, ` ${ID} `]) {
+    assert.deepEqual(shown(uuid, ID), { saved: [{ source: 'gps.1', uuid: ID }], lines: [] }, String(uuid));
+  }
+  assert.deepEqual(shown(ID, ID), { saved: [], lines: [] });
+  for (const uuid of [ID, 'not a collector id', '  ']) assert.deepEqual(shown(uuid, null), { saved: [{ source: 'gps.1' }], lines: [] }, uuid);
+  assert.deepEqual(shown(undefined, null), { saved: [], lines: [] });
+
+  const refused = new Error('read-only settings');
+  assert.deepEqual(shown(undefined, ID, refused).lines, ['the Collector ID could not be shown in the settings (read-only settings)']);
+  assert.deepEqual(shown(ID, null, refused).lines, ['the Collector ID could not be cleared from the settings (read-only settings)']);
 });
 
-test('only an Unpair option that is true asks to unpair; the options without it keep the rest', () => {
+test('only an Unpair option that is true asks to unpair; unpaired, the options keep neither it nor a Collector ID', () => {
   assert.equal(asksToUnpair({ unpair: true }), true);
   for (const options of [{ unpair: 'true' }, { unpair: 1 }, { unpair: false }, {}, null, undefined]) {
     assert.equal(asksToUnpair(options), false, JSON.stringify(options));
   }
   const options = { uuid: ID, source: 'gps.1', unpair: true };
-  assert.deepEqual(withoutUnpair(options), { uuid: ID, source: 'gps.1' });
+  assert.deepEqual(unpairedOptions(options), { source: 'gps.1' });
   assert.deepEqual(options, { uuid: ID, source: 'gps.1', unpair: true }, 'left as they were');
 });
 
