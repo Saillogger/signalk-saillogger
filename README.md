@@ -54,6 +54,18 @@ From ashore, the Anchor Alarm App and the Saillogger app in a browser can drop, 
 
 A stereo test and the boat check are only taken aboard. A copy the plugin refuses does not stand in the way of the other. The plugin keeps on disk, with the other data it keeps for the boat, its answers to the commands it ran recently.
 
+## Which GPS the anchor alarm uses
+
+With one GPS there is nothing to set. With several, the anchor alarm follows:
+
+- the **GPS source** in the plugin's configuration, if you entered one. No other GPS counts then, for the log or the anchor alarm, so enter one that stays on at anchor. If you set source priorities in Signal K too, put the same GPS first there;
+- without one, the GPS Signal K prefers, if you set source priorities for `navigation.position` there. The anchor alarm moves to another GPS only when Signal K does;
+- without either, the first GPS that gives a good fix, and another once that one has given none for 5 seconds.
+
+If one of your GPSs can be wrong, such as an old plotter's that freezes, enter a good one as the GPS source. Source priorities alone still let the anchor alarm move to the wrong one while the good one is silent, and a position that stands still hides a drag.
+
+When the GPS it follows gives no good fix for a minute, the "GPS lost" alarm sounds, even if another GPS works.
+
 ## Anchor alarm on a Fusion stereo
 
 The Anchor Alarm App can sound its alarm on a Fusion stereo. The plugin reaches the stereo over the boat's network:

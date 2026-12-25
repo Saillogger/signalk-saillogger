@@ -47,6 +47,20 @@ test('anchor-only, the line says nothing of uploads, samples or the GPS', () => 
   });
 });
 
+test('without a position, the line names the GPS source in the settings, if there is one', () => {
+  const session = { ...OK, positionAgoMs: null, anchor: { armed: true, state: 'position_lost', faults: [] } };
+  assert.match(line({ session }).status, /No GPS position: keeping.*Anchor watch: no position from the GPS\.$/);
+  assert.match(line({ session: { ...session, gpsSource: 'can0.3' } }).status,
+    /No GPS position from the GPS source in the settings, can0\.3: keeping.*Anchor watch: no position from the GPS source in the settings, can0\.3\.$/);
+  const only = { ...OK, positionAgoMs: null, gpsSource: 'can0.3' };
+  assert.deepEqual(line({ session: only, anchorOnly: true }), {
+    status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. No GPS position from the GPS source in the settings, can0.3.',
+  });
+  const holding = { ...OK, gpsSource: 'can0.3', anchor: { armed: true, state: 'holding', faults: [] } };
+  assert.deepEqual(line({ session: holding }),
+    { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: holding.' });
+});
+
 test('Saillogger refusing the Collector ID is an error, after the pairing', () => {
   assert.deepEqual(line({ session: { ...OK, link: LinkState.UNAUTHORIZED } }),
     { error: 'Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min.' });
