@@ -116,7 +116,7 @@ If you go back to version 5, it carries on with the same settings. Samples versi
 
 ## Development
 
-The plugin has no dependencies beyond Node.js (18 or later) and Signal K.
+The plugin has no dependencies beyond Node.js and Signal K. It logs on Node.js 14.17 or later; the Anchor Alarm App needs 16 or later, and the tests 20 or later.
 
 ```sh
 npm test

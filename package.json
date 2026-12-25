@@ -13,7 +13,7 @@
   "author": "Saillogger LLC",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=18"
+    "node": ">=14.17"
   },
   "files": [
     "index.js",

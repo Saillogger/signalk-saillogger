@@ -106,6 +106,11 @@ test('a pairing not on disk is said; a port held by another program is a note wh
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, portInUse: 27853 }), { error: `Pairing with Saillogger…${held}` });
 });
 
+test('unpaired where the app cannot connect, on an old Node.js, only the Collector ID is named', () => {
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, appNeeds: 'Node.js 16 or later' }),
+    { status: 'Not paired with Saillogger. Enter your boat\'s Collector ID in the plugin\'s settings. The Anchor Alarm App needs Node.js 16 or later on this device.' });
+});
+
 test('a Collector ID option that is not one is an error while unpaired, and a note while paired', () => {
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, optionError: 'Not an ID.' }), { error: 'Not an ID.' });
   assert.deepEqual(line({ label: null, optionError: 'Not an ID.' }), { status: 'Paired with Saillogger · logging. Last upload just now. Not an ID.' });

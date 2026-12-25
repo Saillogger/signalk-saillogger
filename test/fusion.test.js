@@ -12,6 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
 const fs = require('fs');
+const http = require('http');
 const net = require('net');
 const path = require('path');
 const {
@@ -1309,6 +1310,19 @@ test('MediaServer: only the address it was given', async (t) => {
     socket.on('error', reject);
   }));
   assert.equal(await localAddressFor('127.0.0.1'), '127.0.0.1', 'the local address that reaches loopback');
+});
+
+test('MediaServer: closes at once while a stereo still holds the sound half read', async (t) => {
+  const { closeAllConnections, closeIdleConnections } = http.Server.prototype;
+  Object.assign(http.Server.prototype, { closeAllConnections() {}, closeIdleConnections() {} }); // Node.js before 18.2 has neither
+  t.after(() => Object.assign(http.Server.prototype, { closeAllConnections, closeIdleConnections }));
+  const server = new MediaServer({ file: 'alarm.mp3', data: Buffer.alloc(8 * 1024 * 1024) });
+  const url = new URL(await server.start('127.0.0.1'));
+  const stereo = net.connect(Number(url.port), url.hostname);
+  t.after(() => stereo.destroy());
+  stereo.write(`GET ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\n\r\n`);
+  await new Promise((resolve) => { stereo.once('readable', resolve); }); // and never read
+  assert.equal(await Promise.race([server.close().then(() => 'closed'), sleep(2000)]), 'closed');
 });
 
 test('MediaServer: a sound from memory, with the Content-Type of the name it is given; each request logged, with the range asked for, the whole sent', async (t) => {
