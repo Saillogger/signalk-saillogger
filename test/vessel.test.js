@@ -20,6 +20,27 @@ function setup(options = {}) {
 
 const HERE = { latitude: 48.253, longitude: -123.104 };
 
+/** Sends positions as `sources` says, { source: [ms, ...] }; returns the source followed after each, as [ms, source]. */
+function play({ model, put, time }, sources) {
+  const sent = Object.entries(sources).flatMap(([source, times]) => times.map((at) => [at, source])).sort((a, b) => a[0] - b[0]);
+  let now = 0;
+  return sent.map(([at, source]) => {
+    time.advance(at - now);
+    now = at;
+    put('navigation.position', HERE, { source });
+    return [at, model.reading('navigation.position').source];
+  });
+}
+
+/** When a source sends that reports every `ms`, from `from` to 20 minutes, each report in `sentences` 170 ms apart. */
+function every(ms, { from = 0, sentences = 1 } = {}) {
+  const times = [];
+  for (let at = from; at < 20 * 60 * 1000; at += ms) {
+    for (let n = 0; n < sentences; n++) times.push(at + n * 170);
+  }
+  return times;
+}
+
 test('a reading is fresh for 90 s (60 s for depth and electrical), then gone', () => {
   const { model, put, time } = setup();
   put('environment.water.temperature', 291.15);
@@ -32,14 +53,19 @@ test('a reading is fresh for 90 s (60 s for depth and electrical), then gone', (
 });
 
 test('a slow sender stays fresh for three of its intervals, up to ten minutes', () => {
-  const { model, put, time } = setup();
-  for (let i = 0; i < 4; i++) {
-    put('tanks.freshWater.0.currentLevel', 0.6);
-    time.advance(120 * 1000);
+  for (const copies of [1, 2]) { // twice where two of the paths subscribed to match its own
+    const { model, put, time } = setup();
+    for (let i = 0; i < 4; i++) {
+      for (let n = 0; n < copies; n++) {
+        put('tanks.freshWater.0.currentLevel', 0.6);
+        time.advance(1);
+      }
+      time.advance(120 * 1000);
+    }
+    assert.equal(model.number('tanks.freshWater.0.currentLevel'), 0.6, '2 min after the last of a 2 min pace');
+    time.advance(4 * 60 * 1000 + 1000);
+    assert.equal(model.number('tanks.freshWater.0.currentLevel'), null, 'past three intervals');
   }
-  assert.equal(model.number('tanks.freshWater.0.currentLevel'), 0.6, '2 min after the last of a 2 min pace');
-  time.advance(4 * 60 * 1000 + 1000);
-  assert.equal(model.number('tanks.freshWater.0.currentLevel'), null, 'past three intervals');
   assert.equal(freshnessFor('x', 30 * 60 * 1000), 10 * 60 * 1000);
 });
 
@@ -58,6 +84,31 @@ test('two sources of one reading do not take turns', () => {
     put('environment.depth.belowTransducer', 22, { source: 'b' });
   }
   assert.equal(model.number('environment.depth.belowTransducer'), 22);
+});
+
+test('a source that sends seldom gives way to one that sends often, and does not take it back', () => {
+  const on = 13 * 60 * 1000;
+  // The GPS on NMEA 2000, on NMEA 0183, and a plotter that passes on a fix every 10 s.
+  for (const [ms, sentences] of [[100, 1], [1000, 1], [1000, 3], [10000, 3]]) {
+    const followed = play(setup(), {
+      ais: every(180 * 1000), // a transponder's own position
+      gps: every(ms, { from: on, sentences }),
+    });
+    const wrong = followed.filter(([at, source]) => (at < on ? source !== 'ais' : at > on + 10 * 1000 && source !== 'gps'));
+    assert.deepEqual(wrong, [], `every ${ms} ms, in ${sentences}`);
+  }
+});
+
+test('two sources that send seldom take no turns, however many sentences each sends at a time', () => {
+  const from = 27 * 1000;
+  const cases = {
+    'one in two sentences': [every(10 * 1000), every(30 * 1000, { from, sentences: 2 })],
+    'both in two sentences': [every(10 * 1000, { sentences: 2 }), every(13 * 1000, { from, sentences: 2 })],
+    'one twice now and then': [every(10 * 1000), [...every(11 * 1000, { from }), ...every(110 * 1000, { from: from + 300 })]],
+  };
+  for (const [what, [first, other]] of Object.entries(cases)) {
+    assert.deepEqual(play(setup(), { first, other }).filter(([, source]) => source !== 'first'), [], what);
+  }
 });
 
 test('a source that reports a reading as unavailable gives way to one that has it', () => {
