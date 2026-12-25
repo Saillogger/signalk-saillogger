@@ -350,7 +350,8 @@ test('a rejected sample is singled out and dropped, and the rest follow', async 
     await uplink.step();
   }
   assert.equal(journal.count, 7, 'only the poison sample went');
-  assert.equal(uplink.stats.samplesRefused, 1);
+  assert.equal(uplink.stats.samplesRejected, 1);
+  assert.equal(uplink.stats.rejectedWhy, 'HTTP 400');
   time.advance(60 * 1000);
   await uplink.step();
   assert.equal(journal.count, 6, 'one at a time until a 200 restores the full batch');

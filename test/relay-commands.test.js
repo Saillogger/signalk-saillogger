@@ -61,11 +61,13 @@ function dragging(plugin) {
  * been answered, the watch ticked since.
  */
 async function throughSaillogger(plugin, commands, { website } = {}) {
+  const { policy, clock } = plugin.runtime.parts;
+  await until(() => policy.nextTelemetryMs() > clock.monoNow(), 'the answer to the post before');
   let answered = false;
   plugin.mock.telemetry = () => {
     plugin.mock.telemetry = () => ({ status: 204 });
     answered = true;
-    const body = { accepted: 0, serverTime: SERVER_TIME, anchorAlarm: { commands } };
+    const body = { accepted: 0, serverTime: plugin.time.time.system, anchorAlarm: { commands } };
     if (website) body.commands = website;
     return { status: 200, body };
   };

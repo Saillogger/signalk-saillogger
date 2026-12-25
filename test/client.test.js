@@ -89,6 +89,20 @@ test('bodies go gzipped when that makes the request smaller, and plain otherwise
   assert.deepEqual(got.map((r) => r.body), bodies);
 });
 
+test('the time an answer gives goes to onServerTime, a 200\'s alone', async (t) => {
+  const answers = [[200, '{"serverTime":1765000000000}'], [200, '{"serverTime":"1765000000000"}'], [200, ''], [204, ''], [403, '{"serverTime":1765000000001}']];
+  const { url } = await serve(t, (req, res) => {
+    const [status, body] = answers.shift();
+    res.statusCode = status;
+    res.end(body);
+  });
+  const times = [];
+  const c = client(url, { onServerTime: (ms) => times.push(ms) });
+  t.after(() => c.close());
+  while (answers.length > 0) await c.get('/configuration');
+  assert.deepEqual(times, [1765000000000]);
+});
+
 test('a POST without a payload goes with an empty body, of length 0', async (t) => {
   let seen;
   const { url } = await serve(t, async (req, res) => {

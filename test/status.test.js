@@ -23,16 +23,23 @@ function line(fields) {
 
 test('unpaired, and while a window is open', () => {
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null }),
-    { status: 'Not paired with Saillogger. Pair it from the Anchor Alarm App on the boat\'s network.' });
+    { status: 'Not paired with Saillogger. Enter your boat\'s Collector ID in the plugin\'s settings, or pair it from the Anchor Alarm App on the boat\'s network.' });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null }), { status: 'Pairing with Saillogger…' });
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, testServer: '127.0.0.1:8080' }),
-    { status: 'Not paired with Saillogger. Pair it from the Anchor Alarm App on the boat\'s network. Test server: 127.0.0.1:8080.' });
+    { status: 'Not paired with Saillogger. Enter your boat\'s Collector ID in the plugin\'s settings, or pair it from the Anchor Alarm App on the boat\'s network. Test server: 127.0.0.1:8080.' });
 });
 
 test('paired: the boat\'s label, and whether it logs', () => {
   assert.deepEqual(line({}), { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now.' });
   assert.deepEqual(line({ label: null }), { status: 'Paired with Saillogger · logging. Last upload just now.' });
   assert.deepEqual(line({ anchorOnly: true }), { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging.' });
+});
+
+test('a system clock that is off is said, either way, and which time is used instead', () => {
+  for (const hours of [3, -3]) {
+    assert.deepEqual(line({ session: { ...OK, clockCorrectionMs: hours * 3600 * 1000 } }),
+      { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. The system clock is 180 min off the GPS\'s or Saillogger\'s time, which is used instead.' });
+  }
 });
 
 test('anchor-only, the line says nothing of uploads, samples or the GPS', () => {
@@ -63,9 +70,24 @@ test('without a position, the line names the GPS source in the settings, if ther
 
 test('Saillogger refusing the Collector ID is an error, after the pairing', () => {
   assert.deepEqual(line({ session: { ...OK, link: LinkState.UNAUTHORIZED } }),
-    { error: 'Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min.' });
+    { error: 'Paired with Saillogger: Test Boat · not logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min.' });
   assert.deepEqual(line({ session: { ...OK, link: LinkState.UNKNOWN_COLLECTOR } }),
-    { error: 'Paired with Saillogger: Test Boat · logging. Saillogger does not know the Collector ID (HTTP 404): checking again in 1 min.' });
+    { error: 'Paired with Saillogger: Test Boat · not logging. Saillogger does not know the Collector ID (HTTP 404): checking again in 1 min.' });
+});
+
+test('a subscription paused or ended: not logging, and what waits', () => {
+  assert.deepEqual(line({ session: { ...OK, link: LinkState.INACTIVE, waiting: 12, nextTelemetryInMs: 300000 } }), {
+    status: 'Paired with Saillogger: Test Boat · not logging. The boat\'s Saillogger subscription is paused or has ended (HTTP 403): '
+      + '12 samples waiting on this device, checking again in 5 min.',
+  });
+});
+
+test('samples Saillogger refused are said, with its reason when it gives one', () => {
+  const session = { ...OK, rejected: 12, rejectedWhy: 'timestamp in the future' };
+  const said = 'Paired with Saillogger: Test Boat · logging. Last upload just now. 12 samples refused by Saillogger';
+  assert.deepEqual(line({ session }), { status: `${said} (timestamp in the future).` });
+  assert.deepEqual(line({ session: { ...session, rejectedWhy: '' } }), { status: `${said}.` });
+  assert.deepEqual(line({ session, anchorOnly: true }), { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging.' });
 });
 
 test('a claim from the app that could not be written to disk is an error while unpaired', () => {
@@ -89,13 +111,18 @@ test('a pairing not on disk is said; a port held by another program is a note wh
   assert.deepEqual(line({ portInUse: 27853 }),
     { status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Port 27853 is in use by another program.' });
   assert.deepEqual(line({ portInUse: 27853, session: { ...OK, link: LinkState.UNAUTHORIZED } }), {
-    error: 'Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ' +
+    error: 'Paired with Saillogger: Test Boat · not logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ' +
       'Port 27853 is in use by another program.',
   });
   const held = ' Port 27853 is in use by another program, so the Anchor Alarm App cannot reach this device.';
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, portInUse: 27853 }),
-    { error: `Not paired with Saillogger. Pair it from the Anchor Alarm App on the boat's network.${held}` });
+    { error: `Not paired with Saillogger. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network.${held}` });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, portInUse: 27853 }), { error: `Pairing with Saillogger…${held}` });
+});
+
+test('unpaired where the app cannot connect, on an old Node.js, only the Collector ID is named', () => {
+  assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, appNeeds: 'Node.js 16 or later' }),
+    { status: 'Not paired with Saillogger. Enter your boat\'s Collector ID in the plugin\'s settings. The Anchor Alarm App needs Node.js 16 or later on this device.' });
 });
 
 test('a Collector ID option that is not one is an error while unpaired, and a note while paired', () => {
@@ -109,7 +136,7 @@ test('"Unpair from Saillogger" not done is an error while unpaired, and a note w
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, unpairError: note }), { error: note });
   assert.deepEqual(line({ unpairError: note }), { status: `Paired with Saillogger: Test Boat · logging. Last upload just now. ${note}` });
   assert.deepEqual(line({ unpairError: note, session: { ...OK, link: LinkState.UNAUTHORIZED } }), {
-    error: `Paired with Saillogger: Test Boat · logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ${note}`,
+    error: `Paired with Saillogger: Test Boat · not logging. Saillogger did not accept the Collector ID (HTTP 401): checking again in 1 min. ${note}`,
   });
   assert.deepEqual(line({ pairing: PairingState.UNREADABLE, label: null, linkError: 'EINVAL', unpairError: note }),
     { error: `The pairing with Saillogger could not be read from /data/link.json (EINVAL), so nothing is sent. ${note}` });
@@ -124,7 +151,7 @@ test('"Unpair from Saillogger" not done is an error while unpaired, and a note w
 test('a plugin that cannot announce itself on the network says so while unpaired or pairing, and not once paired', () => {
   const note = ' The plugin cannot announce itself on the network, so the Anchor Alarm App cannot find it.';
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true }),
-    { status: `Not paired with Saillogger. Pair it from the Anchor Alarm App on the boat's network.${note}` });
+    { status: `Not paired with Saillogger. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network.${note}` });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, unannounced: true, testServer: '127.0.0.1:8080' }),
     { status: `Pairing with Saillogger…${note} Test server: 127.0.0.1:8080.` });
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, unannounced: true, optionError: 'Not an ID.' }),
@@ -157,7 +184,7 @@ test('the anchor watch: its state while armed, and its faults; the one that leav
 
 test('an anchor watch that ended with the pairing is an error until the plugin is paired again', () => {
   assert.deepEqual(line({ pairing: PairingState.UNPAIRED, label: null, watchEnded: true }), {
-    error: 'The anchor watch ended with the pairing. Not paired with Saillogger. Pair it from the Anchor Alarm App on the boat\'s network.',
+    error: 'The anchor watch ended with the pairing. Not paired with Saillogger. Enter your boat\'s Collector ID in the plugin\'s settings, or pair it from the Anchor Alarm App on the boat\'s network.',
   });
   assert.deepEqual(line({ pairing: PairingState.PAIRING, label: null, watchEnded: true }),
     { error: 'The anchor watch ended with the pairing. Pairing with Saillogger…' });

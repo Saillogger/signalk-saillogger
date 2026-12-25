@@ -19,6 +19,13 @@ function controlledClock(start = BASE) {
   return { clock, time };
 }
 
+/** Whether a subscription to `pattern` is handed `path`: a * in it stands for any text, as in Signal K. */
+function matches(pattern, path) {
+  const [head, tail] = pattern.split('*');
+  if (tail === undefined) return path === pattern;
+  return path.length >= head.length + tail.length && path.startsWith(head) && path.endsWith(tail);
+}
+
 /**
  * Enough of a Signal K server for the plugin: the self tree for
  * getSelfPath, a subscription manager that records rows and lets the test
@@ -61,7 +68,7 @@ class FakeApp extends EventEmitter {
           sub.active = false;
         });
         for (const delta of this.replay.flatMap((d) => this._handed(d))) {
-          if (command.subscribe.some((row) => delta.updates.some((u) => u.values.some((v) => v.path === row.path)))) {
+          if (command.subscribe.some((row) => delta.updates.some((u) => u.values.some((v) => matches(row.path, v.path))))) {
             callback(delta);
           }
         }
@@ -150,7 +157,7 @@ class FakeApp extends EventEmitter {
     if (!out) return null;
     for (const handed of this._handed(this._preferred(out))) {
       for (const sub of this.subscriptions) {
-        const asked = (p) => sub.command.subscribe.some((row) => row.path === p);
+        const asked = (p) => sub.command.subscribe.some((row) => matches(row.path, p));
         if (sub.active && handed.updates.some((u) => (u.values || []).some((v) => asked(v.path)))) sub.callback(handed);
       }
     }
@@ -177,7 +184,7 @@ class FakeApp extends EventEmitter {
       updates: [{ $source: source, timestamp: timestamp || new Date().toISOString(), values: [{ path, value }] }],
     };
     for (const sub of this.subscriptions) {
-      if (sub.active && sub.command.subscribe.some((row) => row.path === path)) sub.callback(delta);
+      if (sub.active && sub.command.subscribe.some((row) => matches(row.path, path))) sub.callback(delta);
     }
   }
 

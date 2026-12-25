@@ -149,7 +149,7 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
   const mock = await saillogger(t);
   const dir = tmpdir(t);
   const { app, runtime, port } = await startPlugin(t, { mock, dir });
-  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
+  assert.match(status(app), /^Not paired with Saillogger\. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network\./);
   assert.equal(app.errors.length, 0);
   const info = await localGet(port, INFO);
   assert.equal(info.status, 200);
@@ -447,7 +447,7 @@ test('"Unpair from Saillogger" in the settings: the pairing, the boat\'s data an
     assert.equal(runtime.parts, null);
     assert.ok(app.debugLines.includes('unpaired from the settings: Collector ID …234X'), source);
     assert.ok(app.debugLines.includes('removed the data of the ended pairing'), source);
-    assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
+    assert.match(status(app), /^Not paired with Saillogger\. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network\./);
     assert.deepEqual(app.errors, []);
     assert.equal((await localGet(port, INFO)).body.paired, false);
     const read = await localGet(port, PAIRING);
@@ -677,7 +677,7 @@ test('ticked on a plugin that is not paired, the box is cleared and what was lef
   assert.ok(app.debugLines.includes('removed the data of earlier pairings'));
   assert.ok(app.debugLines.includes('"Unpair from Saillogger" is cleared from the settings: the plugin is not paired'));
   assert.equal(app.debugLines.some((line) => /unpaired/.test(line)), false);
-  assert.match(status(app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\./);
+  assert.match(status(app), /^Not paired with Saillogger\. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network\./);
   assert.equal(runtime.unpairError, null);
   assert.equal((await localGet(port, PAIRING)).status, 200);
 });
@@ -810,7 +810,7 @@ test('a boat claimed anchor-only takes no samples; keepalives, metadata without 
 
   assert.equal((await localGet(port, INFO)).body.anchorOnly, true);
   await until(() => /^Paired with Saillogger: Test Boat · anchor-only, not logging\./.test(status(app)), 'the anchor-only status');
-  assert.doesNotMatch(status(app), /GPS|sample/);
+  assert.doesNotMatch(status(app), /No GPS|sample/);
 });
 
 test('the configuration makes a boat anchor-only and back; link.json follows', async (t) => {
@@ -1131,7 +1131,7 @@ test('an unpaired plugin that cannot announce itself says so on its status line;
   const note = 'The plugin cannot announce itself on the network, so the Anchor Alarm App cannot find it.';
   const unpaired = await startPlugin(t, { mock, dir: tmpdir(t), mdns: { createSocket: () => new FakeSocket({ bindError: 'EADDRINUSE' }) } });
   await until(() => status(unpaired.app).includes(note), 'the note');
-  assert.match(status(unpaired.app), /^Not paired with Saillogger\. Pair it from the Anchor Alarm App on the boat's network\. The plugin cannot/);
+  assert.match(status(unpaired.app), /^Not paired with Saillogger\. Enter your boat's Collector ID in the plugin's settings, or pair it from the Anchor Alarm App on the boat's network\. The plugin cannot/);
   assert.deepEqual(unpaired.app.errors, []);
   assert.equal(unpaired.runtime.snapshot().mdns.error, 'EADDRINUSE');
   assert.equal((await localGet(unpaired.port, INFO)).status, 200, 'the local API answers all the same');
@@ -1177,8 +1177,9 @@ test('a plugin paired before the device key makes one at start, registers it by 
   assert.deepEqual(first.app.errors, []);
   await first.runtime.stop();
 
+  const posts = sent(mock, '/telemetry').length; // none, if it stopped before its first
   const second = await startPlugin(t, { mock, dir });
-  await until(() => sent(mock, '/telemetry').length > 1, 'the keepalive');
+  await until(() => sent(mock, '/telemetry').length > posts, 'the keepalive');
   assert.deepEqual(readLink(dir).device, saved.device, 'the same key');
   assert.equal(second.runtime.deviceKey.id, deviceKey.id);
   assert.equal(sent(mock, '/device-key').length, 1, 'registered once');
