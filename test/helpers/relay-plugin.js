@@ -44,11 +44,11 @@ function configuration({ phones = [OWNER.entry, CREW.entry], pass = 'pass-1', ex
  * is what configuration() is given, changed by the test as it goes; the
  * telemetry answer is `telemetry(body)`, a 204 by default. `stand`, `mock`
  * and `time` may be another run's, for a restart; `viewersFirst` false, a
- * stand-in that takes no hello.
+ * stand-in that takes no hello; `checkTimers`, the boat check's timers.
  */
 async function startPlugin(t, {
   dir = tmpdir(t), stand = null, mock = null, served = {}, telemetry = () => ({ status: 204 }), time = controlledClock(),
-  random = () => 0.5, viewersFirst = true,
+  random = () => 0.5, viewersFirst = true, checkTimers = null,
 } = {}) {
   if (!stand) {
     stand = new TestRelay({ viewersFirst });
@@ -74,6 +74,7 @@ async function startPlugin(t, {
     env: { SAILLOGGER_API_URL: mock.url },
     clock: time.clock,
     anchor: { autoTick: false, stereo },
+    boatCheck: { timers: checkTimers },
     relay: {
       random,
       connect: (url, options) => {

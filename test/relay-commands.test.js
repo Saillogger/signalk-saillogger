@@ -3,10 +3,10 @@
 /*
  * Commands from ashore inside the whole plugin (lib/relay/commands.js):
  * signed by any key on her list, over the relay or in the answer to a
- * telemetry post, they run as aboard; each id once,
- * whichever road brings it first, after a restart too, a copy refused by
- * the checks standing in no other's way; the result to the phone over the
- * relay. Saillogger is a fake server, the relay the
+ * telemetry post, they run as aboard, a test of the stereo and the boat
+ * check too; each id once, whichever road brings it first, after a restart
+ * too, a copy refused by the checks standing in no other's way; the result
+ * to the phone over the relay. Saillogger is a fake server, the relay the
  * stand-in of the test helpers, and the watch ticked by the test.
  */
 
@@ -21,6 +21,7 @@ const { sleep, controlledClock } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
 const { EQUATOR, at } = require('./helpers/anchor');
 const { phone } = require('./helpers/phone');
+const { FakeClock } = require('./helpers/mdns');
 const { until } = require('./helpers/relay');
 const { startPlugin, keepAlive, sync, since, signed, SERVER_TIME, OWNER, CREW } = require('./helpers/relay-plugin');
 
@@ -73,6 +74,12 @@ async function throughSaillogger(plugin, commands, { website } = {}) {
   plugin.second();
   plugin.runtime.parts.uplink.wake();
   await until(() => answered, 'a telemetry post');
+}
+
+/** The answers kept on disk, [[id, answer], ...], the oldest first, without when each expires. */
+function kept(plugin) {
+  const { answers } = JSON.parse(fs.readFileSync(path.join(plugin.dir, COMMANDS_DIR, ANSWERS_FILE), 'utf8'));
+  return answers.map(([id, { expires, ...answer }]) => [id, answer]);
 }
 
 const result = (id, who, status, reason) => ({ type: 'result', id, status, ...(reason ? { reason } : {}), to: who.entry.keyId });
@@ -149,7 +156,28 @@ test('a silence from ashore tells who silenced: the member her list has for the 
   assert.equal(plugin.watch().judge.silencedUntil() !== null, true);
 });
 
-test('a command from ashore is refused, and runs nothing: unauthorized from a phone not on her list, signed wrong, for another installation, or of a type not taken from ashore; expired once its time has come, or expiring more than 10 minutes ahead', async (t) => {
+test('the stereo\'s settings from ashore, by either road, as aboard: turned off while an alarm sounds on it, it is let go of at once, the state telling every phone looking, then the result; then on again, at another volume', async (t) => {
+  const plugin = await startPlugin(t);
+  const conn = await socket(plugin);
+  dragging(plugin);
+  assert.equal(plugin.stereo.taken, true, 'the alarm on the stereo');
+  await look(conn, [OWNER.entry.keyId, CREW.entry.keyId]);
+  const from = conn.messages.length;
+  conn.send({ type: 'command', ...signed(OWNER, ashore(plugin, { id: 'f1', type: 'settings', stereo: { on: false } })) });
+  assert.deepEqual(await conn.nextOf('result'), result('f1', OWNER, 'applied'));
+  const sent = since(conn, from);
+  assert.deepEqual(sent.map((m) => [m.type, m.to]), [['state', undefined], ['result', OWNER.entry.keyId]]);
+  assert.deepEqual([sent[0].settings.stereo, sent[0].channels.stereo], [{ on: false, volume: 14 }, 'off']);
+  assert.equal(plugin.stereo.taken, false, 'let go of');
+  assert.equal(plugin.watch().judge.sounding(), true, 'the alarm sounds on elsewhere');
+
+  await throughSaillogger(plugin, [signed(CREW, ashore(plugin, { id: 'f2', type: 'settings', stereo: { on: true, volume: 18 } }))]);
+  assert.deepEqual(await conn.nextOf('result'), result('f2', CREW, 'applied'), 'through Saillogger');
+  assert.deepEqual(plugin.watch().state().settings.stereo, { on: true, volume: 18 });
+  assert.equal(plugin.stereo.taken, true, 'the alarm on the stereo again');
+});
+
+test('a command from ashore is refused, and runs nothing: unauthorized from a phone not on her list, signed wrong, for another installation, or of a type the plugin does not know; expired once its time has come, or expiring more than 10 minutes ahead', async (t) => {
   const plugin = await startPlugin(t);
   const conn = await socket(plugin);
   const drop = (id, extra = {}, options) => ashore(plugin, { id, ...DROP, ...extra }, options);
@@ -160,9 +188,9 @@ test('a command from ashore is refused, and runs nothing: unauthorized from a ph
     ['its text changed once signed', { ...changed, command: changed.command.replace('"radius":30', '"radius":60') }, OWNER, 'unauthorized'],
     ['no signature', { ...signed(OWNER, drop('r5')), sig: undefined }, OWNER, 'unauthorized'],
     ['for another installation', signed(OWNER, drop('r6', { installation: 'another-installation' })), OWNER, 'unauthorized'],
-    ['a test of the stereo', signed(OWNER, ashore(plugin, { id: 'r7', type: 'test', channel: 'stereo' })), OWNER, 'unauthorized'],
-    ['a boat check', signed(OWNER, ashore(plugin, { id: 'r8', type: 'check' })), OWNER, 'unauthorized'],
-    ['a type the plugin does not know', signed(OWNER, ashore(plugin, { id: 'r9', type: 'reboot' })), OWNER, 'unauthorized'],
+    ['a type the plugin does not know', signed(OWNER, ashore(plugin, { id: 'r7', type: 'reboot' })), OWNER, 'unauthorized'],
+    ['a check for another installation', signed(OWNER, ashore(plugin, { id: 'r8', type: 'check', installation: 'another-installation' })), OWNER, 'unauthorized'],
+    ['a test of the stereo, expired', signed(OWNER, ashore(plugin, { id: 'r9', type: 'test', channel: 'stereo' }, { expiresIn: -1 })), OWNER, 'expired'],
     ['expired a moment ago', signed(OWNER, drop('r10', {}, { expiresIn: -1 })), OWNER, 'expired'],
     ['expiring now', signed(OWNER, drop('r11', {}, { expiresIn: 0 })), OWNER, 'expired'],
     ['no expiry', signed(OWNER, drop('r12', { expires: undefined })), OWNER, 'expired'],
@@ -175,6 +203,7 @@ test('a command from ashore is refused, and runs nothing: unauthorized from a ph
     assert.deepEqual(await conn.nextOf('result'), result(JSON.parse(item.command).id, who, 'refused', reason), what);
   }
   assert.equal(plugin.watch().armed, false, 'none ran');
+  assert.deepEqual(plugin.stereo.calls, [], 'the stereo left alone');
   conn.send({ type: 'command', ...signed(OWNER, drop('r15', {}, { expiresIn: 10 * MINUTE })) });
   assert.deepEqual(await conn.nextOf('result'), result('r15', OWNER, 'applied'), 'expiring 10 minutes ahead: run');
   const lines = plugin.app.debugLines.filter((line) => line.startsWith('commands from ashore: '));
@@ -182,8 +211,9 @@ test('a command from ashore is refused, and runs nothing: unauthorized from a ph
     'over the relay, from a phone not on the boat\'s list: refused (unauthorized)',
     'over the relay, from member 7\'s phone, its signature wrong: refused (unauthorized)',
     'member 7\'s drop over the relay, for another installation: refused (unauthorized)',
-    'member 7\'s test over the relay, not taken from ashore: refused (unauthorized)',
-    'member 7\'s command over the relay, not taken from ashore: refused (unauthorized)',
+    'member 7\'s command over the relay, of a type it does not know: refused (unauthorized)',
+    'member 7\'s check over the relay, for another installation: refused (unauthorized)',
+    'member 7\'s test over the relay, expired: refused (expired)',
     'member 7\'s drop over the relay, expired: refused (expired)',
     'member 7\'s drop over the relay, expiring too far ahead: refused (expired)',
   ]) {
@@ -192,6 +222,124 @@ test('a command from ashore is refused, and runs nothing: unauthorized from a ph
   for (const [, item] of cases) {
     if (item.sig) assert.ok(!plugin.app.debugLines.some((line) => line.includes(item.sig)), 'no signature logged');
   }
+});
+
+test('a test of the stereo from ashore runs as aboard: answered once the stereo confirms it, the state first; copies that come meanwhile, by either road, run nothing; its answer is kept as any other, after a restart too', async (t) => {
+  const plugin = await startPlugin(t);
+  const conn = await socket(plugin);
+  await look(conn, [CREW.entry.keyId]);
+  const item = signed(OWNER, ashore(plugin, { id: 'st1', type: 'test', channel: 'stereo' }));
+  conn.send({ type: 'command', ...item });
+  await sync(conn);
+  assert.deepEqual(plugin.stereo.calls, [['take', { on: true, volume: 14 }]], 'the stereo taken');
+  conn.send({ type: 'command', ...item });
+  plugin.runtime.parts.commands.receiveAll([item], 'through Saillogger');
+  plugin.second();
+  await sync(conn);
+  assert.ok(!conn.messages.some((m) => m.type === 'result'), 'not confirmed yet');
+
+  const from = conn.messages.length;
+  plugin.stereo.playing = 'sounding';
+  plugin.second();
+  assert.deepEqual(await conn.nextOf('result'), result('st1', OWNER, 'applied'));
+  assert.deepEqual(kept(plugin), [['st1', { status: 'applied' }]], 'kept as it is given');
+  await sync(conn);
+  const sent = since(conn, from).filter((m) => m.type !== 'state' || m.channels.stereo === 'sounding');
+  assert.deepEqual(sent.map((m) => [m.type, m.to]), [['state', undefined], ['result', OWNER.entry.keyId]], 'the state first, then one result');
+  assert.equal(plugin.stereo.calls.length, 1, 'run once');
+  const lines = plugin.app.debugLines.filter((line) => line.startsWith('commands from ashore: '));
+  assert.deepEqual(lines, ['commands from ashore: member 7\'s test over the relay: applied']);
+
+  await plugin.runtime.stop();
+  await conn.waitClosed();
+  const again = await startPlugin(t, { dir: plugin.dir, stand: plugin.stand, mock: plugin.mock, time: plugin.time });
+  const after = await socket(again, 2);
+  after.send({ type: 'command', ...item });
+  assert.deepEqual(await after.nextOf('result'), result('st1', OWNER, 'applied'), 'after a restart too');
+  assert.deepEqual(again.stereo.calls, [], 'and not run again');
+});
+
+test('a test from ashore is refused as aboard: with the stereo\'s word for why it cannot play; busy while another runs; and not_listening for a test of the phone, which has no session ashore', async (t) => {
+  const plugin = await startPlugin(t);
+  const conn = await socket(plugin);
+  const ask = async (id, channel, who = OWNER) => {
+    conn.send({ type: 'command', ...signed(who, ashore(plugin, { id, type: 'test', channel })) });
+    return conn.nextOf('result');
+  };
+  plugin.stereo.why = 'stereo_unreachable';
+  assert.deepEqual(await ask('w1', 'stereo'), result('w1', OWNER, 'refused', 'stereo_unreachable'));
+  plugin.stereo.why = null;
+  await plugin.open(CREW, { extension: true });
+  assert.deepEqual(await ask('w2', 'phone', CREW), result('w2', CREW, 'refused', 'not_listening'));
+  assert.deepEqual(plugin.stereo.calls, [], 'the stereo left alone');
+
+  conn.send({ type: 'command', ...signed(OWNER, ashore(plugin, { id: 'w3', type: 'test', channel: 'stereo' })) });
+  assert.deepEqual(await ask('w4', 'stereo', CREW), result('w4', CREW, 'refused', 'busy'), 'while the owner\'s runs');
+  for (let i = 0; i < 60; i++) {
+    if (i % 30 === 0) await keepAlive(conn);
+    plugin.second();
+  }
+  assert.deepEqual(await conn.nextOf('result'), result('w3', OWNER, 'refused', 'play_unconfirmed'), 'never confirmed: refused a minute on');
+  assert.deepEqual(kept(plugin).at(-1), ['w3', { status: 'refused', reason: 'play_unconfirmed' }], 'kept as it is given');
+});
+
+test('a boat check from ashore: applied, with what it found, to the phone that sent it alone; its copies, by either road, start no other check and get what it found, after a restart too; a new id checks again', async (t) => {
+  const checkTimers = new FakeClock();
+  const plugin = await startPlugin(t, { checkTimers });
+  const conn = await socket(plugin);
+  await look(conn, [CREW.entry.keyId]);
+  const from = conn.messages.length;
+  const item = signed(OWNER, ashore(plugin, { id: 'k1', type: 'check' }));
+  conn.send({ type: 'command', ...item });
+  conn.send({ type: 'command', ...item });
+  await sync(conn);
+  assert.equal(checkTimers.pending, 1, 'a check');
+  assert.deepEqual(since(conn, from), [], 'not answered yet');
+  plugin.app.emit('N2KAnalyzerOut', { pgn: 129029 });
+  checkTimers.advance(3000);
+  const check = { nmea2000: true, ...plugin.runtime.gx, signalkVersion: '2.37.0' };
+  const found = { ...result('k1', OWNER, 'applied'), check };
+  assert.deepEqual(await conn.nextOf('result'), found);
+  await sync(conn);
+  assert.equal(since(conn, from).length, 1, 'one answer, and nothing to another phone');
+
+  await throughSaillogger(plugin, [item]);
+  assert.deepEqual(await conn.nextOf('result'), found, 'its copy a minute on');
+  assert.equal(checkTimers.pending, 0, 'no other check');
+  conn.send({ type: 'command', ...signed(OWNER, ashore(plugin, { id: 'k2', type: 'check' })) });
+  await until(() => checkTimers.pending === 1, 'a check for the new id');
+  checkTimers.advance(3000);
+  assert.deepEqual(await conn.nextOf('result'), { ...result('k2', OWNER, 'applied'), check: { ...check, nmea2000: false } });
+
+  await plugin.runtime.stop();
+  await conn.waitClosed();
+  const again = await startPlugin(t, { dir: plugin.dir, stand: plugin.stand, mock: plugin.mock, time: plugin.time, checkTimers });
+  const after = await socket(again, 2);
+  after.send({ type: 'command', ...item });
+  assert.deepEqual(await after.nextOf('result'), found, 'after a restart too');
+  assert.equal(checkTimers.pending, 0, 'no other check');
+});
+
+test('a copy that comes while its command still runs is dropped, though it has expired since: the phone is told one thing', (t) => {
+  const { clock, time } = controlledClock();
+  const results = [];
+  const running = [];
+  const commands = new Commands({
+    dir: path.join(tmpdir(t), COMMANDS_DIR),
+    instanceId: 'installation-1',
+    phones: () => [OWNER.entry],
+    run: (command, who, reply) => Boolean(running.push(reply)),
+    clock,
+    onResult: (phone, r) => results.push(r),
+  });
+  const item = signed(OWNER, { id: 'p1', type: 'test', channel: 'stereo', installation: 'installation-1', expires: clock.wallNow() + 20 * 1000 });
+  commands.receive(item, 'over the relay');
+  time.advance(21 * 1000);
+  commands.receive(item, 'through Saillogger');
+  assert.equal(running.length, 1, 'run once');
+  assert.deepEqual(results, []);
+  running[0]({ type: 'result', id: 'p1', status: 'applied' });
+  assert.deepEqual(results, [{ type: 'result', id: 'p1', status: 'applied' }]);
 });
 
 test('a command from ashore is refused as expired, and runs nothing, while the boat\'s clock has no time to trust', (t) => {

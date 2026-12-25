@@ -47,12 +47,12 @@ While it is paired and Saillogger gives it a relay, the plugin keeps a connectio
 - It sends no state while its anchor watch has not checked the boat for 45 seconds.
 - While no phone or browser looks, the plugin sends only its answers to commands, and to the relay's checks that the connection is alive.
 
-From ashore, the Anchor Alarm App and the Saillogger app in a browser can drop, move and weigh the anchor, change the radius and the stereo's settings, and silence an alarm. Each command is sent both over the relay and through Saillogger, which passes it on in its answer to the plugin's next telemetry. The plugin runs each command once, whichever copy comes first, as it runs the same command aboard, and answers over the relay. It runs a command from ashore only when:
+From ashore, the plugin takes the same commands as aboard: the Anchor Alarm App and the Saillogger app in a browser can drop, move and weigh the anchor, change the radius and the stereo's settings, silence an alarm, test the stereo, and check whether Signal K gets NMEA 2000 data. A command comes over the relay, or through Saillogger, which passes it on in its answers to the plugin's telemetry, or both ways. The plugin runs each command once, whichever copy comes first, as it runs the same command aboard, and answers over the relay. It runs a command from ashore only when:
 
 - a key Saillogger lists for the boat (a phone's, or a browser's signed in to the Saillogger app) signed it, for this installation;
 - it has not expired, and expires at most 10 minutes ahead by the boat's clock.
 
-A stereo test and the boat check are only taken aboard. A copy the plugin refuses does not stand in the way of the other. The plugin keeps on disk, with the other data it keeps for the boat, its answers to the commands it ran recently.
+Only a test of the phone's own alarm needs the phone aboard, as it sounds over the boat's network. A copy the plugin refuses does not stand in the way of the other. The plugin keeps on disk, with the other data it keeps for the boat, its answers to the commands it ran recently.
 
 ## Anchor alarm on a Fusion stereo
 
