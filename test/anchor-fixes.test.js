@@ -24,6 +24,27 @@ const A = 'can0.receiver-a';
 const B = 'can0.receiver-b';
 const C = 'nmea0183.GP';
 const HERE = at(EQUATOR, 15);
+const THERE = at(EQUATOR, 80);
+
+/**
+ * The fixes behind Signal K's source priorities, as from 2.28: the input
+ * handler hears every receiver, then the subscription those not in `held`.
+ * second(...deltas): a second later, the deltas heard, the source sampled.
+ */
+function behindPriorities(options) {
+  const s = setup(options);
+  const held = new Set();
+  const second = (...deltas) => {
+    s.clock.advance(1000);
+    for (const delta of deltas) {
+      s.fixes.onDelta(delta);
+      if (!held.has(delta.updates[0].$source)) s.fixes.onPassed(delta);
+    }
+    const sample = s.fixes.takeSample();
+    return sample && sample.source;
+  };
+  return { ...s, held, second };
+}
 
 test('NMEA 2000 and GGA fixes qualify, with methods matched whatever their case and spacing', () => {
   for (const method of ['GNSS Fix', 'DGNSS fix', ' precise  GNSS ', 'RTK Fixed Integer', 'RTK float']) {
@@ -320,6 +341,105 @@ test('a sample is the newest usable fix since the last one', () => {
   assert.equal(geo.distance(sample.position, at(EQUATOR, 16)) < 0.001, true);
   assert.equal(sample.at, 1300, 'the last one had too few satellites');
   assert.equal(fixes.takeSample(), null, 'nothing new');
+});
+
+test('a receiver Signal K\'s source priorities hold back does not count, though heard first', () => {
+  const { fixes, held, second } = behindPriorities();
+  assert.equal(second(n2kFix(B, HERE)), B, 'nothing it prefers heard yet: let through');
+  held.add(B);
+  for (let s = 1; s <= 4; s++) assert.equal(second(n2kFix(B, HERE), n2kFix(A, THERE)), null, `${s} s: B no longer counts`);
+  for (let s = 5; s <= 10; s++) assert.equal(second(n2kFix(B, HERE), n2kFix(A, THERE)), A, `${s} s`);
+  assert.deepEqual(fixes.latestUsable().position, THERE);
+  assert.deepEqual(fixes.hereFix().position, THERE);
+});
+
+test('a receiver Signal K holds back takes over once it is let through, and hands back when the one preferred returns', () => {
+  const { held, second } = behindPriorities();
+  held.add(B);
+  assert.equal(second(n2kFix(A, HERE), n2kFix(B, THERE)), A);
+  for (let s = 1; s <= 15; s++) assert.equal(second(n2kFix(B, THERE)), null, `A silent for ${s} s, B not let through yet`);
+  held.delete(B);
+  assert.equal(second(n2kFix(B, THERE)), B);
+  held.add(B);
+  for (let s = 1; s <= 4; s++) assert.equal(second(n2kFix(A, HERE), n2kFix(B, THERE)), null, `A back for ${s} s`);
+  assert.equal(second(n2kFix(A, HERE), n2kFix(B, THERE)), A);
+});
+
+test('a preferred receiver that reports no method counts while Signal K holds back one that does', () => {
+  const { held, second } = behindPriorities();
+  held.add(A);
+  for (let s = 0; s <= 9; s++) assert.equal(second(positionOnly(C, THERE), n2kFix(A, HERE)), null, `${s} s`);
+  for (let s = 10; s <= 15; s++) assert.equal(second(positionOnly(C, THERE), n2kFix(A, HERE)), C, `${s} s: not kept waiting by the fixes held back`);
+});
+
+test('until Signal K passes a position on, every receiver counts', () => {
+  const { fixes, clock, held, second } = behindPriorities();
+  held.add(A).add(B);
+  for (let s = 1; s <= 6; s++) assert.equal(second(n2kFix(A, HERE), n2kFix(B, THERE)), A, `${s} s`);
+  clock.advance(1000);
+  fixes.onPassed({ updates: [{ $source: C, values: [{ path: 'navigation.speedOverGround', value: 0.1 }] }] });
+  assert.equal(second(n2kFix(A, HERE), n2kFix(B, THERE)), A, 'a reading is no position');
+});
+
+test('a corrected copy (.ccrp) let through counts as its receiver\'s, as Signal K\'s settings have it', () => {
+  const app = { config: { settings: { gnssSensors: [null, { sensorId: 'stern', $source: B }, { sensorId: 'bow', $source: A }] } } };
+  const { held, second } = behindPriorities({ app });
+  held.add(A).add(B);
+  assert.equal(second(positionOnly('bow.ccrp', HERE)), null, 'the copy itself is no receiver');
+  for (let s = 1; s <= 6; s++) assert.equal(second(n2kFix(B, THERE), n2kFix(A, HERE), positionOnly('bow.ccrp', HERE)), A, `${s} s`);
+});
+
+test('a receiver whose corrected copies come only after its GGA and RMC keeps counting: the method holds as heard', () => {
+  const app = { config: { settings: { gnssSensors: [{ sensorId: 'bow', $source: A }] } } };
+  const { fixes, clock, held } = behindPriorities({ app });
+  held.add(A);
+  for (let s = 1; s <= 30; s++) {
+    clock.advance(1000);
+    for (const heard of [ggaFix(A, HERE), positionOnly(A, HERE)]) fixes.onDelta(heard);
+    for (let copy = 0; copy < 2; copy++) fixes.onPassed(positionOnly('bow.ccrp', HERE));
+    assert.ok(fixes.takeSample(), `${s} s`);
+  }
+});
+
+test('a method in an update of its own counts for the positions after it', () => {
+  const { second } = behindPriorities();
+  const method = fixDelta(A, undefined, { method: 'GNSS Fix' });
+  for (let s = 1; s <= 30; s++) assert.equal(second(method, positionOnly(A, HERE)), A, `${s} s`);
+  for (let s = 1; s <= 10; s++) assert.equal(second(positionOnly(A, HERE)), A, `${s} s after the last method`);
+  assert.equal(second(positionOnly(A, HERE)), null);
+});
+
+test('a position let through from a source not known here holds no receiver back', () => {
+  for (const app of [{}, { config: { settings: { gnssSensors: [{ sensorId: 'bow', $source: A }] } } }]) {
+    const { held, second } = behindPriorities({ app });
+    held.add(A);
+    for (let s = 1; s <= 6; s++) assert.equal(second(n2kFix(A, HERE), positionOnly('mast.ccrp', HERE)), A, `${s} s`);
+  }
+});
+
+test('with a GPS source, only that receiver counts, whatever Signal K prefers, and no other takes over when it goes silent', () => {
+  const { fixes, held, second } = behindPriorities({ gpsSource: A });
+  assert.equal(second(n2kFix(B, THERE)), null, 'heard first');
+  assert.equal(fixes.latest(), null);
+  held.add(A);
+  for (let s = 1; s <= 6; s++) assert.equal(second(n2kFix(B, THERE), n2kFix(A, HERE)), A, `${s} s`);
+  for (let s = 1; s <= 70; s++) assert.equal(second(n2kFix(B, THERE)), null, `A silent for ${s} s`);
+  assert.equal(second(n2kFix(B, THERE), n2kFix(A, HERE)), A);
+});
+
+test('a GPS source is that receiver under its other names too: its address or its canonical name, or its corrected copy', () => {
+  const app = {
+    deltaCache: { canonicaliseSourceRef: (ref) => (ref === 'can0.3' ? A : ref) },
+    config: { settings: { gnssSensors: [{ sensorId: 'bow', $source: 'can0.3' }] } },
+  };
+  for (const gpsSource of ['can0.3', A, 'bow.ccrp']) {
+    for (const sent of ['can0.3', A]) {
+      const { second } = behindPriorities({ app, gpsSource });
+      assert.equal(second(n2kFix(B, THERE), n2kFix(sent, HERE)), A, `${gpsSource}, sent as ${sent}`);
+    }
+  }
+  const { second } = behindPriorities({ app, gpsSource: 'mast.ccrp' });
+  assert.equal(second(n2kFix(B, THERE), n2kFix(A, HERE)), null, 'a sensor Signal K does not have');
 });
 
 test('corrected sources (.ccrp), other vessels and empty deltas are skipped', () => {

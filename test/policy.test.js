@@ -94,7 +94,7 @@ test('a subscription paused, then active again', () => {
     now = next;
     p.telemetryResult(403, 0, false, now, MID);
   }
-  assert.deepEqual(probes, [5 * MIN, 15 * MIN, 60 * MIN, 60 * MIN]);
+  assert.deepEqual(probes, [5 * MIN, 5 * MIN, 5 * MIN, 5 * MIN]);
 
   now = p.nextTelemetryMs();
   p.telemetryResult(204, 0, false, now, MID);
@@ -248,15 +248,13 @@ test('with a cached configuration, a first fetch that fails is tried again after
 
 test('while the link is inactive the configuration is still fetched hourly, and its answer leaves the link as it is', () => {
   const p = started();
-  p.telemetryResult(403, 0, false, 10 * MIN, MID); // probes then at 15, 30, 90 minutes
-  p.telemetryResult(403, 0, false, 15 * MIN, MID);
-  p.telemetryResult(403, 0, false, 30 * MIN, MID);
+  p.telemetryResult(403, 0, false, 58 * MIN, MID); // the next probe at 63 minutes
   assert.equal(p.link, LinkState.INACTIVE);
   assert.equal(p.configDue(60 * MIN), true);
   p.configResult(200, 2, 60 * MIN, MID);
   assert.equal(p.link, LinkState.INACTIVE, 'only telemetry ends it');
-  assert.equal(p.telemetryDue(89 * MIN), false, 'the probe keeps its deadline');
-  assert.equal(p.telemetryDue(90 * MIN), true);
+  assert.equal(p.telemetryDue(62 * MIN), false, 'the probe keeps its deadline');
+  assert.equal(p.telemetryDue(63 * MIN), true);
   assert.equal(p.configDue(119 * MIN), false);
   assert.equal(p.configDue(120 * MIN), true);
 });
@@ -399,7 +397,7 @@ test('a change of the watch waits for a retry\'s deadline, at most 30 s away whi
   assert.equal(q.telemetryDue(30 * S), true);
 });
 
-test('while the watch\'s alarm sounds, a telemetry retry waits 30 s at most; then the backoff again; an inactive link\'s probes keep their times', () => {
+test('while the watch\'s alarm sounds, a telemetry retry waits 30 s at most; then the backoff again; a halt keeps its time', () => {
   const p = started();
   p.watchSeen(0, SOUNDING);
   let now = 0;
@@ -427,11 +425,44 @@ test('while the watch\'s alarm sounds, a telemetry retry waits 30 s at most; the
 
   const q = started();
   q.watchSeen(0, SOUNDING);
-  q.telemetryResult(403, 0, false, 0, MID);
-  assert.equal(q.nextTelemetryMs(), 5 * MIN, 'an inactive link\'s probe keeps its time');
+  q.telemetryResult(401, 0, false, 0, MID);
   assert.equal(q.watchSeen(1 * MIN, { key: 'w1 resounded', sounding: true }), true);
-  assert.equal(q.telemetryDue(1 * MIN), false, 'a change does not hurry it');
-  q.telemetryResult(401, 0, false, 5 * MIN, MID);
-  q.watchSeen(6 * MIN, null);
-  assert.equal(q.telemetryDue(6 * MIN), false, 'nor a halt');
+  assert.equal(q.telemetryDue(1 * MIN), false, 'the alarm does not hurry a halt');
+  assert.equal(q.watchSeen(2 * MIN, null), true);
+  assert.equal(q.telemetryDue(2 * MIN), false, 'nor does its end');
+});
+
+test('an inactive link is tried again every minute while a watch is on, every 30 s while its alarm sounds, then every 5 minutes again', () => {
+  const p = started();
+  p.telemetryResult(403, 5, false, 0, MID);
+  p.telemetryResult(403, 0, false, 5 * MIN, MID);
+  assert.equal(p.nextTelemetryMs(), 10 * MIN);
+  p.watchSeen(6 * MIN, ON);
+  p.telemetryResult(403, 0, false, 6 * MIN, MID);
+  assert.equal(p.nextTelemetryMs(), 7 * MIN);
+  p.watchSeen(6 * MIN + 10 * S, SOUNDING);
+  p.telemetryResult(403, 0, false, 6 * MIN + 10 * S, MID);
+  assert.equal(p.nextTelemetryMs(), 6 * MIN + 40 * S, 'its alarm sounding');
+  assert.equal(p.link, LinkState.INACTIVE);
+  p.watchSeen(6 * MIN + 20 * S, null);
+  p.telemetryResult(403, 0, false, 6 * MIN + 20 * S, MID);
+  assert.equal(p.nextTelemetryMs(), 11 * MIN + 20 * S, 'the watch over');
+});
+
+test('after a 403 a change of the watch is told at once; after no answer it waits for the retry', () => {
+  const p = started();
+  p.telemetryResult(403, 5, false, 0, MID);
+  let now = 0;
+  for (const [what, watch] of [['dropped', ON], ['an alarm raised', SOUNDING], ['silenced', { key: 'w1 silenced', sounding: false }], ['weighed', null]]) {
+    now += 10 * S;
+    p.watchSeen(now, watch);
+    assert.equal(p.telemetryDue(now), true, what);
+    p.telemetryResult(403, 0, false, now, MID);
+    assert.equal(p.telemetryDue(now + 9 * S), false, `${what}: then no sooner than before`);
+  }
+  p.watchSeen(now, ON);
+  p.telemetryResult(503, 0, false, now, MID); // the next in 30 s
+  p.watchSeen(now + 10 * S, SOUNDING);
+  assert.equal(p.telemetryDue(now + 29 * S), false);
+  assert.equal(p.telemetryDue(now + 30 * S), true);
 });

@@ -28,6 +28,7 @@ loopbackOnly();
 const ID = 'TESTCOLLECTOR1234X';
 const SERVER_TIME = 1765000000000;
 const A = 'can0.receiver-a';
+const STUCK = 'can0.receiver-stuck';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
 
 let sent = 0;
@@ -149,6 +150,48 @@ test('paired: the watch starts with the session, in a directory claimed for the 
   assert.equal(readTag(anchorDir(dir)), ownerTag(ID));
   assert.deepEqual(watch().statusSnapshot(), { armed: false, state: 'disarmed', faults: [] });
   assert.doesNotMatch(app.line.status, /anchor/i);
+});
+
+for (const [followed, options, heldBack] of [
+  ['the GPS source in the settings', { source: A }, []],
+  ['the one Signal K\'s source priorities prefer', {}, [STUCK]],
+]) {
+  test(`beside a stuck GPS heard first, the watch follows ${followed}, and raises the drag`, async (t) => {
+    const mock = await saillogger(t);
+    const dir = tmpdir(t);
+    writeLink(dir);
+    const { app, watch, time } = startPlugin(t, { mock, dir, options, app: new FakeApp({ dataDir: dir, perPath: true }) });
+    const second = (meters) => {
+      time.time.advance(1000);
+      app.pushDelta(n2kFix(STUCK, EQUATOR));
+      app.pushDelta(n2kFix(A, at(EQUATOR, meters)));
+      watch().tick();
+    };
+    second(0); // Signal K prefers none yet: both let through
+    for (const source of heldBack) app.heldBack.add(source);
+    for (let s = 0; s < 8; s++) second(0);
+    assert.equal(fromApp(watch(), DROP).status, 'applied');
+    for (let meters = 0; meters <= 90; meters += 2) second(meters);
+    assert.equal(watch().statusSnapshot().state, 'dragging');
+  });
+}
+
+test('anchor-only, the status line says the GPS source gives no position once the watch has none from it either', async (t) => {
+  const mock = await saillogger(t);
+  const dir = tmpdir(t);
+  writeLink(dir, { anchorOnly: true });
+  const { app, runtime, second, time } = startPlugin(t, { mock, dir, options: { source: A } });
+  await until(() => runtime.parts.policy.link === 'ok', 'Saillogger\'s answer');
+  const line = () => {
+    runtime._refreshStatus();
+    return app.line.status;
+  };
+  assert.match(line(), /not logging\. No GPS position from the GPS source in the settings, can0\.receiver-a\./);
+  app.heldBack.add(A); // Signal K prefers another GPS: the log hears nothing of this one, the watch does
+  second(EQUATOR);
+  assert.doesNotMatch(line(), /No GPS position/);
+  time.time.advance(4 * 60 * 1000);
+  assert.match(line(), /No GPS position/);
 });
 
 test('the input handler hands every delta on, the same object, unchanged, once, even when the watch throws', async (t) => {

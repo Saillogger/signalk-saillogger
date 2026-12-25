@@ -52,6 +52,7 @@ class FakeApp extends EventEmitter {
     this.heldSaves = null; // when an array, saves wait in it for the test to answer: { options, answer(err) }
     this.subscriptions = [];
     this.replay = []; // deltas handed to each new subscription, as Signal K's cache does
+    this.heldBack = new Set(); // sources whose positions Signal K's priorities hold back, as from 2.28: heard by the input handlers only
     this.subscriptionmanager = {
       subscribe: (command, unsubscribes, errorCallback, callback) => {
         const sub = { command, callback, active: true };
@@ -147,13 +148,20 @@ class FakeApp extends EventEmitter {
     };
     step(0, delta);
     if (!out) return null;
-    for (const handed of this._handed(out)) {
+    for (const handed of this._handed(this._preferred(out))) {
       for (const sub of this.subscriptions) {
         const asked = (p) => sub.command.subscribe.some((row) => row.path === p);
         if (sub.active && handed.updates.some((u) => (u.values || []).some((v) => asked(v.path)))) sub.callback(handed);
       }
     }
     return out;
+  }
+
+  /** `delta` after Signal K's source priorities. */
+  _preferred(delta) {
+    if (!this.heldBack.size) return delta;
+    const passes = (u) => (v) => v.path !== 'navigation.position' || !this.heldBack.has(u.$source);
+    return { ...delta, updates: delta.updates.map((u) => ({ ...u, values: (u.values || []).filter(passes(u)) })) };
   }
 
   /** `delta` as a subscription is handed it: whole, or with perPath each value of each update as a delta of its own. */

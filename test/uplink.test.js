@@ -243,7 +243,38 @@ test('while the link is inactive (403) the configuration is still fetched hourly
   assert.equal(configurations(), 3, 'hourly');
   assert.deepEqual(settings.applied, [7, 8, 8], 'the change applied while inactive');
   assert.equal(settings.current.sendAisTargets, false);
-  assert.equal(probes(), 1 + 4, 'the probes keep their own schedule: 5, 20, 80 and 140 minutes');
+  assert.equal(probes(), 1 + 30, 'the probes keep their own schedule: every 5 minutes');
+});
+
+test('samples and boat details refused (403) while the keepalive is taken: they are offered again after a while, not without end', async (t) => {
+  const { uplink, client, clock, time, journal, sample } = setup(t, (m, p, b) => {
+    if (p === '/metadata' || (p === '/telemetry' && b.samples.length > 0)) return { status: 403 };
+    return defaultScript(m, p, b);
+  });
+  journal.append(sample(1));
+  for (let minute = 0; minute < 30; minute++) {
+    await settle(uplink, clock);
+    time.advance(60 * 1000);
+  }
+  const posts = (what) => client.requests.filter(what).length;
+  assert.equal(posts((r) => r.path === '/metadata'), 6);
+  assert.equal(posts((r) => r.path === '/telemetry' && r.body.samples.length > 0), 6);
+  assert.equal(journal.count, 1, 'the sample stays');
+});
+
+test('while the boat\'s samples are refused (403), as in a seasonal pause, her AIS targets still go every 5 minutes', async (t) => {
+  const { uplink, client, clock, time, policy } = setup(t, (m, p, b) => (
+    p === '/telemetry' ? { status: 403 } : defaultScript(m, p, b)
+  ), { aisEntries: [{ mmsi: 1, target: { mmsi: 1 } }] });
+  const at = []; // the minutes at which AIS targets went
+  for (let minute = 0; minute < 30; minute++) {
+    const before = client.requests.length;
+    await settle(uplink, clock);
+    if (client.requests.slice(before).some((r) => r.path === '/ais')) at.push(minute);
+    time.advance(60 * 1000);
+  }
+  assert.equal(policy.link, LinkState.INACTIVE);
+  assert.deepEqual(at, [1, 6, 11, 16, 21, 26]);
 });
 
 test('a keepalive answered with the service\'s answer naming a newer configuration fetches it', async (t) => {
@@ -713,6 +744,27 @@ test('a change of the watch seen while a telemetry request is out sends another 
   during = () => policy.watchSeen(clock.monoNow(), { key: 'w1 silenced', sounding: false });
   await settle(uplink, clock);
   assert.equal(bodies(client).length, 6, 'nothing new while out: no other');
+});
+
+test('a 403 refuses the boat\'s samples, not her anchor watch: commands from ashore and a new configuration are taken from it too', async (t) => {
+  const items = [{ phone: 'p1', command: '{"id":"a"}', sig: 's1' }];
+  let version = 7;
+  const taken = [];
+  const { uplink, client, clock, time, policy } = setup(t, (m, p, b) => {
+    if (p === '/telemetry') return { status: 403, body: { configVersion: version, anchorAlarm: { commands: items } } };
+    return p === '/configuration' ? { status: 200, body: { ...CONFIG, configVersion: version } } : defaultScript(m, p, b);
+  }, { onCommands: (commands) => taken.push(commands) });
+  const fetched = () => paths(client).filter((p) => p === 'GET /configuration').length;
+  await settle(uplink, clock);
+  assert.deepEqual(taken, [items]);
+  assert.equal(fetched(), 1);
+
+  version = 8; // a lost phone removed from the boat, say
+  for (const minutes of [5, 10]) {
+    time.advance(5 * 60 * 1000);
+    await settle(uplink, clock);
+    assert.deepEqual([fetched(), policy.configVersion, policy.link], [2, 8, LinkState.INACTIVE], `after ${minutes} minutes`);
+  }
 });
 
 test('commands from ashore in a telemetry answer, at anchorAlarm.commands, go to onCommands in order, a keepalive\'s too; the answer\'s own commands, another queue, never', async (t) => {
