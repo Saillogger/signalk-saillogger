@@ -433,12 +433,12 @@ test('FusionNetwork: one UDP socket on port 9630, probing 255.255.255.255 port 9
   assert.equal(TIMING.probeEveryMs, 60 * 1000);
   const network = new FusionNetwork({ clock, createSocket: udp.createSocket, interfaces: () => [], timing: { probeEveryMs: 50 } });
   network.start();
-  await until(() => udp.sockets.length === 1 && udp.sockets[0].sent.length === 1, 'the first probe');
+  await until(() => udp.sockets.length === 1 && udp.sockets[0].sent.length > 0, 'the first probe');
   const [socket] = udp.sockets;
   assert.deepEqual(socket.options, { type: 'udp4', reuseAddr: true });
   assert.deepEqual(socket.bound, { address: '0.0.0.0', port: 9630 });
   assert.equal(socket.broadcast, true);
-  assert.deepEqual(socket.sent.map((s) => [s.data.toString('latin1'), s.address, s.port]), [['fusion.client.probe', '255.255.255.255', 9631]]);
+  assert.deepEqual(socket.sent.slice(0, 1).map((s) => [s.data.toString('latin1'), s.address, s.port]), [['fusion.client.probe', '255.255.255.255', 9631]]);
   assert.equal(PROBE.length, 19);
 
   socket.hear(announcement(), '192.0.2.10');

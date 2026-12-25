@@ -60,6 +60,8 @@ function dragging(plugin) {
  * been answered, the watch ticked since.
  */
 async function throughSaillogger(plugin, commands, { website } = {}) {
+  const { policy, clock } = plugin.runtime.parts;
+  await until(() => policy.nextTelemetryMs() > clock.monoNow(), 'the answer to the post before');
   let answered = false;
   plugin.mock.telemetry = () => {
     plugin.mock.telemetry = () => ({ status: 204 });

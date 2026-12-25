@@ -1177,8 +1177,9 @@ test('a plugin paired before the device key makes one at start, registers it by 
   assert.deepEqual(first.app.errors, []);
   await first.runtime.stop();
 
+  const posts = sent(mock, '/telemetry').length; // none, if it stopped before its first
   const second = await startPlugin(t, { mock, dir });
-  await until(() => sent(mock, '/telemetry').length > 1, 'the keepalive');
+  await until(() => sent(mock, '/telemetry').length > posts, 'the keepalive');
   assert.deepEqual(readLink(dir).device, saved.device, 'the same key');
   assert.equal(second.runtime.deviceKey.id, deviceKey.id);
   assert.equal(sent(mock, '/device-key').length, 1, 'registered once');
