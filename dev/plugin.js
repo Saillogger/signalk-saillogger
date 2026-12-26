@@ -26,6 +26,8 @@
  *                    her latest fix, so none before her first
  *   {"wind": {"speed": 6.2, "angle": -30}}        the apparent wind, in m/s
  *                    and in degrees off her bow, positive to starboard
+ *   {"depth": {"belowKeel": 4.74, "belowTransducer": 6.24}}
+ *                    the depth, in metres: either or both
  *   {"phones": [{"keyId", "key", "role", "member"}]}
  *                    her phones list, in place of the one before; a session
  *                    whose key it no longer has is closed
@@ -63,6 +65,7 @@ const NOWHERE = 'http://127.0.0.1:9/api/v2/collector'; // nothing answers there
 const GPS = 'dev.gps';
 const COMPASS = 'dev.compass';
 const WIND = 'dev.wind';
+const SOUNDER = 'dev.sounder';
 
 const log = (line) => process.stderr.write(`${line}\n`);
 
@@ -109,8 +112,8 @@ function take(runtime, app, message) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('a JSON object a line');
   const parts = runtime.parts;
   if (!parts) throw new Error('not paired');
-  const known = ['position', 'heading', 'headingMagnetic', 'wind', 'phones', 'checks'].filter((key) => key in message);
-  if (!known.length) throw new Error('position, heading, headingMagnetic, wind, phones or checks');
+  const known = ['position', 'heading', 'headingMagnetic', 'wind', 'depth', 'phones', 'checks'].filter((key) => key in message);
+  if (!known.length) throw new Error('position, heading, headingMagnetic, wind, depth, phones or checks');
   if ('position' in message) {
     const { lat, lon } = message.position || {};
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new Error('position: {"lat", "lon"}, in degrees');
@@ -138,6 +141,14 @@ function take(runtime, app, message) {
       { path: 'environment.wind.speedApparent', value: speed },
       { path: 'environment.wind.angleApparent', value: radians(angle) },
     ], WIND));
+  }
+  if ('depth' in message) {
+    const { belowKeel, belowTransducer } = message.depth || {};
+    const depths = Object.entries({ belowKeel, belowTransducer }).filter(([, value]) => value !== undefined);
+    if (!depths.length || !depths.every(([, value]) => Number.isFinite(value))) {
+      throw new Error('depth: {"belowKeel", "belowTransducer"}, either or both, in metres');
+    }
+    app.pushDelta(delta(app, depths.map(([name, value]) => ({ path: `environment.depth.${name}`, value })), SOUNDER));
   }
   if ('phones' in message) {
     if (!Array.isArray(message.phones)) throw new Error('phones: a list');
