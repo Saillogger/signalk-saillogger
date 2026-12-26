@@ -280,6 +280,19 @@ test('under a real file size limit, a cut-short write leaves the journal as it w
   assert.equal(open(dir).count, 0, 'nothing half-written on disk');
 });
 
+test('a write the disk refuses reads none of the journal back, and leaves it as it was', (t) => {
+  const dir = tmpdir(t);
+  const j = open(dir, { segmentBytes: 200 });
+  for (let i = 1; i <= 12; i++) j.append(sample(i));
+  const { bytes } = j;
+  cutShortSegmentWrites(t, 10);
+  const reads = t.mock.method(fs, 'readSync');
+  assert.throws(() => j.append(sample(13)), { code: 'EFBIG' });
+  assert.equal(reads.mock.callCount(), 0);
+  assert.deepEqual([j.count, j.bytes], [12, bytes]);
+  assert.deepEqual(open(dir).peek(60).samples.map((s) => s.t), Array.from({ length: 12 }, (_, i) => i + 1));
+});
+
 test('a batch the disk cuts short still leaves the journal within its size', (t) => {
   const dir = tmpdir(t);
   const line = Buffer.byteLength(`${JSON.stringify(sample(10))}\n`);
