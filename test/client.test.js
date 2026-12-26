@@ -239,6 +239,18 @@ test('a server that trickles bytes is given up on after the total deadline', asy
   assert.ok(Date.now() - started < 2000);
 });
 
+test('a connection that ends with no answer and no error is given up on after the total deadline', { timeout: 5000 }, async (t) => {
+  // On Node.js 14, one closed partway through an answer ends so; after a status 101, on any version.
+  const { url } = await serve(t, (req) => {
+    req.socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+  });
+  const c = client(url, { totalTimeoutMs: 200 });
+  t.after(() => c.close());
+  const answer = await c.get('/configuration');
+  assert.equal(answer.status, 0);
+  assert.equal(answer.error.code, 'ETIMEDOUT');
+});
+
 test('a kept-alive connection the server dropped is retried once on a new one', async (t) => {
   const perSocket = new Map();
   let requests = 0;
