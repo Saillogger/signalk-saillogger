@@ -6,10 +6,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const childProcess = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Runtime } = require('../lib/runtime');
+const { journalBudget } = require('../lib/session');
 const { keyIdOf } = require('../lib/pairing/device-key');
 const pluginFactory = require('../index');
 const { fakeServer } = require('./helpers/fake-server');
@@ -389,6 +391,57 @@ test('the journal out of reach and back while the plugin runs: the unsent backlo
   assert.deepEqual(lats(runtime.parts.journal.peek(60)), [48.1, 48.2, 48.3, 48.4, 48.5, 48.6]);
   const reopened = new Journal(path.join(dir, 'journal'), { fsync: false }).open();
   assert.deepEqual(lats(reopened.peek(60)), [48.1, 48.2, 48.3, 48.4, 48.5, 48.6], 'the backlog intact on disk, in order');
+});
+
+const MB = 1024 * 1024;
+
+/** The disk has `free()` bytes free. */
+const freeDisk = (t, free) => t.mock.method(fs, 'statfsSync', () => ({ bsize: 4096, bavail: Math.floor(free() / 4096) }));
+
+test('the journal may take a quarter of the free disk, its own bytes counted as free, and 256 MB at most', (t) => {
+  let free = 0;
+  freeDisk(t, () => free);
+  const budget = (freeMb, ownMb) => {
+    free = freeMb * MB;
+    return journalBudget('/data', ownMb * MB) / MB;
+  };
+  assert.equal(budget(560, 0), 140);
+  assert.equal(budget(420, 140), 140, 'the same once it is full');
+  assert.equal(budget(8000, 0), 256);
+  assert.equal(budget(0, 0), 1);
+});
+
+test('where Node.js cannot tell the free disk, before 18.15, df does; with neither, the journal may take 32 MB, or what it has', (t) => {
+  const dir = tmpdir(t);
+  const { statfsSync } = fs;
+  const told = journalBudget(dir, 0);
+  t.after(() => { fs.statfsSync = statfsSync; });
+  fs.statfsSync = undefined;
+  assert.ok(Math.abs(journalBudget(dir, 0) - told) < MB, 'this computer\'s df');
+  const df = t.mock.method(childProcess, 'execFileSync', () => Buffer.from( // as a Victron GX prints it
+    'Filesystem           1024-blocks    Used Available Capacity Mounted on\n/dev/mmcblk1p4            516040    106440    409600  21% /data\n'));
+  assert.equal(journalBudget('/data', 0), 100 * MB);
+  df.mock.mockImplementation(() => { throw Object.assign(new Error('spawnSync df ENOENT'), { code: 'ENOENT' }); });
+  assert.equal(journalBudget('/data', 0), 32 * MB);
+  assert.equal(journalBudget('/data', 40 * MB), 40 * MB);
+});
+
+test('a restart at sea with the journal nearly full drops none of the samples waiting', async (t) => {
+  const dir = tmpdir(t);
+  const journalDir = path.join(dir, 'journal');
+  const waiting = Array.from({ length: 1900 }, (_, i) => (
+    { t: Date.now() - (1900 - i) * 60 * 1000, position: { lat: 48.1, lon: -123.1 }, values: { pad: 'x'.repeat(950) } }));
+  new Journal(journalDir, { fsync: false }).open().appendMany(waiting);
+  const used = () => fs.readdirSync(journalDir).reduce((sum, name) => sum + fs.statSync(path.join(journalDir, name)).size, 0);
+  assert.ok(used() > 1.8 * MB && used() < 2 * MB, `${used()} bytes wait`);
+  // 8 MB free without the journal: it may take 2.
+  freeDisk(t, () => 8 * MB - used());
+  const { app, runtime } = await startRuntime(t, { dataDir: dir, routes: { 'POST /telemetry': { status: 503 } } });
+  app.push('navigation.position', { latitude: 48.2, longitude: -123.1 });
+  assert.ok(runtime.parts.sampler.tick());
+  const { count, evicted, onDisk } = runtime.parts.journal.stats();
+  assert.deepEqual({ count, evicted, onDisk }, { count: 1901, evicted: 0, onDisk: 1901 });
+  assert.equal(Math.round(runtime.parts.journal.disk.maxBytes / MB), 2);
 });
 
 const DISTRESS = nmea('CDDSC,12,2223334440,12,05,00,1301504030,1423,,,S,E');
