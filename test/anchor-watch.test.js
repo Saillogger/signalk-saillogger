@@ -75,6 +75,8 @@ const AWS = 'environment.wind.speedApparent';
 const AWA = 'environment.wind.angleApparent';
 const TWS = 'environment.wind.speedTrue';
 const TWD = 'environment.wind.directionTrue';
+const KEEL = 'environment.depth.belowKeel';
+const TRANSDUCER = 'environment.depth.belowTransducer';
 // NOAA's WMM2025 test values: a declination of 17.49° west here, at sea level, at 2027.5.
 const WEST = Object.freeze({ lat: -13, lon: -59 });
 const MID_2027 = Date.UTC(2027, 6, 2, 12);
@@ -1173,6 +1175,56 @@ test('the boat: the World Magnetic Model taken for the date of the GNSS time fro
   fix.updates[0].values.push({ path: 'navigation.datetime', value: new Date(MID_2027).toISOString() });
   w.onDelta(fix);
   assert.equal(w.state().boat.heading, 82.5, 'the GNSS time: mid-2027, 17.49° west');
+});
+
+test('the depth: below the keel and below the transducer, each from a reading at most a minute old; metres to 2 decimals', async (t) => {
+  const { w, send, time } = subscribed(t);
+  assert.equal(w.state().depth, undefined, 'no reading: no depth');
+  await send({ [TRANSDUCER]: 2.646 });
+  assert.deepEqual(w.state().depth, { belowTransducer: 2.65 }, 'a sounder that gives no depth below the keel');
+  assert.deepEqual(Object.keys(w.state()), ['type', 'anchor', 'channels', 'boat', 'depth', 'settings']);
+  await send({ [TRANSDUCER]: 2.64, [KEEL]: 1.1400000000000001 });
+  assert.deepEqual(w.state().depth, { belowKeel: 1.14, belowTransducer: 2.64 });
+  time.advance(30000);
+  await send({ [TRANSDUCER]: 2.7 });
+  time.advance(30000);
+  assert.deepEqual(w.state().depth, { belowKeel: 1.14, belowTransducer: 2.7 }, 'below the keel, a minute old');
+  time.advance(1);
+  assert.deepEqual(w.state().depth, { belowTransducer: 2.7 }, 'below the keel, over a minute old: left out');
+  await send({ [KEEL]: 1.2 });
+  time.advance(30000);
+  assert.deepEqual(w.state().depth, { belowKeel: 1.2 }, 'below the transducer, over a minute old: left out');
+  time.advance(30001);
+  assert.equal(w.state().depth, undefined, 'both over a minute old: no depth');
+});
+
+test('the depth: a keel in the mud is at 0, not left out, as the app would show the water below the transducer', async (t) => {
+  const { w, send } = subscribed(t);
+  await send({ [TRANSDUCER]: 1.4, [KEEL]: -0.1 });
+  assert.deepEqual(w.state().depth, { belowKeel: 0, belowTransducer: 1.4 });
+  await send({ [TRANSDUCER]: -0.1 });
+  assert.deepEqual(w.state().depth, { belowKeel: 0, belowTransducer: 0 }, 'nor any depth told below 0');
+});
+
+test('the depth: a sounder that finds no bottom, sending none or 999 m and more, leaves the last one until it is over a minute old', async (t) => {
+  const { w, send, time } = subscribed(t);
+  for (const none of [null, NaN, 999, 42949672.93]) {
+    await send({ [KEEL]: 1.5, [TRANSDUCER]: 3 });
+    time.advance(60000);
+    await send({ [KEEL]: none, [TRANSDUCER]: none });
+    assert.deepEqual(w.state().depth, { belowKeel: 1.5, belowTransducer: 3 }, `${none}, for a moment`);
+    time.advance(1);
+    assert.equal(w.state().depth, undefined, `${none}, for over a minute`);
+  }
+  await send({ [TRANSDUCER]: 998.99 });
+  assert.deepEqual(w.state().depth, { belowTransducer: 998.99 });
+});
+
+test('the depth: one replayed as the watch subscribes has no age, so it is not told', async (t) => {
+  const { w, send } = subscribed(t, { replay: [readingsDelta({ [KEEL]: 1.5 })] });
+  assert.equal(w.state().depth, undefined);
+  await send({ [KEEL]: 1.6 });
+  assert.deepEqual(w.state().depth, { belowKeel: 1.6 });
 });
 
 test('the wind: none without a reading; at rest, the apparent wind, coming from her heading turned by its angle; m/s to 1 decimal, degrees true under 360', async (t) => {
