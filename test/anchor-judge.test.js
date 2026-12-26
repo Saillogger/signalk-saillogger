@@ -108,15 +108,15 @@ test('ticks that stall 70 s: GPS lost at the next one, and the drag\'s dwell sta
   assert.deepEqual(brief(run(81, 90, 50)), [[90, 'raised', 'I2', 1]], 'the dwell counted from 80 s');
 });
 
-test('a median after a gap of 60 s in evidence starts the dwell again, before it counts', () => {
+test('a median 60 s after the last, in the tick that would have found the position lost: she is outside since the one before', () => {
   const { run, tick, judge } = setup({ radius: 30 });
-  run(1, 3, 50); // the median at 3 s: outside, L = 3 s
-  // A new receiver: two samples, then the ticks stall until a third makes a median 61 s after L.
+  run(1, 3, 50); // outside since the median at 3 s
+  // A new receiver: two samples, then the ticks stall until a third makes a median 60 s after the last.
   tick(4000, 50, { source: 'B' });
   tick(5000, 50, { source: 'B' });
-  assert.deepEqual(tick(63000, 50, { source: 'B' }), [], 'no loss: a median came, 60 s after the last');
-  assert.equal(judge.state(), 'holding');
-  assert.deepEqual(brief(run(64, 73, 50, { source: 'B' })), [[73, 'raised', 'I1', 1]], '10 s from the median at 63 s');
+  const events = tick(63000, 50, { source: 'B' }).map((e) => ({ s: 63, ...e }));
+  assert.deepEqual(brief(events), [[63, 'raised', 'I1', 1]]);
+  assert.equal(judge.state(), 'dragging', 'a drag, not a position lost');
 });
 
 test('a move or a new radius during the dwell starts it again; a move starts the furthest again, never acquiring', () => {

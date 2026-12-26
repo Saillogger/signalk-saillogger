@@ -74,12 +74,12 @@ function boat(dataDir) {
   });
 }
 
-async function startRuntime(t, { dataDir, routes } = {}) {
+async function startRuntime(t, { dataDir, routes, options = {} } = {}) {
   const mock = fakeServer({ ...ROUTES, ...routes });
   const url = await mock.listen();
   const dir = dataDir || tmpdir(t);
   const app = boat(dir);
-  const runtime = new Runtime(app, { uuid: ` ${ID} ` }, testRuntime({ env: { SAILLOGGER_API_URL: url } }));
+  const runtime = new Runtime(app, { uuid: ` ${ID} `, ...options }, testRuntime({ env: { SAILLOGGER_API_URL: url } }));
   assert.equal(runtime.start(), true);
   t.after(async () => {
     await runtime.stop();
@@ -172,6 +172,19 @@ test('chosen readings go under their own names, spaces and signs in them', async
   app.push(cabin, 294.2);
   app.push(battery, 13.3);
   assert.deepEqual(runtime.parts.sampler.tick().values, { [cabin]: 294.2, [battery]: 13.3 });
+});
+
+test('a GPS chosen by its address, whose fixes come under its CAN name or as Signal K\'s corrected copy, is logged', async (t) => {
+  for (const source of ['can0.receiver-a', 'bow.ccrp']) {
+    const { mock, app, runtime } = await startRuntime(t, { options: { source: 'can0.3' } });
+    await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
+    app.deltaCache.canonicaliseSourceRef = (ref) => (ref === 'can0.3' ? 'can0.receiver-a' : ref);
+    app.config = { settings: { gnssSensors: [{ sensorId: 'bow', $source: 'can0.3' }] } };
+    app.push('navigation.position', { latitude: 1, longitude: 1 }, { source: 'can0.receiver-b' });
+    assert.equal(runtime.parts.sampler.tick(), null, 'another GPS');
+    app.push('navigation.position', { latitude: 48.253, longitude: -123.104 }, { source });
+    assert.deepEqual(runtime.parts.sampler.tick().position, { lat: 48.253, lon: -123.104 }, source);
+  }
 });
 
 test('a GPS that gives the local time as UTC moves no sample', async (t) => {

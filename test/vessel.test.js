@@ -192,6 +192,31 @@ test('the GPS source option keeps every other position out', () => {
   assert.deepEqual(model.position(), { lat: 48.253, lon: -123.104 });
 });
 
+test('the GPS source option takes a GPS by any of its names in Signal K', () => {
+  const names = ['can0.3', 'can0.receiver-a', 'bow.ccrp'];
+  const receiver = (source) => (names.includes(source) ? 'can0.receiver-a' : source);
+  for (const gpsSource of names) {
+    for (const source of names) {
+      const { model, put } = setup({ gpsSource, receiver });
+      put('navigation.position', { latitude: 1, longitude: 1 }, { source: 'can0.receiver-b' });
+      assert.equal(model.position(), null);
+      put('navigation.position', HERE, { source });
+      assert.deepEqual(model.position(), { lat: 48.253, lon: -123.104 }, `${gpsSource}, sent as ${source}`);
+    }
+  }
+});
+
+test('a GNSS time counts from the GPS the position comes from, whichever of its names it comes under', () => {
+  const receiver = (source) => (source === 'bow.ccrp' ? 'can0.receiver-a' : source);
+  const { clock, put } = setup({ receiver });
+  const hour = 3600 * 1000;
+  put('navigation.position', HERE, { source: 'bow.ccrp' });
+  put('navigation.datetime', new Date(BASE + 2 * hour).toISOString(), { source: 'can0.receiver-b' });
+  assert.equal(clock.correction(), 0, 'another GPS');
+  put('navigation.datetime', new Date(BASE + hour).toISOString(), { source: 'can0.receiver-a' });
+  assert.equal(clock.correction(), hour);
+});
+
 test('a position of 0,0 or out of range is no position', () => {
   const { model, put } = setup();
   put('navigation.position', { latitude: 0, longitude: 0 });
@@ -291,6 +316,22 @@ test('Saillogger\'s time goes before a GNSS time: a receiver that gives the loca
   assert.deepEqual([clock.correction(), watch.correction()], [hours(3), hours(3)], 'Saillogger heard again');
   clock.noteServer(0);
   assert.equal(clock.correction(), hours(3), 'not a time');
+});
+
+test('a GNSS time counts only until the system clock is set', () => {
+  const { clock, time, put } = setup();
+  const watch = clock.withOwnGnss(); // the anchor watch's clock
+  const day = 24 * 3600 * 1000;
+  const now = new Date(BASE + day).toISOString();
+  put('navigation.position', HERE);
+  put('navigation.datetime', now);
+  watch.noteGnss(now);
+  time.system += 30 * 1000;
+  assert.deepEqual([clock.correction(), watch.correction()], [day, day], 'moved within a minute: not set');
+  time.system += day; // as by NTP, before the receiver gives its next time
+  assert.deepEqual([clock.correction(), watch.correction()], [0, 0]);
+  put('navigation.datetime', new Date(time.system + day).toISOString());
+  assert.deepEqual([clock.correction(), watch.correction()], [day, day], 'its next one counts');
 });
 
 test('a system clock off with no GNSS time is corrected by Saillogger\'s', () => {
