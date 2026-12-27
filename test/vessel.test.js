@@ -351,6 +351,17 @@ test('a replayed GNSS time is not taken for the time now', () => {
   assert.equal(clock.correction(), 0);
 });
 
+test('a configured on/off reading is sent as 1 or 0, a text not at all', () => {
+  const { model, put } = setup();
+  const [pump, lamp, mode] = ['electrical.switches.bilgePump.state', 'electrical.switches.anchorLight.state', 'electrical.chargers.shore.chargingMode'];
+  put('navigation.position', HERE);
+  put(pump, true);
+  put(lamp, false);
+  put(mode, 'bulk');
+  const { values } = buildSample({ t: BASE, window: model.takeWindow(), model, keys: [pump, lamp, mode] });
+  assert.deepEqual(values, { [pump]: 1, [lamp]: 0 });
+});
+
 test('the sample: SI units, the window\'s aggregates, the configured values, nothing absent invented', () => {
   const { model, put, time, clock } = setup();
   put('navigation.position', HERE);
