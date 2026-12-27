@@ -1,0 +1,79 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const geo = require('../lib/anchor/geo');
+
+const DEGREE_M = (geo.EARTH_RADIUS_M * Math.PI) / 180;
+const EQUATOR = { lat: 0, lon: -140 };
+const NORTH = { lat: 70, lon: 25 };
+const ANTIMERIDIAN = { lat: -17, lon: 179.9997 };
+
+function angleBetween(a, b) {
+  const d = Math.abs(geo.wrapAngle(a) - geo.wrapAngle(b));
+  return Math.min(d, 2 * Math.PI - d);
+}
+
+function near(actual, expected, tolerance, message) {
+  assert.ok(Math.abs(actual - expected) <= tolerance, `${message || ''} ${actual} is not within ${tolerance} of ${expected}`);
+}
+
+/** The initial bearing from `a` to `b`, to check where a point moved to. */
+function bearing(a, b) {
+  const rad = Math.PI / 180;
+  const dl = (b.lon - a.lon) * rad;
+  const y = Math.sin(dl) * Math.cos(b.lat * rad);
+  const x = Math.cos(a.lat * rad) * Math.sin(b.lat * rad) - Math.sin(a.lat * rad) * Math.cos(b.lat * rad) * Math.cos(dl);
+  return geo.wrapAngle(Math.atan2(y, x));
+}
+
+test('distances along the equator are the arc on a sphere of 6371.0088 km', () => {
+  near(geo.distance(EQUATOR, { lat: 0, lon: -139 }), DEGREE_M, 1e-6);
+  near(geo.distance(EQUATOR, { lat: 0, lon: -140 + 30 / DEGREE_M }), 30, 1e-6);
+  near(geo.distance(EQUATOR, { lat: 25 / DEGREE_M, lon: -140 }), 25, 1e-6);
+  assert.equal(geo.distance(EQUATOR, EQUATOR), 0);
+});
+
+test('a point moved along a heading is at the distance and bearing asked, at 70° N and across the antimeridian', () => {
+  for (const from of [EQUATOR, NORTH, ANTIMERIDIAN]) {
+    for (const heading of [0, 0.7854, 2, Math.PI, 4.5, 6]) {
+      for (const meters of [0.5, 30, 100]) {
+        const to = geo.offset(from, heading, meters, 0);
+        assert.ok(to.lon >= -180 && to.lon < 180);
+        near(geo.distance(from, to), meters, 0.01, `distance from ${from.lat},${from.lon}`);
+        if (meters > 1) near(angleBetween(bearing(from, to), heading), 0, 1e-3, 'bearing');
+      }
+    }
+  }
+  const across = geo.offset(ANTIMERIDIAN, Math.PI / 2, 100, 0);
+  assert.ok(across.lon < -179.99, 'wrapped to the western hemisphere');
+});
+
+test('the bow is ahead of the antenna along the heading, and to port of a starboard antenna', () => {
+  const east = geo.bowFrom(EQUATOR, Math.PI / 2, { fromBow: 10, fromCenter: 1 });
+  near((east.lon - EQUATOR.lon) * DEGREE_M, 10, 0.001, 'east');
+  near(east.lat * DEGREE_M, 1, 0.001, 'north, to port');
+  const north = geo.bowFrom(NORTH, 0, { fromBow: 9.5, fromCenter: -0.6 });
+  near(geo.distance(NORTH, north), Math.hypot(9.5, 0.6), 0.001);
+  near(bearing(NORTH, north), Math.atan2(0.6, 9.5), 1e-4, 'to starboard of a port antenna');
+});
+
+test('positions: 0,0 and out of range are none', () => {
+  assert.deepEqual(geo.position(0.5, -140), { lat: 0.5, lon: -140 });
+  assert.equal(geo.position(0, 0), null);
+  assert.equal(geo.position(91, 0), null);
+  assert.equal(geo.position(10, -181), null);
+  assert.equal(geo.position(NaN, 1), null);
+  assert.equal(geo.position('10', 1), null);
+  assert.deepEqual(geo.position(0, 1e-6), { lat: 0, lon: 1e-6 });
+});
+
+test('the median of three, and angles and longitudes wrapped', () => {
+  assert.equal(geo.median3(3, 1, 2), 2);
+  assert.equal(geo.median3(1, 1, 5), 1);
+  assert.equal(geo.median3(9, 4, 9), 9);
+  near(geo.wrapAngle(-0.5), 2 * Math.PI - 0.5, 1e-12);
+  near(geo.wrapAngle(7), 7 - 2 * Math.PI, 1e-12);
+  assert.equal(geo.wrapLongitude(181), -179);
+  assert.equal(geo.wrapLongitude(-180.5), 179.5);
+});

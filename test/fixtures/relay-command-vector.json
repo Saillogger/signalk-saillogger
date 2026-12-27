@@ -1,0 +1,14 @@
+{
+  "about": "A command from ashore as the plugin checks it: ES256 by the key, over \"saillogger-relay-command/1\", a zero byte and the command text's UTF-8 bytes; the signature r‖s, 64 bytes, in base64url. keyId is the key's RFC 7638 thumbprint. d is the private key, for tests only.",
+  "key": {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "XMdxGryl2m06fuFig510QNLqQb5bmSPzjNKBZtuigzc",
+    "y": "DuwIklvFqMxIDMCa6pS8QM2490b4VOk4Gzqqqpd2kxY"
+  },
+  "keyId": "P7esCUZyV_ITzUUaBBfkfrgxX49sP9wN-lWSoxlRZos",
+  "d": "vKx3gBsTLOxAy7zD-EsfqI44VFKDbT4PL1K_igzgJUI",
+  "command": "{\"id\":\"vector-1\",\"type\":\"drop\",\"radius\":30,\"position\":{\"lat\":0,\"lon\":-140},\"installation\":\"0123456789abcdef0123456789abcdef\",\"expires\":1798761600000,\"name\":\"Zoë’s phone\"}",
+  "signedBytesHex": "7361696c6c6f676765722d72656c61792d636f6d6d616e642f31007b226964223a22766563746f722d31222c2274797065223a2264726f70222c22726164697573223a33302c22706f736974696f6e223a7b226c6174223a302c226c6f6e223a2d3134307d2c22696e7374616c6c6174696f6e223a223031323334353637383961626364656630313233343536373839616263646566222c2265787069726573223a313739383736313630303030302c226e616d65223a225a6fc3abe28099732070686f6e65227d",
+  "sig": "IMhSwbJp2QOIep_WPVCTwLm-revNMbJY-931zxK5oKqX1zPiiXnFD89b8kWKE6DgsWBgTAIec3Bvl8rjSi94Rg"
+}
