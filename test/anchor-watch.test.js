@@ -365,6 +365,26 @@ test('two receivers each giving a fix every 6 s, 3 s apart: the first followed t
   assert.deepStrictEqual(w.judge.incidents(w.clock.monoNow()).map((i) => [i.kind, i.audible]), [['drag', true]]);
 });
 
+test('two receivers giving a fix every 20 s and every 30 s, followed in turn: one median a minute, and a drag raised at the second one outside', (t) => {
+  const { w, time, alarms } = newWatch(t);
+  const raised = [];
+  const medians = [];
+  /** A second on, at `s`: A's fix every 20 s from 0, B's every 30 s from 22, both `meters` from the anchor. */
+  const second = (s, meters) => {
+    time.advance(1000);
+    if (s % 20 === 0) w.onDelta(n2kFix(A, at(EQUATOR, meters)));
+    if (s % 30 === 22) w.onDelta(n2kFix(B, at(EQUATOR, meters)));
+    w.tick();
+    if (w.judge.tickMedian) medians.push(s);
+    while (raised.length < alarms.length) raised.push([s, alarms[raised.length].action, alarms[raised.length].incident.kind]);
+  };
+  for (let s = 0; s <= 100; s++) second(s, 10);
+  assert.deepEqual(w.execute({ id: 'c1', ...DROP }, WHO), APPLIED);
+  for (let s = 101; s <= 300; s++) second(s, 80);
+  assert.deepEqual(medians, [160, 220, 280], 'each 60 s after the last, or the drop: in the very tick that would find the position lost');
+  assert.deepEqual(raised, [[220, 'raised', 'drag']]);
+});
+
 test('refusals are kept and answered again, whatever changed since', (t) => {
   const { w } = newWatch(t);
   w.execute({ id: 'c1', ...DROP }, WHO);
@@ -1025,6 +1045,68 @@ test('a save that fails: commands applied all the same, the fault shown, the wat
   assert.deepEqual(w.execute({ id: 'c2', type: 'adjust', watchId: 'id1', revision: 1, radius: 60 }, WHO), APPLIED);
   assert.deepEqual(w.faults(), []);
   assert.equal(readState(dir).watch.radius, 60);
+});
+
+test('a save that fails is tried again every minute, with no change of the watch', (t) => {
+  const { w, dir, debug, seconds } = newWatch(t);
+  let tried = 0;
+  w.store.save = () => {
+    tried += 1;
+    throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+  };
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  seconds(59, at(EQUATOR, 10));
+  assert.equal(tried, 1);
+  seconds(61, at(EQUATOR, 10));
+  assert.equal(tried, 3);
+  assert.deepEqual(w.faults(), ['unsaved']);
+  delete w.store.save;
+  seconds(59, at(EQUATOR, 10));
+  assert.equal(fs.existsSync(stateFile(dir)), false);
+  seconds(1, at(EQUATOR, 10));
+  assert.deepEqual(w.faults(), []);
+  assert.equal(readState(dir).watch.radius, 30);
+  assert.deepEqual(debug.filter((line) => line.includes('saved')), [
+    'the anchor watch could not be saved (ENOSPC: no space left on device): kept in memory, lost if Signal K restarts',
+    'the anchor watch is saved again',
+  ]);
+  fs.rmSync(stateFile(dir));
+  seconds(120, at(EQUATOR, 10));
+  assert.equal(fs.existsSync(stateFile(dir)), false, 'saved: not written again');
+});
+
+test('a weigh whose save fails is saved as the watch stops: it is not back at the next start', (t) => {
+  const { w, dir } = newWatch(t);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  w.store.save = () => {
+    throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+  };
+  assert.deepEqual(w.execute({ id: 'c2', type: 'weigh', watchId: 'id1' }, WHO), APPLIED);
+  assert.equal(readState(dir).watch.watchId, 'id1');
+  delete w.store.save;
+  w.stop();
+  assert.equal(readState(dir).watch, null);
+});
+
+test('a state.json the disk does not give: the recovery shown, not armed, and the watch back at the next start', (t) => {
+  const first = newWatch(t);
+  first.w.execute({ id: 'c1', ...DROP }, WHO);
+  first.w.stop();
+  const { dir } = first;
+  const read = fs.readFileSync;
+  const disk = t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    if (file === stateFile(dir)) throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+    return read.call(fs, file, ...rest);
+  });
+  const { w, debug } = newWatch(t, { dir });
+  assert.deepEqual(w.statusSnapshot(), { armed: false, state: 'disarmed', faults: ['recovery_needed'] });
+  assert.ok(debug.includes('the anchor watch on disk cannot be read (EIO: i/o error, read): left as it is, not armed'), debug.join('\n'));
+  w.stop();
+  disk.mock.restore();
+  assert.deepEqual(fs.readdirSync(path.dirname(stateFile(dir))).filter((name) => name.startsWith('state.json')), ['state.json']);
+  const again = newWatch(t, { dir });
+  assert.equal(again.w.state().anchor.watchId, 'id1');
+  assert.deepEqual(again.w.faults(), []);
 });
 
 test('a state.json that cannot be read: set aside, the recovery shown, not armed, until a drop', (t) => {
