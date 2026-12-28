@@ -216,9 +216,9 @@ test('a line from a phone longer than 16 KiB ends its connection, as soon as tha
   await early.waitClosed();
 });
 
-test('a connection has 10 s to authenticate', async (t) => {
+test('a connection has 30 s to authenticate', async (t) => {
   const { wp } = await startPort(t, { timing: { authMs: 150 } });
-  assert.equal(DEFAULTS.authMs, 10 * 1000);
+  assert.equal(DEFAULTS.authMs, 30 * 1000);
   const silent = await connect(wp.port);
   const greeted = await connect(wp.port);
   greeted.send({ type: 'hello', protocols: [1] });
