@@ -485,3 +485,135 @@ test('a sample that arrived the loss time before its tick or more is not taken',
   const taken = tick(65000, 20, { arrived: 5001 }).map((e) => ({ s: 65, ...e }));
   assert.deepEqual(brief(taken), [[65, 'cleared', 'I1', 1]], 'just under: taken, a median with the two before it');
 });
+
+/**
+ * Seconds `fromS` to `toS` (inclusive) with the receivers in `places`, { id: (s) => metres east of the anchor, or null }: the events.
+ * A is the one followed. `moved(id, s)`: the second a receiver last moved in, by default this one.
+ */
+function heard(judge, fromS, toS, places, { moved = (id, s) => s } = {}) {
+  const events = [];
+  for (let s = fromS; s <= toS; s++) {
+    const fixes = Object.entries(places).filter(([, place]) => place(s) !== null)
+      .map(([source, place]) => ({ source, position: at(EQUATOR, place(s)), at: s * 1000, movedAt: moved(source, s) * 1000 }));
+    events.push(...judge.tick(s * 1000, fixes.find(({ source }) => source === 'A') || null, fixes).map((e) => ({ s, ...e })));
+  }
+  return events;
+}
+
+/** `meters` from second `from` to `to`, else none. */
+const during = (from, to, meters) => (s) => (s >= from && s <= to ? meters : null);
+
+test('once the receiver followed has made no median for 60 s another stands in, and the position is lost only 60 s after that one\'s last', () => {
+  const { judge } = setup({ radius: 30 });
+  const places = { A: during(1, 10, 20), B: during(1, 200, 22) };
+  assert.deepEqual(heard(judge, 1, 69, places), []);
+  assert.deepEqual([judge.standIn, Math.round(judge.distance())], [null, 20]);
+  assert.deepEqual(heard(judge, 70, 259, places), []);
+  assert.deepEqual([judge.standIn, judge.state(), Math.round(judge.distance())], ['B', 'holding', 22]);
+  assert.deepEqual(brief(heard(judge, 260, 260, places)), [[260, 'raised', 'I1', 1]]);
+  assert.deepEqual([judge.standIn, judge.state()], [null, 'position_lost']);
+  assert.deepEqual(brief(heard(judge, 261, 300, { B: during(290, 400, 22) })), [[292, 'cleared', 'I1', 1]]);
+});
+
+test('the stand-in judges by all it has heard: a drag it has had for 10 s is raised as it takes over, none before', () => {
+  for (const [outsideFrom, raisedAt] of [[1, 70], [40, 70], [65, 76], [100, 111]]) {
+    for (const before of [20, 50]) {
+      const { judge } = setup({ radius: 30 });
+      const places = { A: during(1, 10, 20), B: (s) => (s >= outsideFrom ? 50 : s < 20 ? before : 20) };
+      assert.deepEqual(brief(heard(judge, 1, 150, places)), [[raisedAt, 'raised', 'I1', 1]], `outside from ${outsideFrom} s, ${before} m at first`);
+    }
+  }
+});
+
+test('a stand-in with a fix every 20 s takes over with its last median, in time for the position not to be lost', () => {
+  const slow = (meters) => (s) => (s % 20 === 5 ? meters : null);
+  const quiet = setup({ radius: 30 });
+  assert.deepEqual(heard(quiet.judge, 1, 300, { A: during(1, 10, 20), B: slow(20) }), []);
+  const drag = setup({ radius: 30 });
+  assert.deepEqual(brief(heard(drag.judge, 1, 300, { A: during(1, 10, 20), B: slow(50) })), [[70, 'raised', 'I1', 1]], 'outside at 45 and 65 s');
+});
+
+test('the receiver followed counts again from its first median, and not before', () => {
+  const { judge } = setup({ radius: 30 });
+  const places = { A: (s) => (s <= 10 || s >= 100 ? 20 : null), B: () => 50 };
+  assert.deepEqual(brief(heard(judge, 1, 101, places)), [[70, 'raised', 'I1', 1]]);
+  assert.equal(judge.standIn, 'B');
+  assert.deepEqual(brief(heard(judge, 102, 200, places)), [[122, 'cleared', 'I1', 1]], 'inside from the median at 102 s');
+  assert.equal(judge.standIn, null);
+  assert.equal(judge.distance() < 21, true);
+});
+
+test('outside by the stand-in and then by the receiver followed: outside all along', () => {
+  const { judge } = setup({ radius: 30 });
+  const places = { A: (s) => (s <= 10 || s >= 97 ? (s <= 10 ? 20 : 50) : null), B: (s) => (s < 94 ? 20 : 50) };
+  assert.deepEqual(brief(heard(judge, 1, 150, places)), [[105, 'raised', 'I1', 1]], 'from B\'s median at 95 s, A\'s first at 99 s');
+});
+
+test('a drag clears only on 20 s of one receiver: they start again as another stands in, as it hands back, and as the one followed changes', () => {
+  const B = () => 20;
+  for (const [A, change, cleared] of [
+    [(s) => (s <= 13 ? 50 : s <= 20 ? 20 : null), null, 100], // inside from 15 s by A; B stands in at 80 s
+    [(s) => (s <= 20 ? 50 : s >= 88 ? 20 : null), null, 110], // A counts again at 90 s
+    [(s) => (s <= 20 ? 50 : null), 90, 110],
+  ]) {
+    const { judge } = setup({ radius: 30 });
+    const events = heard(judge, 1, 89, { A, B });
+    if (change) judge.switched();
+    assert.deepEqual(brief([...events, ...heard(judge, 90, 150, { A, B })]), [[13, 'raised', 'I1', 1], [cleared, 'cleared', 'I1', 1]]);
+  }
+});
+
+test('of several, the one that moved last stands in, kept while it works; one that has stood still for 10 minutes does not work', () => {
+  const { judge } = setup({ radius: 30 });
+  const places = { A: during(1, 10, 20), B: () => 21, C: during(1, 100, 22), D: () => 23 };
+  const moved = (id, s) => ({ B: Math.min(s, s > 80 ? 90 : 20), C: s - (s % 2), D: Math.min(s, 15) }[id] || s);
+  const until = (from, to) => [brief(heard(judge, from, to, places, { moved })), judge.standIn];
+  assert.deepEqual(until(1, 70), [[], 'C']);
+  assert.deepEqual(until(71, 81), [[], 'C'], 'B moved last, a second ago');
+  assert.deepEqual(until(82, 159), [[], 'C']);
+  assert.deepEqual(until(160, 689), [[], 'B'], 'C\'s last median 60 s ago');
+  assert.deepEqual(until(690, 748), [[], null], 'no movement from any since 90 s');
+  assert.deepEqual(until(749, 770), [[[749, 'raised', 'I1', 1]], null]);
+  assert.deepEqual(brief(heard(judge, 771, 771, places)), [[771, 'cleared', 'I1', 1]], 'moving again');
+});
+
+test('the stand-in stays from one watch to the next, its fixes from before a drop left out', () => {
+  const judge = new Judge({ newId: () => 'I1' });
+  const places = { A: during(1, 10, 20), B: () => 20 };
+  heard(judge, 1, 70, places);
+  assert.deepEqual([judge.standIn, judge.state(), judge.tickMedian], ['B', 'disarmed', null]);
+  judge.drop(70000, { anchor: EQUATOR, radius: 30 });
+  assert.deepEqual([heard(judge, 71, 72, places), judge.standIn, judge.state()], [[], 'B', 'acquiring']);
+  assert.deepEqual([heard(judge, 73, 73, places), judge.standIn, judge.state()], [[], 'B', 'holding']);
+  judge.weigh(74000);
+  assert.equal(judge.standIn, 'B');
+  heard(judge, 75, 77, { A: () => 20 });
+  assert.equal(judge.standIn, null);
+});
+
+test('as a watch begins or resumes, the receiver followed has 60 s to make a median before another stands in', () => {
+  for (const begin of ['drop', 'resume']) {
+    const judge = new Judge({ newId: () => 'I1' });
+    const places = { A: during(1, 10, 20), B: () => 20 };
+    heard(judge, 1, 65, places);
+    judge[begin](65000, { anchor: EQUATOR, radius: 30 });
+    assert.deepEqual([heard(judge, 66, 124, places), judge.standIn, judge.state()], [[], null, 'acquiring']);
+    assert.deepEqual([heard(judge, 125, 125, places), judge.standIn, judge.state()], [[], 'B', 'holding']);
+  }
+});
+
+test('a new watch, a change of the circle and a minute without a median start a stand-in\'s time outside again', () => {
+  for (const [change, every, raisedAt] of [
+    [(judge) => judge.adjust(65500, { radius: 45 }), 1, 76],
+    [(judge) => judge.drop(65500, { anchor: EQUATOR, radius: 45 }), 19, 133], // takes over at 126 s, outside since 114 s, its first median
+  ]) {
+    const places = { A: during(1, 10, 20), B: (s) => (s % every === 0 ? 50 : null) };
+    const { judge } = setup({ radius: 30 });
+    assert.deepEqual(heard(judge, 1, 65, places), []);
+    change(judge);
+    assert.deepEqual(brief(heard(judge, 66, 150, places)), [[raisedAt, 'raised', 'I1', 1]]);
+  }
+  const back = setup({ radius: 30 });
+  const gone = { A: during(1, 10, 20), B: (s) => (s <= 5 || s >= 100 ? 50 : null) };
+  assert.deepEqual(brief(heard(back.judge, 1, 150, gone)), [[70, 'raised', 'I1', 1], [102, 'cleared', 'I1', 1], [112, 'raised', 'I2', 1]]);
+});

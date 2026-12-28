@@ -20,7 +20,7 @@ const { fakeServer } = require('./helpers/fake-server');
 const { FakeApp, controlledClock, sleep, testRuntime, localGet } = require('./helpers/fakes');
 const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer } = require('./helpers/fusion');
 const { tmpdir } = require('./helpers/tmp');
-const { EQUATOR, at, n2kFix } = require('./helpers/anchor');
+const { EQUATOR, at, n2kFix, positionOnly } = require('./helpers/anchor');
 const { phone, connect, handshake } = require('./helpers/phone');
 
 loopbackOnly();
@@ -173,6 +173,48 @@ for (const [followed, options, heldBack] of [
     assert.equal(fromApp(watch(), DROP).status, 'applied');
     for (let meters = 0; meters <= 90; meters += 2) second(meters);
     assert.equal(watch().statusSnapshot().state, 'dragging');
+  });
+}
+
+const AIS = 'can0.ais';
+for (const [setting, options, { heldBack = [], every = 1 }] of [
+  ['no GPS source set', {}, {}],
+  ['the plotter as the GPS source', { source: A }, { every: 15 }],
+  ['Signal K holding the AIS\'s back', {}, { heldBack: [AIS] }],
+]) {
+  test(`the plotter switched off at anchor with ${setting}: the AIS's GPS stands in with no alarm, for a new drop too, and "GPS lost" is raised only once that is off as well`, async (t) => {
+    const mock = await saillogger(t);
+    const dir = tmpdir(t);
+    writeLink(dir);
+    const { app, watch, time } = startPlugin(t, { mock, dir, options, app: new FakeApp({ dataDir: dir, perPath: true }) });
+    for (const source of heldBack) app.heldBack.add(source);
+    const alarms = [];
+    watch().on('alarm', (a) => alarms.push([a.action, a.incident.kind]));
+    let s = 0;
+    const seconds = (n, { plotter = false, ais = false }) => {
+      for (let i = 0; i < n; i++) {
+        s += 1;
+        time.time.advance(1000);
+        if (plotter) app.pushDelta(n2kFix(A, at(EQUATOR, 10 + Math.sin(s))));
+        if (ais && s % every === 0) app.pushDelta(positionOnly(AIS, at(EQUATOR, 12 + Math.sin(s))));
+        watch().tick();
+      }
+      return watch().statusSnapshot().state;
+    };
+    const shown = () => watch().fixes.latestUsable().source;
+    seconds(30, { plotter: true, ais: true });
+    assert.equal(fromApp(watch(), DROP).status, 'applied');
+    for (let look = 0; look < 3; look++) {
+      assert.deepEqual([seconds(60, { plotter: true, ais: true }), shown()], ['holding', A]);
+      assert.deepEqual([seconds(120, { ais: true }), shown()], ['holding', AIS]);
+    }
+    assert.equal(fromApp(watch(), { type: 'weigh', watchId: watch().record.watchId }).status, 'applied');
+    assert.equal(fromApp(watch(), { type: 'drop', radius: 30 }).status, 'applied', 'here');
+    assert.deepEqual([seconds(90, { ais: true }), shown()], ['holding', AIS]);
+    assert.equal(seconds(59, {}), 'holding');
+    assert.deepEqual(alarms, []);
+    assert.equal(seconds(1, {}), 'position_lost');
+    assert.deepEqual(alarms, [['raised', 'position_lost']]);
   });
 }
 

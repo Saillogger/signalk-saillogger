@@ -9,7 +9,7 @@ const { SILENCE_MS } = require('../lib/anchor/judge');
 const { GNSS_CURRENT_MS } = require('../lib/clock');
 const { FakeApp, controlledClock, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
-const { SELF, EQUATOR, at, n2kFix, recordingStereo } = require('./helpers/anchor');
+const { SELF, EQUATOR, at, n2kFix, positionOnly, recordingStereo } = require('./helpers/anchor');
 
 const A = 'can0.receiver-a';
 const B = 'can0.receiver-b';
@@ -33,6 +33,7 @@ function newWatch(t, options = {}) {
   const w = new Watch({
     app: { selfContext: SELF, ...options.app },
     clock,
+    gpsSource: options.gpsSource,
     dir: path.join(dir, 'anchor-watch'),
     autoTick: false,
     newId: () => `${prefix}${++n}`,
@@ -383,6 +384,40 @@ test('two receivers giving a fix every 20 s and every 30 s, followed in turn: on
   for (let s = 101; s <= 300; s++) second(s, 80);
   assert.deepEqual(medians, [160, 220, 280], 'each 60 s after the last, or the drop: in the very tick that would find the position lost');
   assert.deepEqual(raised, [[220, 'raised', 'drag']]);
+});
+
+test('the GPS in use is logged as it changes: the one followed, another that stands in, and back', (t) => {
+  const { w, time, debug } = newWatch(t);
+  const seconds = (count, a) => {
+    for (let s = 0; s < count; s++) {
+      time.advance(1000);
+      if (a) w.onDelta(n2kFix(A, at(EQUATOR, 10 + Math.sin(s))));
+      w.onDelta(positionOnly(B, at(EQUATOR, 12 + Math.sin(s))));
+      w.tick();
+    }
+  };
+  seconds(60, true);
+  seconds(90, false);
+  seconds(10, true);
+  const using = 'anchor watch: using the GPS';
+  assert.deepEqual(debug.filter((line) => line.startsWith(using)), [`${using} ${A}`, `${using} ${B} instead of ${A}`, `${using} ${A} instead of ${B}`]);
+});
+
+test('a GPS that stands still for 10 minutes no longer stands in: the boat is not shown where it has her, nor an anchor dropped there, until it moves', (t) => {
+  const { w, time } = newWatch(t, { gpsSource: A });
+  const seconds = (count, meters) => {
+    for (let s = 0; s < count; s++) {
+      time.advance(1000);
+      w.onDelta(positionOnly(B, at(EQUATOR, meters)));
+      w.tick();
+    }
+    return [w.fixes.latestUsable(), w.fixes.hereFix()].map((fix) => fix && fix.source);
+  };
+  seconds(11, 10); // good from 10 s on
+  assert.deepEqual(seconds(600, 20), [B, B]);
+  assert.deepEqual(seconds(1, 20), [null, null]);
+  assert.deepEqual(w.execute({ id: 'c1', type: 'drop', radius: 30 }, WHO), refused('no_fix'));
+  assert.deepEqual(seconds(1, 21), [B, B]);
 });
 
 test('refusals are kept and answered again, whatever changed since', (t) => {
