@@ -56,9 +56,9 @@ test('anchor-only, the line says nothing of uploads, samples or the GPS', () => 
 
 test('without a position, the line names the GPS source in the settings, if there is one', () => {
   const session = { ...OK, positionAgoMs: null, anchor: { armed: true, state: 'position_lost', faults: [] } };
-  assert.match(line({ session }).status, /No GPS position: keeping.*Anchor watch: no position from the GPS\.$/);
+  assert.match(line({ session }).status, /No GPS position: keeping.*Anchor watch: no good fix from any GPS\.$/);
   assert.match(line({ session: { ...session, gpsSource: 'can0.3' } }).status,
-    /No GPS position from the GPS source in the settings, can0\.3: keeping.*Anchor watch: no position from the GPS source in the settings, can0\.3\.$/);
+    /No GPS position from the GPS source in the settings, can0\.3: keeping.*Anchor watch: no good fix from any GPS\.$/);
   const only = { ...OK, positionAgoMs: null, gpsSource: 'can0.3' };
   assert.deepEqual(line({ session: only, anchorOnly: true }), {
     status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. No GPS position from the GPS source in the settings, can0.3.',
@@ -172,7 +172,7 @@ test('the anchor watch: its state while armed, and its faults; the one that leav
   assert.deepEqual(line({ anchorOnly: true, session: anchor({ armed: true, state: 'holding' }) }),
     { status: 'Paired with Saillogger: Test Boat · anchor-only, not logging. Anchor watch: holding.' });
   assert.deepEqual(line({ session: anchor({ armed: true, state: 'position_lost', faults: ['unsaved'] }) }), {
-    status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: no position from the GPS. '
+    status: 'Paired with Saillogger: Test Boat · logging. Last upload just now. Anchor watch: no good fix from any GPS. '
       + 'The anchor watch cannot be saved to disk, so a restart of Signal K would lose it.',
   });
   assert.deepEqual(line({ session: anchor({ faults: ['recovery_needed'] }) }), {

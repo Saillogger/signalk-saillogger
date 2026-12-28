@@ -58,13 +58,15 @@ Only a test of the phone's own alarm needs the phone aboard, as it sounds over t
 
 With one GPS there is nothing to set. With several, the anchor alarm follows:
 
-- the **GPS source** in the plugin's configuration, if you entered one. No other GPS counts then, for the log or the anchor alarm, so enter one that stays on at anchor. If you set source priorities in Signal K too, put the same GPS first there;
-- without one, the GPS Signal K prefers, if you set source priorities for `navigation.position` there. The anchor alarm moves to another GPS only when Signal K does;
-- without either, the first GPS that gives a good fix, and another once that one has given none for 5 seconds.
+- the **GPS source** in the plugin's configuration, if you entered one. The log uses no other. If you set source priorities in Signal K too, put the same GPS first there;
+- without one, the GPS Signal K prefers, if you set source priorities for `navigation.position` there, and another when Signal K changes to it;
+- without either, the first GPS that gives a good fix, and another once that one has given none for 5 seconds. One that does not say how good its fix is, as the GPS of many AIS transponders, comes after those that do.
 
-If one of your GPSs can be wrong, such as an old plotter's that freezes, enter a good one as the GPS source. Source priorities alone still let the anchor alarm move to the wrong one while the good one is silent, and a position that stands still hides a drag.
+When the GPS it follows gives no good fix for a minute, such as once the plotter is switched off, the anchor alarm uses any other that works, even one Signal K holds back, until that GPS is back. The "GPS lost" alarm sounds only when none is left that works. A GPS whose position has stood still for 10 minutes does not stand in for another, as it may be stuck.
 
-When the GPS it follows gives no good fix for a minute, the "GPS lost" alarm sounds, even if another GPS works.
+If your GPS antennas are far apart, your boat seems to move when the anchor alarm changes to another, which can look like a drag. To avoid that, enter a GPS that stays on at anchor as the GPS source.
+
+If one of your GPSs can be wrong or freeze, as an old plotter's can, enter a good one as the GPS source too: a position that stands still hides a drag.
 
 ## Anchor alarm on a Fusion stereo
 
@@ -118,9 +120,9 @@ If you go back to version 5, it carries on with the same settings. Samples versi
 
 ## Troubleshooting
 
-- The status line in **Server › Plugin Config** says whether the plugin is paired and connected, how many samples are waiting, and what to do if Saillogger does not accept the Collector ID.
+- The status line in the plugin's configuration (**Apps & Plugins › Configuration** in Signal K, or **Server › Plugin Config** in older versions) says whether the plugin is paired and connected, how many samples are waiting, and what to do if Saillogger does not accept the Collector ID.
 - The pairing is kept in `link.json`, in the plugin's data directory, with the device key; only the plugin's own user can read it. If that file cannot be read, the status line says so, and the plugin sends nothing until it can be read; it stays paired. If the device key cannot be saved there, the status line says so too: the plugin logs as before, but the Anchor Alarm App cannot connect to it.
-- If the stereo does not sound the alarm, check that it has power and is on the same network as the Signal K server (see above). With debug logging on for `signalk-saillogger`, the Signal K server log names each stereo the plugin finds, with its address, says when one answers only on TCP or is found through its UPnP player, and when none has answered for about 3 minutes. It also logs each anchor alarm as it is raised, silenced, sounds again, clears or ends.
+- If the stereo does not sound the alarm, check that it has power and is on the same network as the Signal K server (see above). With debug logging on for `signalk-saillogger`, the Signal K server log names each stereo the plugin finds, with its address, says when one answers only on TCP or is found through its UPnP player, and when none has answered for about 3 minutes. It also logs each anchor alarm as it is raised, silenced, sounds again, clears or ends, and the GPS the anchor alarm uses each time that changes.
 - Alarm check in the Anchor Alarm App tells you whether Signal K gets NMEA 2000 data. A check listens for 3 seconds and sends nothing, and at most one check starts every 10 seconds.
 - `GET /plugins/signalk-saillogger/status` on the Signal K server returns the plugin's state in detail (never the full Collector ID).
 - For the full picture, enable debug logging for `signalk-saillogger` in the Signal K server log.

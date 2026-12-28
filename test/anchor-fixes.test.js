@@ -427,6 +427,62 @@ test('with a GPS source, only that receiver counts, whatever Signal K prefers, a
   assert.equal(second(n2kFix(B, THERE), n2kFix(A, HERE)), A);
 });
 
+test('the newest good fix of every receiver since the last look is told, whether it counts or not, for one to stand in', () => {
+  for (const options of [{}, { gpsSource: A }, { gpsSource: 'can0.none' }]) {
+    const { fixes, held, clock, second } = behindPriorities(options);
+    held.add(B);
+    const told = () => fixes.heard().map(({ source, position, at: when }) => [source, position, clock.now() - when]);
+    second(n2kFix(A, HERE), n2kFix(B, HERE), n2kFix(B, THERE), positionOnly(C, HERE));
+    assert.deepEqual(told(), [[A, HERE, 0], [B, THERE, 0]], 'C\'s quality is not known yet');
+    assert.deepEqual(told(), [], 'nothing new');
+    second(n2kFix(A, HERE, { hdop: 9 }), n2kFix(B, null));
+    assert.deepEqual(told(), []);
+    clock.advance(8000);
+    second(n2kFix(B, HERE), positionOnly(C, THERE));
+    assert.deepEqual(told(), [[B, HERE, 0], [C, THERE, 0]], 'C has sent positions for 10 s');
+  }
+});
+
+test('a good fix tells when its receiver last moved, 0.1 m or more: the last decimals of a stuck one changing are no movement', () => {
+  const { fixes, clock } = setup();
+  const movedAt = (place) => {
+    clock.advance(1000);
+    fixes.onDelta(n2kFix(A, place));
+    return fixes.heard()[0].movedAt;
+  };
+  const decimals = { lat: HERE.lat + 5e-7, lon: HERE.lon };
+  for (const place of [HERE, decimals, HERE, decimals]) assert.equal(movedAt(place), -Infinity, 'none seen yet');
+  const near = at(HERE, 0.2);
+  assert.equal(movedAt(near), clock.now());
+  const moved = clock.now();
+  for (const place of [near, near]) assert.equal(movedAt(place), moved);
+  fixes.onDelta(n2kFix(A, THERE, { hdop: 9 }));
+  assert.equal(movedAt(near), moved, 'a poor fix elsewhere does not count');
+});
+
+test('while another stands in, the boat is shown where that one has her; a drop here starts from the receiver followed, or else from there', () => {
+  const { fixes, clock, second } = behindPriorities({ gpsSource: A });
+  const shown = () => fixes.latestUsable().position;
+  const here = () => fixes.hereFix() && fixes.hereFix().position;
+  second(n2kFix(A, HERE), n2kFix(B, THERE));
+  clock.advance(5000);
+  assert.deepEqual([shown(), here()], [HERE, HERE]);
+  clock.advance(1);
+  assert.deepEqual([shown(), here()], [HERE, null], 'over 5 s old');
+  fixes.standIn = B;
+  assert.deepEqual([shown(), here()], [THERE, null], 'as old');
+  second(n2kFix(B, THERE));
+  assert.deepEqual([shown(), here()], [THERE, THERE]);
+  second(fixDelta(B, undefined, { method: 'no GPS' }));
+  assert.deepEqual([shown(), here()], [THERE, null], 'ruled out since');
+  second(n2kFix(A, HERE), n2kFix(B, THERE));
+  assert.deepEqual([shown(), here()], [THERE, HERE], 'back');
+  second(fixDelta(A, undefined, { method: 'no GPS' }));
+  assert.deepEqual([shown(), here()], [THERE, THERE]);
+  fixes.standIn = null;
+  assert.deepEqual([shown(), here()], [HERE, null]);
+});
+
 test('a GPS source is that receiver under its other names too: its address or its canonical name, or its corrected copy', () => {
   const app = {
     deltaCache: { canonicaliseSourceRef: (ref) => (ref === 'can0.3' ? A : ref) },
@@ -479,6 +535,11 @@ test('at most 16 receivers; the stalest is forgotten after 10 minutes, never the
   clock.advance(10 * 60 * 1000);
   fixes.maintain();
   assert.deepEqual([...fixes._sources.keys()], ['r00']);
+});
+
+test('the GPS source in the settings counts however many others were heard first', () => {
+  const { second } = behindPriorities({ gpsSource: A });
+  assert.equal(second(...Array.from({ length: 20 }, (_, i) => n2kFix(`r${i}`, THERE)), n2kFix(A, HERE)), A);
 });
 
 test('readings: replayed values have no age, null takes a value away, and a drop here at the bow needs a fresh heading, the boat one under a minute old', () => {

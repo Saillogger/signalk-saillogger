@@ -43,7 +43,8 @@ module.exports = function saillogger(app, runtimeOptions) {
           type: 'string',
           title: 'GPS source (optional)',
           description: 'The Signal K source of navigation.position for the log and the anchor alarm, for example "can0.3". '
-            + 'No other GPS is used then, even while this one is off. Leave empty with one GPS, or to follow the one Signal K prefers.',
+            + 'While it gives no position, nothing is logged, and the anchor alarm uses another GPS. '
+            + 'Leave empty with one GPS, or to follow the one Signal K prefers.',
         },
         unpair: { ...UNPAIR_OPTION },
       },
