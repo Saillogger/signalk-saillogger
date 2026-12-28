@@ -30,7 +30,7 @@ The plugin's status line in the Signal K admin says whether it is paired and wha
 
 The plugin answers the Anchor Alarm App on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the Anchor Alarm App finds it; where it cannot, its status line says so.
 
-While it is paired, the Anchor Alarm App opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the Anchor Alarm App which. Only the phones Saillogger lists for the boat can open a session.
+While it is paired, the Anchor Alarm App opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the Anchor Alarm App which. Only the phones Saillogger lists for the boat can open a session. A firewall on the device must let both ports in from the boat's network.
 
 While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it to the Anchor Alarm App when it connects, and to a phone or a browser that starts looking from ashore ([below](#live-view-ashore)), so that it can show where the boat has been. Unpairing or a restart forgets it.
 
