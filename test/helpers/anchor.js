@@ -6,6 +6,7 @@
  * antimeridian.
  */
 
+const { EventEmitter } = require('events');
 const geo = require('../../lib/anchor/geo');
 const { SELF_CONTEXT: SELF } = require('./fakes');
 
@@ -108,6 +109,33 @@ function recordingStereo() {
   };
 }
 
+/**
+ * An NMEA 2000 network for a watch: `app`, what Signal K's app has for it;
+ * take(), the alerts sent since the last take, ['alarm', n] while one
+ * sounds, ['text', n, text], and ['over', n]; and acknowledge(n), as a
+ * display on it does: `n` the alerts as they came, from 1.
+ */
+function n2kNetwork() {
+  const bus = new EventEmitter();
+  const sent = [];
+  const ids = []; // the alerts' own, as they came
+  bus.on('nmea2000JsonOut', ({ pgn, fields }) => {
+    const id = fields['Alert ID'];
+    if (!ids.includes(id)) ids.push(id);
+    const n = ids.indexOf(id) + 1;
+    if (pgn === 126985) sent.push(['text', n, fields['Alert Text Description']]);
+    else sent.push([fields['Alert State'] === 2 ? 'alarm' : 'over', n]);
+  });
+  return {
+    app: { on: bus.on.bind(bus), emit: bus.emit.bind(bus), isNmea2000OutAvailable: true },
+    take: () => sent.splice(0),
+    acknowledge: (n) => {
+      const fields = { 'Alert System': 201, 'Alert Sub-System': 201, 'Alert ID': ids[n - 1], 'Response Command': 'Acknowledge' };
+      bus.emit('N2KAnalyzerOut', { pgn: 126984, src: 9, dst: 255, prio: 2, fields });
+    },
+  };
+}
+
 /** A clock for the fixes and readings: { now(), advance(ms) }. */
 function manualClock(start = 1000) {
   const clock = { t: start };
@@ -118,4 +146,4 @@ function manualClock(start = 1000) {
   return clock;
 }
 
-module.exports = { SELF, EQUATOR, NORTH, ANTIMERIDIAN, at, fixDelta, n2kFix, ggaFix, positionOnly, recordingStereo, manualClock };
+module.exports = { SELF, EQUATOR, NORTH, ANTIMERIDIAN, at, fixDelta, n2kFix, ggaFix, positionOnly, recordingStereo, n2kNetwork, manualClock };

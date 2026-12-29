@@ -17,9 +17,10 @@ const MID_2027 = Date.UTC(2027, 6, 2, 12); // 2027.5
 /**
  * A context for plan(): real fixes and readings, the readings' World
  * Magnetic Model at the latest usable fix on 2027.5, as the watch has them,
- * a judge, a watch or none, and the stereo's word.
+ * a judge, a watch or none, and the stereo's word and the NMEA 2000
+ * displays'.
  */
-function context({ app = {}, settings = defaults(), watch = null, stereo = 'ready', testing = false } = {}) {
+function context({ app = {}, settings = defaults(), watch = null, stereo = 'ready', nmea2000 = 'ready', testing = false } = {}) {
   const clock = manualClock(100000);
   const fixes = new Fixes({ now: clock.now, app: { selfContext: SELF, ...app } });
   const readings = new Readings({
@@ -33,6 +34,7 @@ function context({ app = {}, settings = defaults(), watch = null, stereo = 'read
     clock, readings, fixes, judge, settings, watch, testing,
     get now() { return clock.now(); },
     stereo: () => stereo,
+    nmea2000: () => nmea2000,
   };
   ctx.put = (path, value) => readings.put(path, value);
   return ctx;
@@ -221,13 +223,28 @@ test('a silence: a list of the incidents named, each at the count seen', () => {
 test('settings: the stereo\'s on, volume or both, other members ignored', () => {
   const ctx = context();
   assert.deepEqual(plan({ type: 'settings', stereo: { on: false, volume: 20 } }, ctx),
-    { type: 'settings', settings: { stereo: { on: false, volume: 20 } }, changed: true });
+    { type: 'settings', settings: { ...defaults(), stereo: { on: false, volume: 20 } }, changed: true, stereoChanged: true });
   assert.deepEqual(plan({ type: 'settings', stereo: { volume: 14 }, nearEdge: { on: true } }, ctx),
-    { type: 'settings', settings: defaults(), changed: false });
+    { type: 'settings', settings: defaults(), changed: false, stereoChanged: false });
   assert.deepEqual(plan({ type: 'settings', stereo: { volume: 25 } }, ctx), { reason: 'out_of_range' });
   assert.deepEqual(plan({ type: 'settings', stereo: { volume: '18' } }, ctx), { reason: 'invalid' });
   assert.deepEqual(plan({ type: 'settings' }, ctx), { reason: 'invalid' });
   assert.deepEqual(plan({ type: 'settings', settings: { stereo: { on: false } } }, ctx), { reason: 'invalid' });
+});
+
+test('settings: the NMEA 2000 displays\' on, alone or with the stereo\'s: refused whole when either is', () => {
+  const ctx = context();
+  const settings = (command) => plan({ type: 'settings', ...command }, ctx);
+  const off = { on: false };
+  assert.deepEqual(settings({ nmea2000: off }), { type: 'settings', settings: { ...defaults(), nmea2000: off }, changed: true, stereoChanged: false });
+  assert.deepEqual(settings({ nmea2000: { on: true } }), { type: 'settings', settings: defaults(), changed: false, stereoChanged: false });
+  const both = { stereo: { on: true, volume: 20 }, nmea2000: off };
+  assert.deepEqual(settings(both), { type: 'settings', settings: both, changed: true, stereoChanged: true });
+  assert.deepEqual(settings({ stereo: null, nmea2000: off }).settings, { ...defaults(), nmea2000: off }, 'a null: not given');
+  assert.deepEqual(settings({ stereo: null, nmea2000: null }), { reason: 'invalid' });
+  assert.deepEqual(settings({ nmea2000: {} }), { reason: 'invalid' });
+  assert.deepEqual(settings({ stereo: { volume: 20 }, nmea2000: { on: 'no' } }), { reason: 'invalid' });
+  assert.deepEqual(settings({ stereo: { volume: 25 }, nmea2000: off }), { reason: 'out_of_range' });
 });
 
 test('a test: its channel; busy while an alarm sounds, of the stereo also while another runs or one is silenced; the stereo\'s word when it cannot play', () => {
@@ -249,6 +266,23 @@ test('a test: its channel; busy while an alarm sounds, of the stereo also while 
   ctx.judge.silence(ctx.now + 71000, [{ id: 'I1' }]);
   assert.deepEqual(plan({ type: 'test', channel: 'phone' }, ctx), { type: 'test', channel: 'phone' }, 'silenced, nothing sounds');
   assert.deepEqual(plan({ type: 'test', channel: 'stereo' }, ctx), { reason: 'busy' }, 'silenced: the stereo shows it');
+});
+
+test('a test of the NMEA 2000 displays: busy while an alarm sounds or is silenced, or while something goes out; their word when nothing can; whatever the stereo does', () => {
+  const ctx = context({ watch: WATCH });
+  const ask = (changes = {}) => plan({ type: 'test', channel: 'nmea2000' }, { ...ctx, ...changes });
+  const runs = { type: 'test', channel: 'nmea2000' };
+  assert.deepEqual(ask(), runs);
+  assert.deepEqual(ask({ testing: true, stereo: () => 'stereo_missing' }), runs, 'while the stereo is tested, or without one');
+  for (const word of ['off', 'nmea2000_missing']) {
+    assert.deepEqual(ask({ nmea2000: () => word }), { reason: word });
+    assert.deepEqual(plan({ type: 'test', channel: 'stereo' }, { ...ctx, nmea2000: () => word }), { type: 'test', channel: 'stereo' });
+  }
+  assert.deepEqual(ask({ nmea2000: () => 'sending' }), { reason: 'busy' }, 'another test of them runs');
+  soundingIn(ctx);
+  assert.deepEqual(ask(), { reason: 'busy' });
+  ctx.judge.silence(ctx.now + 71000, [{ id: 'I1' }]);
+  assert.deepEqual(ask(), { reason: 'busy' }, 'silenced');
 });
 
 test('anything else is unsupported', () => {

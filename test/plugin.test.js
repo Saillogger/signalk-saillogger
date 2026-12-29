@@ -14,6 +14,7 @@ const { Runtime } = require('../lib/runtime');
 const { journalBudget } = require('../lib/session');
 const { keyIdOf } = require('../lib/pairing/device-key');
 const pluginFactory = require('../index');
+const { Nmea2000Alarm } = require('../lib/anchor/nmea2000');
 const { fakeServer } = require('./helpers/fake-server');
 const { FakeApp, sleep, testRuntime } = require('./helpers/fakes');
 const { refuseSegmentWrites, denySegmentAccess } = require('./helpers/faults');
@@ -253,7 +254,7 @@ test('stopping lets go of everything', async (t) => {
   t.after(() => runtime.stop());
   runtime.start();
   await until(() => mock.requests.length >= 3, 'the first requests');
-  assert.deepEqual(app.eventNames().sort(), ['N2KAnalyzerOut', 'nmea0183'], 'beyond its subscriptions, only the DSC messages');
+  assert.deepEqual(app.eventNames().sort(), ['N2KAnalyzerOut', 'nmea0183', 'nmea2000OutAvailable'], 'beyond its subscriptions, only the DSC messages and the displays\'');
   await runtime.stop();
   assert.equal(app.activeSubscriptions.length, 0);
   const count = mock.requests.length;
@@ -261,8 +262,15 @@ test('stopping lets go of everything', async (t) => {
   app.emit('nmea0183', nmea('CDDSC,12,2223334440,12,05,00,1301504030,1423,,,S,E'));
   await sleep(100);
   assert.equal(mock.requests.length, count, 'neither the position nor the DSC call');
-  assert.deepEqual([app.listenerCount('nmea0183'), app.listenerCount('N2KAnalyzerOut')], [1, 1], 'the DSC listeners stay, passing nothing on');
+  assert.deepEqual([app.listenerCount('nmea0183'), app.listenerCount('N2KAnalyzerOut')], [1, 2], 'the listeners stay, passing nothing on');
   assertAuthorized(mock);
+});
+
+test('the plugin knows from when it is loaded, before it starts, that Signal K can send on NMEA 2000', (t) => {
+  const app = boat(tmpdir(t));
+  pluginFactory(app, testRuntime({ env: { SAILLOGGER_API_URL: 'http://127.0.0.1:9/api' } }));
+  app.emit('nmea2000OutAvailable');
+  assert.equal(new Nmea2000Alarm({ app }).connected, true);
 });
 
 test('the plugin: its schema keeps the option names and ends with Unpair, the Collector ID optional; a malformed one is shown', async (t) => {

@@ -41,7 +41,7 @@ async function until(predicate, what, ms = 4000) {
  * check's timers the test's: { app, runtime, stereo, checkTimers, mock,
  * watch(), second(position), open(who, options), advance(ms) }, mock the
  * fake Saillogger. Anything the plugin sends to NMEA 2000 is kept in
- * app.sent: nothing should be.
+ * app.sent: only an alarm or a test of the displays there should be.
  */
 async function startPlugin(t, { watchPort = {} } = {}) {
   const mock = fakeServer({
@@ -66,6 +66,7 @@ async function startPlugin(t, { watchPort = {} } = {}) {
   }));
   assert.equal(runtime.start(), true);
   t.after(() => runtime.stop());
+  app.emit('nmea2000OutAvailable'); // as Signal K does once it can send
   await until(() => runtime.parts.watchPort && runtime.parts.watchPort.port !== null &&
     runtime.parts.settings.current.anchorAlarm.phones.length === 2, 'the watch port, and her phones');
   const watch = () => runtime.parts.watch;
@@ -134,7 +135,8 @@ test('an app session: welcome with the seven commands, the check last, then the 
   assert.deepEqual(app.welcome, { type: 'welcome', member: '7', role: 'owner', commands: COMMANDS });
   const state = await app.next();
   assert.deepEqual(state, {
-    type: 'state', anchor: null, channels: { stereo: 'ready', phones: 0 }, boat: {}, settings: { stereo: { on: true, volume: 14 } },
+    type: 'state', anchor: null, channels: { stereo: 'ready', phones: 0, nmea2000: 'ready' }, boat: {},
+    settings: { stereo: { on: true, volume: 14 }, nmea2000: { on: true } },
   });
   assert.deepEqual(state, watch().state());
   const crew = await open(CREW);
@@ -183,7 +185,7 @@ test('the state again when it changes, looked at each tick, on every app session
   await both((state) => assert.deepEqual(state.boat, { position: EQUATOR, fixAge: 0 }));
   const ownerExtension = await open(OWNER, { extension: true });
   second();
-  await both((state) => assert.deepEqual(state.channels, { stereo: 'ready', phones: 1 }));
+  await both((state) => assert.deepEqual(state.channels, { stereo: 'ready', phones: 1, nmea2000: 'ready' }));
   const crewExtension = await open(CREW, { extension: true });
   second();
   await both((state) => assert.equal(state.channels.phones, 2));
@@ -449,7 +451,7 @@ test('an extension, after welcome: the latest alarm of each incident that sounds
   await sleep(150);
   assert.equal(watch().armed, true, 'not weighed');
   assert.equal(checkTimers.pending, 0, 'not checked');
-  assert.deepEqual(app.sent, []);
+  assert.ok(app.sent.every(({ pgn }) => pgn === 126983 || pgn === 126985), 'nothing sent to NMEA 2000 but the alarms');
   assert.ok(extension.lines.every((line) => line.type !== 'result'), 'not answered');
 
   watch().execute({ id: 'c2', type: 'weigh', watchId: watch().record.watchId });
@@ -502,6 +504,41 @@ test('a test of the stereo: answered once it confirms, on every open session tha
   assert.deepEqual(first.lines.at(-1), { type: 'refused', reason: 'replaced' });
   assert.ok(!first.lines.some((line) => line.id === 't1'), 'the session replaced: nothing');
   assert.deepEqual(await ask(again, { type: 'test', id: 't1', channel: 'stereo' }), { type: 'result', id: 't1', status: 'applied' }, 'the answer kept');
+});
+
+test('the NMEA 2000 displays from a phone: a test of them out at once; turned off, as every app session sees, no test; an alarm acknowledged on one silenced on every session, by it', async (t) => {
+  const plugin = await startPlugin(t);
+  const { app, open, second } = plugin;
+  const owner = await openApp(plugin, OWNER);
+  const crew = await openApp(plugin, CREW);
+  const extension = await open(OWNER, { extension: true });
+  assert.deepEqual(await ask(owner, { type: 'test', id: 'n1', channel: 'nmea2000' }), { type: 'result', id: 'n1', status: 'applied' });
+  const [sending, result] = owner.lines.slice(-2);
+  assert.deepEqual([sending.type, sending.channels.nmea2000, result.id], ['state', 'sending', 'n1']);
+  assert.deepEqual(await ask(crew, { type: 'test', id: 'n2', channel: 'nmea2000' }), { type: 'result', id: 'n2', status: 'refused', reason: 'busy' });
+  second();
+  assert.deepEqual(app.sent.splice(0).map(({ pgn, fields }) => [pgn, fields['Alert Text Description']]), [[126983, undefined], [126985, 'Anchor Alarm test']]);
+
+  assert.deepEqual(await ask(crew, { type: 'settings', id: 'n3', nmea2000: { on: false } }), { type: 'result', id: 'n3', status: 'applied' });
+  await until(() => owner.lines.at(-1).type === 'state' && !owner.lines.at(-1).settings.nmea2000.on, 'the state on the other session');
+  assert.deepEqual([owner.lines.at(-1).channels.nmea2000, owner.lines.at(-1).settings], ['off', { stereo: { on: true, volume: 14 }, nmea2000: { on: false } }]);
+  assert.deepEqual(await ask(owner, { type: 'test', id: 'n4', channel: 'nmea2000' }), { type: 'result', id: 'n4', status: 'refused', reason: 'off' });
+  assert.equal((await ask(owner, { type: 'settings', id: 'n5', nmea2000: { on: true } })).status, 'applied');
+
+  const drag = dragging(plugin);
+  const { fields } = app.sent.filter((m) => m.pgn === 126983 && m.fields['Alert State'] === 2).at(-1);
+  const answer = { ...fields, 'Response Command': 'Acknowledge' };
+  app.emit('N2KAnalyzerOut', { pgn: 126984, src: 9, dst: 255, prio: 2, fields: answer });
+  const silenced = {
+    type: 'alarm', action: 'silenced', incident: { id: drag.id, kind: 'drag', sounding: 1, silence: { left: 300, name: 'NMEA 2000' } }, range: 45, radius: 30,
+  };
+  for (const c of [owner, crew, extension]) {
+    await until(() => c.lines.some((line) => line.action === 'silenced'), 'the silence on every session');
+    assert.deepEqual(c.lines.find((line) => line.action === 'silenced'), silenced);
+  }
+  second(at(EQUATOR, 45));
+  await until(() => owner.lines.at(-1).type === 'state' && owner.lines.at(-1).anchor.silenced, 'the state');
+  assert.equal(owner.lines.at(-1).channels.nmea2000, 'ready');
 });
 
 test('a stop while a test of the stereo waits: no answer, only stopping', async (t) => {
