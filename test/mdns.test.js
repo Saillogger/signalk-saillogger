@@ -9,7 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const packet = require('../lib/local/dns-packet');
-const { MdnsResponder, instanceLabel, hostLabel } = require('../lib/local/mdns');
+const { MdnsResponder, instanceLabel, hostLabel, DEFAULTS } = require('../lib/local/mdns');
 const { FakeSocket, FakeClock, settle, errno, FIXTURES } = require('./helpers/mdns');
 
 const { TYPE } = packet;
@@ -53,11 +53,12 @@ const probeFor = (id) => query([{ name: INSTANCE, type: TYPE.ANY }], {
 
 /**
  * A responder on fakes, stopped when the test ends: { mdns, socket, clock,
- * lines, changes, setInterfaces }. `sockets` are handed out in turn.
+ * lines, changes, setInterfaces }. `sockets` are handed out in turn. It
+ * announces its records twice and no more, unless `repeats`.
  */
 function responder(t, {
   interfaces = [ETH0], vesselName = 'Test Boat', paired = false, watch = null, sockets = [new FakeSocket()], createSocket,
-  random = () => 0, platform = 'linux', timing,
+  random = () => 0, platform = 'linux', timing = {}, repeats = false,
 } = {}) {
   const clock = new FakeClock();
   const lines = [];
@@ -79,7 +80,7 @@ function responder(t, {
     clock,
     random,
     platform,
-    timing,
+    timing: repeats ? timing : { repeatIntervalMs: Infinity, ...timing },
     log: (line) => lines.push(line),
     onChange: () => changes.push(mdns.status.error),
   });
@@ -169,6 +170,42 @@ test('it announces its records twice, a second apart: PTR, SRV, TXT and the inte
   assert.deepEqual(second.message.answers.map(brief), [PTR, SRV, TXT(0), A()]);
   assert.deepEqual(await step(h, 10 * 1000), []);
   assert.ok(h.lines.includes('mDNS: eth0: announced Saillogger on Test Boat._saillogger._tcp.local at saillogger-0a1b2c3d.local'));
+});
+
+test('it announces its records again every 30 s, on every interface at once, until it stops', async (t) => {
+  assert.equal(DEFAULTS.repeatIntervalMs, 30 * 1000);
+  const h = responder(t, { repeats: true });
+  const answers = (sent) => sent.filter((s) => s.message.response).map((s) => [s.iface, ...s.message.answers.map(brief)]);
+  const all = (local, paired = 0) => [local.address, PTR, SRV, TXT(paired), A(local.address)];
+  await announce(h); // 2 s
+  assert.deepEqual(await step(h, 28 * 1000 - 1), []);
+  const [again] = await step(h, 1);
+  assert.deepEqual([again.address, again.port, again.message.flags], ['224.0.0.251', 5353, 0x8400]);
+  assert.deepEqual(answers([again]), [all(ETH0)]);
+
+  // wlan0 comes up, is found at the next look and announced there, and then together with eth0.
+  h.setInterfaces([ETH0, WLAN0]);
+  assert.deepEqual(answers(await step(h, 30 * 1000)), [all(ETH0)]);
+  assert.deepEqual(answers(await step(h, 2000)), [all(WLAN0), all(WLAN0)]);
+  assert.deepEqual(await step(h, 28 * 1000 - 1), []);
+  assert.deepEqual(answers(await step(h, 1)), [all(ETH0), all(WLAN0)]);
+
+  // Not where the names are being probed, as here on eth0, whose address changed.
+  h.mdns.setPairing({ paired: true });
+  await step(h, 2000);
+  const moved = { ...ETH0, address: '192.168.77.12' };
+  h.setInterfaces([moved, WLAN0]);
+  assert.deepEqual(answers(await step(h, 28 * 1000)), [all(WLAN0, 1)]);
+  await step(h, 2000);
+
+  // Nor what was sent there within the last second.
+  await step(h, 27.5 * 1000);
+  h.socket.deliver(ask(INSTANCE, TYPE.SRV), { address: PEER });
+  assert.deepEqual(answers(await step(h, 0)), [[moved.address, SRV]]);
+  assert.deepEqual(answers(await step(h, 500)), [all(moved, 1).filter((record) => record !== SRV), all(WLAN0, 1)]);
+
+  await h.mdns.stop();
+  assert.equal(h.clock.pending, 0);
 });
 
 test('each interface has its own A record, and each message goes out on its interface, one at a time', async (t) => {
