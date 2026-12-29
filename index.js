@@ -18,6 +18,7 @@
 'use strict';
 
 const { Runtime } = require('./lib/runtime');
+const { listen } = require('./lib/anchor/nmea2000');
 const { PLUGIN_ID, PLUGIN_NAME } = require('./lib/constants');
 const { COLLECTOR_ID_OPTION } = require('./lib/pairing/option-import');
 const { UNPAIR_OPTION } = require('./lib/pairing/unpair-option');
@@ -27,6 +28,7 @@ const { UNPAIR_OPTION } = require('./lib/pairing/unpair-option');
  * @param {object} runtimeOptions  for tests: what Runtime takes besides the options
  */
 module.exports = function saillogger(app, runtimeOptions) {
+  listen(app); // before Signal K opens its NMEA 2000 connections
   let runtime = null;
 
   const plugin = {

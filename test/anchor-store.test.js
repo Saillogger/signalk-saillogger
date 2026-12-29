@@ -19,7 +19,7 @@ const WATCH = {
 };
 
 function data(extra = {}) {
-  return { watch: WATCH, settings: { stereo: { on: false, volume: 20 } }, ...extra };
+  return { watch: WATCH, settings: { stereo: { on: false, volume: 20 }, nmea2000: { on: false } }, ...extra };
 }
 
 function write(store, value) {
@@ -38,6 +38,12 @@ test('saved whole, read back the same, only by its owner', (t) => {
   assert.equal(armedOnDisk(store.dir), true);
   store.save(data({ watch: null }));
   assert.equal(armedOnDisk(store.dir), false);
+});
+
+test('a file saved by 6.0, before the NMEA 2000 displays: its watch and the stereo\'s settings kept, the displays on', (t) => {
+  const store = new StateStore(tmpdir(t));
+  write(store, { v: 1, watch: WATCH, settings: { stereo: { on: false, volume: 20 } } });
+  assert.deepEqual(store.load(), data({ settings: { stereo: { on: false, volume: 20 }, nmea2000: { on: true } } }));
 });
 
 test('a file that cannot be used, or from a newer version, throws, and is set aside', (t) => {

@@ -9,13 +9,14 @@ const { SILENCE_MS } = require('../lib/anchor/judge');
 const { GNSS_CURRENT_MS } = require('../lib/clock');
 const { FakeApp, controlledClock, BASE } = require('./helpers/fakes');
 const { tmpdir } = require('./helpers/tmp');
-const { SELF, EQUATOR, at, n2kFix, positionOnly, recordingStereo } = require('./helpers/anchor');
+const { SELF, EQUATOR, at, n2kFix, positionOnly, recordingStereo, n2kNetwork } = require('./helpers/anchor');
 
 const A = 'can0.receiver-a';
 const B = 'can0.receiver-b';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
 const WHO = { member: 'M', name: 'P' };
 const STEREO = { on: true, volume: 14 };
+const NMEA2000 = { on: true };
 const APPLIED = { status: 'applied' };
 const refused = (reason) => ({ status: 'refused', reason });
 
@@ -223,16 +224,17 @@ test('a drop, a drag raised and silenced, then a weigh: the answers, the state a
       reason: 'weighed', member: 'N', name: 'Q', range: 45, radius: 30,
     },
   ]);
-  assert.deepEqual(readState(dir), { v: 1, watch: null, settings: { stereo: STEREO } });
+  assert.deepEqual(readState(dir), { v: 1, watch: null, settings: { stereo: STEREO, nmea2000: NMEA2000 } });
   assert.deepEqual(w.execute({ id: 'c4', type: 'weigh', watchId: 'id1' }), APPLIED, 'a weigh with nothing to weigh');
 });
 
 test('the state: exactly its members; with no watch, the anchor null and the boat empty', (t) => {
   const { w } = newWatch(t);
   assert.deepEqual(w.state(), {
-    type: 'state', anchor: null, channels: { stereo: 'stereo_missing', phones: 0 }, boat: {}, settings: { stereo: STEREO },
+    type: 'state', anchor: null, channels: { stereo: 'stereo_missing', phones: 0, nmea2000: 'nmea2000_missing' }, boat: {},
+    settings: { stereo: STEREO, nmea2000: NMEA2000 },
   });
-  assert.deepEqual(w.state({ phones: 2 }).channels, { stereo: 'stereo_missing', phones: 2 });
+  assert.deepEqual(w.state({ phones: 2 }).channels, { stereo: 'stereo_missing', phones: 2, nmea2000: 'nmea2000_missing' });
 });
 
 test('the anchor block: range only with a median, maxRange the furthest since the anchor last moved, metres to 1 decimal', (t) => {
@@ -671,19 +673,20 @@ test('the stereo\'s word in the state: off as the settings have it; a watch with
 test('the stereo in the state: stereoAge, whole seconds since it was last heard, and stereoProof, its last confirmed play at her settings; each only when known', (t) => {
   const stereo = recordingStereo();
   const { w } = newWatch(t, { stereo });
-  assert.deepEqual(w.state().channels, { stereo: 'ready', phones: 0 });
+  const known = { stereo: 'ready', phones: 0, nmea2000: 'nmea2000_missing' };
+  assert.deepEqual(w.state().channels, known);
   stereo.ago = 4999;
   stereo.proven = { kind: 'test', ago: 125400 };
-  assert.deepEqual(w.state().channels, { stereo: 'ready', phones: 0, stereoAge: 4, stereoProof: { kind: 'test', age: 125 } });
+  assert.deepEqual(w.state().channels, { ...known, stereoAge: 4, stereoProof: { kind: 'test', age: 125 } });
   stereo.ago = -20; // a clock a hair behind: never below 0
   stereo.proven = { kind: 'alarm', ago: 0 };
-  assert.deepEqual(w.state().channels, { stereo: 'ready', phones: 0, stereoAge: 0, stereoProof: { kind: 'alarm', age: 0 } });
+  assert.deepEqual(w.state().channels, { ...known, stereoAge: 0, stereoProof: { kind: 'alarm', age: 0 } });
   stereo.ago = null;
   stereo.proven = null;
-  assert.deepEqual(w.state().channels, { stereo: 'ready', phones: 0 });
+  assert.deepEqual(w.state().channels, known);
   const failing = { ...recordingStereo(), heardAgo() { throw new Error('no stereo'); } };
-  assert.deepEqual(newWatch(t, { stereo: failing }).w.state().channels, { stereo: 'ready', phones: 0 }, 'one that fails: none');
-  assert.deepEqual(newWatch(t).w.state().channels, { stereo: 'stereo_missing', phones: 0 }, 'a watch without one');
+  assert.deepEqual(newWatch(t, { stereo: failing }).w.state().channels, known, 'one that fails: none');
+  assert.deepEqual(newWatch(t).w.state().channels, { ...known, stereo: 'stereo_missing' }, 'a watch without one');
 });
 
 test('the stereo\'s proof: a test it confirms, at her settings; an alarm, each time the stereo\'s word turns sounding while it sounds', (t) => {
@@ -1066,6 +1069,206 @@ test('a stop while a test of the stereo waits: never answered, and the stereo pu
   assert.deepEqual(answers, []);
 });
 
+test('the NMEA 2000 displays: a drag out every second while it sounds; silenced on a phone, over; its silence over, a new alert; weighed, over', (t) => {
+  const bus = n2kNetwork();
+  const { w, second, seconds, until, alarms } = newWatch(t, { app: bus.app });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('holding', at(EQUATOR, 20));
+  assert.deepEqual([bus.take(), w.state().channels.nmea2000], [[], 'ready'], 'nothing while nothing sounds');
+  until('dragging', at(EQUATOR, 45));
+  const sounds = (id, text) => [['alarm', id], ['text', id, text]];
+  assert.deepEqual([bus.take(), w.state().channels.nmea2000], [sounds(1, 'Anchor dragging'), 'sending'], 'as it is raised');
+  for (let i = 0; i < 3; i++) {
+    second(at(EQUATOR, 45));
+    assert.deepEqual(bus.take(), sounds(1, 'Anchor dragging'), 'every second');
+  }
+  w.execute({ id: 's1', type: 'silence', incidents: [{ id: alarms[0].incident.id, sounding: 1 }] }, WHO);
+  assert.equal(w.state().channels.nmea2000, 'ready');
+  seconds(7, at(EQUATOR, 45));
+  assert.deepEqual(bus.take(), new Array(5).fill(['over', 1]), 'over, for 5 seconds, then nothing');
+  seconds(292, at(EQUATOR, 45));
+  assert.deepEqual(bus.take(), []);
+  second(at(EQUATOR, 45));
+  assert.deepEqual(alarms.map((a) => a.action), ['raised', 'silenced', 'resounded']);
+  assert.deepEqual([bus.take(), w.state().channels.nmea2000], [sounds(2, 'Anchor dragging'), 'sending'], 'a new alert, for the displays to beep again');
+  w.execute({ id: 'c2', type: 'weigh', watchId: 'id1' }, WHO);
+  second();
+  assert.deepEqual([bus.take(), w.state().channels.nmea2000], [[['over', 2]], 'ready']);
+});
+
+test('the NMEA 2000 displays: each alarm that sounds is an alert of its own, the gravest first; a judgement that fails does not stop them', (t) => {
+  const bus = n2kNetwork();
+  const stereo = recordingStereo();
+  const { w, second, seconds, until, alarms } = newWatch(t, { app: bus.app, stereo });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('holding', at(EQUATOR, 10));
+  stereo.why = 'stereo_unreachable';
+  second(at(EQUATOR, 10));
+  seconds(60);
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual(alarms.filter((a) => a.action === 'raised').map((a) => a.incident.kind), ['stereo_unreachable', 'position_lost', 'drag']);
+  bus.take();
+  second(at(EQUATOR, 45));
+  const all = [['alarm', 3], ['text', 3, 'Anchor dragging'], ['alarm', 2], ['text', 2, 'GPS lost'], ['alarm', 1], ['text', 1, 'Stereo lost']];
+  assert.deepEqual(bus.take(), all);
+  w.judge.tick = () => {
+    throw new Error('stuck');
+  };
+  second();
+  assert.deepEqual(bus.take(), all);
+});
+
+test('a drag back while its alarm still sounds: a new alert on the NMEA 2000 displays, as on the phones', (t) => {
+  const bus = n2kNetwork();
+  const { w, second, until, alarms } = newWatch(t, { app: bus.app });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  until('holding', at(EQUATOR, 10));
+  bus.take();
+  second(at(EQUATOR, 10));
+  assert.deepEqual(bus.take(), [['alarm', 1], ['text', 1, 'Anchor dragging']], 'back inside: it sounds on');
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual(alarms.map((a) => a.action), ['raised', 'cleared', 'resounded']);
+  assert.deepEqual(bus.take().slice(-3), [['alarm', 2], ['text', 2, 'Anchor dragging'], ['over', 1]]);
+});
+
+test('an alarm acknowledged on an NMEA 2000 display: every incident sounding silenced, by it, as a phone does, and the watch stays on', (t) => {
+  const bus = n2kNetwork();
+  const stereo = recordingStereo();
+  const { w, second, seconds, until, alarms, debug, time } = newWatch(t, { app: bus.app, stereo });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  seconds(61);
+  assert.deepEqual(w.state().anchor.incidents.map((i) => i.kind), ['drag', 'position_lost']);
+  const told = alarms.length;
+  const end = time.system + SILENCE_MS;
+  bus.acknowledge(2);
+  const silence = { left: 300, name: 'NMEA 2000' };
+  assert.deepEqual(alarms.slice(told).map((a) => [a.action, a.incident.kind, a.incident.silence]), [['silenced', 'drag', silence], ['silenced', 'position_lost', silence]]);
+  assert.deepEqual(w.state().anchor.incidents.map((i) => i.silence), [silence, silence]);
+  assert.deepEqual(stereo.calls.at(-1), ['quiet', STEREO, end], 'the stereo quiet too');
+  assert.equal(w.armed, true);
+  assert.ok(debug.includes('anchor watch: drag alarm silenced, sounding 1, from an NMEA 2000 display'), debug.join('\n'));
+  bus.take();
+  second();
+  assert.deepEqual(bus.take(), [['over', 1], ['over', 2]]);
+  bus.acknowledge(1);
+  assert.equal(alarms.length, told + 2, 'an alert that is over: nothing more');
+  seconds(298);
+  bus.take();
+  second();
+  assert.deepEqual(bus.take(), [['alarm', 3], ['text', 3, 'Anchor dragging'], ['alarm', 4], ['text', 4, 'GPS lost']], 'both again after 5 minutes');
+  assert.deepEqual(stereo.calls.at(-1), ['take', STEREO]);
+});
+
+test('the NMEA 2000 displays turned off: the alarm on them over, the stereo not told and its proof kept; turned on again, out again', (t) => {
+  const bus = n2kNetwork();
+  const stereo = recordingStereo();
+  const { w, second, until } = newWatch(t, { app: bus.app, stereo });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  const calls = stereo.calls.length;
+  bus.take();
+  const proofs = stereo.proofs.length;
+  assert.deepEqual(w.execute({ id: 's1', type: 'settings', nmea2000: { on: false } }, WHO), APPLIED);
+  assert.equal(w.state().channels.nmea2000, 'off');
+  second(at(EQUATOR, 45));
+  assert.deepEqual(bus.take(), [['over', 1]]);
+  assert.deepEqual(w.execute({ id: 's2', type: 'settings', nmea2000: { on: true } }, WHO), APPLIED);
+  assert.equal(w.state().channels.nmea2000, 'sending');
+  second(at(EQUATOR, 45));
+  assert.deepEqual(bus.take(), [['alarm', 2], ['text', 2, 'Anchor dragging'], ['over', 1]]);
+  assert.deepEqual([stereo.calls.length, stereo.proofs.length], [calls, proofs], 'nothing to the stereo');
+  assert.equal(w.judge.sounding(), true, 'the alarm sounds on all along');
+});
+
+test('a test of the NMEA 2000 displays: applied at once, out for 10 s with no watch on, then over; busy while it runs', (t) => {
+  const bus = n2kNetwork();
+  const { w, second, seconds, alarms } = newWatch(t, { app: bus.app, stereo: recordingStereo() });
+  const test1 = { id: 't1', type: 'test', channel: 'nmea2000' };
+  assert.deepEqual(w.execute(test1, WHO), APPLIED);
+  assert.equal(w.state().channels.nmea2000, 'sending');
+  assert.deepEqual(w.execute(test1, WHO), APPLIED, 'sent again: the same answer');
+  assert.deepEqual(w.execute({ ...test1, id: 't2' }, WHO), refused('busy'));
+  assert.equal(w.execute({ id: 't3', type: 'test', channel: 'stereo' }, WHO), null, 'the stereo\'s, meanwhile: runs');
+  seconds(TEST_PLAY_MS / 1000 - 1);
+  assert.deepEqual(bus.take(), new Array(9).fill([['alarm', 1], ['text', 1, 'Anchor Alarm test']]).flat());
+  second();
+  assert.deepEqual([bus.take(), w.state().channels.nmea2000], [[['over', 1]], 'ready']);
+  assert.deepEqual(w.execute({ ...test1, id: 't4' }, WHO), APPLIED, 'another, straight after');
+  second();
+  assert.deepEqual(bus.take(), [['alarm', 2], ['text', 2, 'Anchor Alarm test'], ['over', 1]], 'a new alert');
+  assert.deepEqual(alarms, [], 'no alarm on the phones');
+});
+
+test('a test of the NMEA 2000 displays acknowledged on one: over there, and nothing silenced', (t) => {
+  const bus = n2kNetwork();
+  const { w, second, until, alarms } = newWatch(t, { app: bus.app });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('holding', at(EQUATOR, 20));
+  w.execute({ id: 't1', type: 'test', channel: 'nmea2000' }, WHO);
+  second(at(EQUATOR, 20));
+  bus.take();
+  bus.acknowledge(1);
+  assert.equal(w.state().channels.nmea2000, 'ready');
+  second(at(EQUATOR, 20));
+  assert.deepEqual([bus.take(), alarms], [[['over', 1]], []]);
+});
+
+test('an alarm raised during a test of the NMEA 2000 displays takes its place; the displays turned off end it', (t) => {
+  const bus = n2kNetwork();
+  const { w, second, seconds, until } = newWatch(t, { app: bus.app });
+  const ask = (id) => w.execute({ id, type: 'test', channel: 'nmea2000' }, WHO);
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('holding', at(EQUATOR, 20));
+  seconds(9, at(EQUATOR, 45)); // outside: the drag's dwell under way
+  assert.deepEqual(ask('t1'), APPLIED);
+  until('dragging', at(EQUATOR, 45));
+  assert.deepEqual(bus.take().slice(-3), [['alarm', 2], ['text', 2, 'Anchor dragging'], ['over', 1]]);
+  assert.deepEqual(ask('t2'), refused('busy'), 'an alarm sounds');
+  w.execute({ id: 'c2', type: 'weigh', watchId: 'id1' }, WHO);
+  seconds(5);
+  bus.take();
+  assert.deepEqual(ask('t3'), APPLIED);
+  second();
+  assert.deepEqual(w.execute({ id: 's1', type: 'settings', nmea2000: { on: false } }, WHO), APPLIED);
+  second();
+  assert.deepEqual(bus.take(), [['alarm', 3], ['text', 3, 'Anchor Alarm test'], ['over', 3]]);
+  assert.deepEqual(ask('t4'), refused('off'));
+  w.execute({ id: 's2', type: 'settings', nmea2000: { on: true } }, WHO);
+  assert.equal(w.state().channels.nmea2000, 'ready', 'the test not resumed');
+  assert.deepEqual(newWatch(t).w.execute({ id: 't5', type: 'test', channel: 'nmea2000' }, WHO), refused('nmea2000_missing'), 'no NMEA 2000 connection');
+});
+
+test('an alarm raised and silenced between two seconds of a test of the NMEA 2000 displays: the test over too, and nothing out during the silence', (t) => {
+  const bus = n2kNetwork();
+  const stereo = recordingStereo();
+  const { w, second } = newWatch(t, { app: bus.app, stereo });
+  stereo.why = 'stereo_unreachable';
+  assert.deepEqual(w.execute({ id: 't1', type: 'test', channel: 'nmea2000' }, WHO), APPLIED);
+  second();
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  const [{ id, sounding }] = w.state().anchor.incidents;
+  assert.deepEqual(w.execute({ id: 's1', type: 'silence', incidents: [{ id, sounding }] }, WHO), APPLIED);
+  bus.take();
+  second();
+  assert.deepEqual([bus.take(), w.state().channels.nmea2000], [[['over', 1]], 'ready']);
+});
+
+test('a stop: the alarm on the NMEA 2000 displays over, sent once, and no answer taken', (t) => {
+  const bus = n2kNetwork();
+  const { w, until, alarms } = newWatch(t, { app: bus.app });
+  w.execute({ id: 'c1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  bus.take();
+  w.stop();
+  assert.deepEqual(bus.take(), [['over', 1]]);
+  const told = alarms.length;
+  bus.acknowledge(1);
+  w.tick();
+  assert.deepEqual([bus.take(), alarms.length], [[], told]);
+});
+
 test('a save that fails: commands applied all the same, the fault shown, the watch judged on, saved again once it can be', (t) => {
   const { w, dir, until } = newWatch(t);
   w.store.save = () => {
@@ -1220,11 +1423,14 @@ test('the wall clock jumping an hour back changes no verdict', (t) => {
 test('settings: saved, shown, and refused out of range', (t) => {
   const { w, dir } = newWatch(t);
   assert.deepEqual(w.execute({ id: 's1', type: 'settings', stereo: { volume: 20 } }, WHO), APPLIED);
-  assert.deepEqual(readState(dir).settings, { stereo: { on: true, volume: 20 } });
-  assert.deepEqual(w.state().settings, { stereo: { on: true, volume: 20 } });
-  assert.deepEqual(w.execute({ id: 's2', type: 'settings', stereo: { volume: 25 } }, WHO), refused('out_of_range'));
-  assert.deepEqual(w.execute({ id: 's3', type: 'settings', stereo: { on: false, volume: 'loud' } }, WHO), refused('invalid'));
-  assert.deepEqual(w.settings, { stereo: { on: true, volume: 20 } });
+  assert.deepEqual(w.execute({ id: 's2', type: 'settings', nmea2000: { on: false } }, WHO), APPLIED);
+  const settings = { stereo: { on: true, volume: 20 }, nmea2000: { on: false } };
+  assert.deepEqual(readState(dir).settings, settings);
+  assert.deepEqual(w.state().settings, settings);
+  assert.deepEqual(w.execute({ id: 's3', type: 'settings', stereo: { volume: 25 } }, WHO), refused('out_of_range'));
+  assert.deepEqual(w.execute({ id: 's4', type: 'settings', stereo: { on: false, volume: 'loud' } }, WHO), refused('invalid'));
+  assert.deepEqual(w.execute({ id: 's5', type: 'settings', stereo: { volume: 18 }, nmea2000: { on: 'yes' } }, WHO), refused('invalid'));
+  assert.deepEqual(w.settings, settings);
 });
 
 test('the boat: a fix under a minute old with its age, and the heading in degrees true from a reading under a minute old, nothing else', (t) => {

@@ -179,6 +179,35 @@ test('the stereo\'s settings from ashore, by either road, as aboard: turned off 
   assert.equal(plugin.stereo.taken, true, 'the alarm on the stereo again');
 });
 
+test('the NMEA 2000 displays from ashore, by either road, as aboard: a test of them, answered at once; turned off, the state telling every phone looking, then the result, and no test; and on again', async (t) => {
+  const plugin = await startPlugin(t);
+  const texts = [];
+  plugin.app.on('nmea2000JsonOut', ({ pgn, fields }) => pgn === 126985 && texts.push(fields['Alert Text Description']));
+  plugin.app.emit('nmea2000OutAvailable');
+  const conn = await socket(plugin);
+  await look(conn, [OWNER.entry.keyId, CREW.entry.keyId]);
+  /** The messages a command brings, but the states, and the last state. */
+  const send = async (command, who = OWNER) => {
+    const from = conn.messages.length;
+    conn.send({ type: 'command', ...signed(who, ashore(plugin, command)) });
+    const answer = await conn.nextOf('result');
+    return { answer, state: since(conn, from).filter((m) => m.type === 'state').at(-1) };
+  };
+  const tested = await send({ id: 'n1', type: 'test', channel: 'nmea2000' });
+  assert.deepEqual([tested.answer, tested.state.channels.nmea2000], [result('n1', OWNER, 'applied'), 'sending']);
+  assert.deepEqual((await send({ id: 'n2', type: 'test', channel: 'nmea2000' }, CREW)).answer, result('n2', CREW, 'refused', 'busy'));
+  plugin.second();
+  assert.deepEqual(texts, ['Anchor Alarm test']);
+
+  const off = await send({ id: 'n3', type: 'settings', nmea2000: { on: false } });
+  assert.deepEqual(off.answer, result('n3', OWNER, 'applied'));
+  assert.deepEqual([off.state.settings.nmea2000, off.state.channels.nmea2000], [{ on: false }, 'off']);
+  assert.deepEqual((await send({ id: 'n4', type: 'test', channel: 'nmea2000' })).answer, result('n4', OWNER, 'refused', 'off'));
+  await throughSaillogger(plugin, [signed(CREW, ashore(plugin, { id: 'n5', type: 'settings', nmea2000: { on: true } }))]);
+  assert.deepEqual(await conn.nextOf('result'), result('n5', CREW, 'applied'), 'through Saillogger');
+  assert.deepEqual(plugin.watch().state().settings, { stereo: { on: true, volume: 14 }, nmea2000: { on: true } });
+});
+
 test('a command from ashore is refused, and runs nothing: unauthorized from a phone not on her list, signed wrong, for another installation, or of a type the plugin does not know; expired once its time has come, or expiring more than 10 minutes ahead', async (t) => {
   const plugin = await startPlugin(t);
   const conn = await socket(plugin);
