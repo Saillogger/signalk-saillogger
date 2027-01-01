@@ -136,7 +136,7 @@ test('an app session: welcome with the seven commands, the check last, then the 
   const state = await app.next();
   assert.deepEqual(state, {
     type: 'state', anchor: null, channels: { stereo: 'ready', phones: 0, nmea2000: 'ready' }, boat: {},
-    settings: { stereo: { on: true, volume: 14 }, nmea2000: { on: true } },
+    settings: { stereo: { on: true, volume: 9 }, nmea2000: { on: true } },
   });
   assert.deepEqual(state, watch().state());
   const crew = await open(CREW);
@@ -482,7 +482,7 @@ test('a test of the stereo: answered once it confirms, on every open session tha
   const crew = await open(CREW);
   first.send({ type: 'test', id: 't1', channel: 'stereo' });
   await sync(first);
-  assert.deepEqual(stereo.calls, [['take', { on: true, volume: 14 }]]);
+  assert.deepEqual(stereo.calls, [['take', { on: true, volume: 9 }]]);
   crew.send({ type: 'test', id: 't1', channel: 'stereo' });
   await sync(crew);
   const again = await open(OWNER); // the first session replaced, as when the phone comes back
@@ -521,7 +521,7 @@ test('the NMEA 2000 displays from a phone: a test of them out at once; turned of
 
   assert.deepEqual(await ask(crew, { type: 'settings', id: 'n3', nmea2000: { on: false } }), { type: 'result', id: 'n3', status: 'applied' });
   await until(() => owner.lines.at(-1).type === 'state' && !owner.lines.at(-1).settings.nmea2000.on, 'the state on the other session');
-  assert.deepEqual([owner.lines.at(-1).channels.nmea2000, owner.lines.at(-1).settings], ['off', { stereo: { on: true, volume: 14 }, nmea2000: { on: false } }]);
+  assert.deepEqual([owner.lines.at(-1).channels.nmea2000, owner.lines.at(-1).settings], ['off', { stereo: { on: true, volume: 9 }, nmea2000: { on: false } }]);
   assert.deepEqual(await ask(owner, { type: 'test', id: 'n4', channel: 'nmea2000' }), { type: 'result', id: 'n4', status: 'refused', reason: 'off' });
   assert.equal((await ask(owner, { type: 'settings', id: 'n5', nmea2000: { on: true } })).status, 'applied');
 
