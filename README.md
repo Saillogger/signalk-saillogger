@@ -32,6 +32,8 @@ The plugin answers the Anchor Alarm App on port **27853**, in plain HTTP, on the
 
 While it is paired, the Anchor Alarm App opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the Anchor Alarm App which. Only the phones Saillogger lists for the boat can open a session. A firewall on the device must let both ports in from the boat's network.
 
+If the Anchor Alarm App cannot connect, turn on the plugin's debug log in Signal K's **Plugin Config**: **Server Logs** then says which phone tried, and why it got no session.
+
 While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it to the Anchor Alarm App when it connects, and to a phone or a browser that starts looking from ashore ([below](#live-view-ashore)), so that it can show where the boat has been. Unpairing or a restart forgets it.
 
 It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and how far each has been from yours over the last 6 hours, and forgets a boat it has not heard for an hour. It sends those within 300 metres to the Anchor Alarm App, when it connects and every 30 seconds, and to the phones and browsers looking from ashore ([below](#live-view-ashore)), so that it can show the boats around yours, their length and beam, where each has lain at anchor, and how close each has come in each 10 minutes of the last 6 hours. Unpairing or a restart forgets them.
