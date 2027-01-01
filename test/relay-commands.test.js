@@ -169,7 +169,7 @@ test('the stereo\'s settings from ashore, by either road, as aboard: turned off 
   assert.deepEqual(await conn.nextOf('result'), result('f1', OWNER, 'applied'));
   const sent = since(conn, from);
   assert.deepEqual(sent.map((m) => [m.type, m.to]), [['state', undefined], ['result', OWNER.entry.keyId]]);
-  assert.deepEqual([sent[0].settings.stereo, sent[0].channels.stereo], [{ on: false, volume: 14 }, 'off']);
+  assert.deepEqual([sent[0].settings.stereo, sent[0].channels.stereo], [{ on: false, volume: 9 }, 'off']);
   assert.equal(plugin.stereo.taken, false, 'let go of');
   assert.equal(plugin.watch().judge.sounding(), true, 'the alarm sounds on elsewhere');
 
@@ -205,7 +205,7 @@ test('the NMEA 2000 displays from ashore, by either road, as aboard: a test of t
   assert.deepEqual((await send({ id: 'n4', type: 'test', channel: 'nmea2000' })).answer, result('n4', OWNER, 'refused', 'off'));
   await throughSaillogger(plugin, [signed(CREW, ashore(plugin, { id: 'n5', type: 'settings', nmea2000: { on: true } }))]);
   assert.deepEqual(await conn.nextOf('result'), result('n5', CREW, 'applied'), 'through Saillogger');
-  assert.deepEqual(plugin.watch().state().settings, { stereo: { on: true, volume: 14 }, nmea2000: { on: true } });
+  assert.deepEqual(plugin.watch().state().settings, { stereo: { on: true, volume: 9 }, nmea2000: { on: true } });
 });
 
 test('a command from ashore is refused, and runs nothing: unauthorized from a phone not on her list, signed wrong, for another installation, or of a type the plugin does not know; expired once its time has come, or expiring more than 10 minutes ahead', async (t) => {
@@ -262,7 +262,7 @@ test('a test of the stereo from ashore runs as aboard: answered once the stereo 
   const item = signed(OWNER, ashore(plugin, { id: 'st1', type: 'test', channel: 'stereo' }));
   conn.send({ type: 'command', ...item });
   await sync(conn);
-  assert.deepEqual(plugin.stereo.calls, [['take', { on: true, volume: 14 }]], 'the stereo taken');
+  assert.deepEqual(plugin.stereo.calls, [['take', { on: true, volume: 9 }]], 'the stereo taken');
   conn.send({ type: 'command', ...item });
   plugin.runtime.parts.commands.receiveAll([item], 'through Saillogger');
   plugin.second();

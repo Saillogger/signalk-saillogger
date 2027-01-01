@@ -14,11 +14,11 @@ const applied = (stereo, current = defaults()) => {
 };
 
 test('the defaults', () => {
-  assert.deepEqual(defaults(), { stereo: { on: true, volume: 14 }, nmea2000: { on: true } });
+  assert.deepEqual(defaults(), { stereo: { on: true, volume: 9 }, nmea2000: { on: true } });
   const a = defaults();
   a.stereo.volume = 3;
   a.nmea2000.on = false;
-  assert.deepEqual([defaults().stereo.volume, defaults().nmea2000.on], [14, true], 'each a copy');
+  assert.deepEqual([defaults().stereo.volume, defaults().nmea2000.on], [9, true], 'each a copy');
 });
 
 test('the stereo: on, volume or both, what is left out kept, nothing applied when one is refused', () => {
@@ -28,9 +28,9 @@ test('the stereo: on, volume or both, what is left out kept, nothing applied whe
   assert.deepEqual(current, defaults(), 'the settings given are left as they were');
   const both = applied({ on: false, volume: 20 }, current);
   assert.deepEqual(both, { settings: { ...current, stereo: { on: false, volume: 20 } }, changed: true });
-  assert.deepEqual(applied({ on: false }).settings.stereo, { on: false, volume: 14 });
+  assert.deepEqual(applied({ on: false }).settings.stereo, { on: false, volume: 9 });
   assert.deepEqual(applied({ volume: 3 }).settings.stereo, { on: true, volume: 3 });
-  assert.equal(applied({ volume: 14 }).changed, false, 'the same value');
+  assert.equal(applied({ volume: 9 }).changed, false, 'the same value');
   assert.deepEqual(applied({ volume: 18, zones: [1], name: 'Saloon' }).settings.stereo, { on: true, volume: 18 }, 'other members ignored');
 });
 
@@ -65,7 +65,7 @@ test('settings read back: the stereo\'s and the displays\', each kept when valid
   assert.deepEqual(loadSettings({ ...saved, usualRadius: 30, unknown: 1 }), saved);
   assert.deepEqual(loadSettings({ stereo: { on: false, volume: 20 } }), { stereo: { on: false, volume: 20 }, nmea2000: { on: true } }, 'as saved before the displays');
   for (const stereo of [undefined, { on: true, volume: 99 }, { on: true, high: 20 }]) {
-    assert.deepEqual(loadSettings({ stereo, nmea2000: { on: false } }), { stereo: { on: true, volume: 14 }, nmea2000: { on: false } }, JSON.stringify(stereo));
+    assert.deepEqual(loadSettings({ stereo, nmea2000: { on: false } }), { stereo: { on: true, volume: 9 }, nmea2000: { on: false } }, JSON.stringify(stereo));
   }
   for (const nmea2000 of [null, false, [], {}, { on: 'no' }]) {
     assert.deepEqual(loadSettings({ ...saved, nmea2000 }), { ...saved, nmea2000: { on: true } }, JSON.stringify(nmea2000));

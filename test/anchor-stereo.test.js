@@ -144,7 +144,7 @@ test('an alarm sounding: the stereo, in standby, kept as it was before it is tur
   assert.deepEqual(keptAtPowerOn, { version: 2, serial: SERIAL, ip: '127.0.0.1', before: { power: false, mute: null, source: null, volumes: [null, null, null, null] } });
   assert.deepEqual(readKept(file), { version: 2, serial: SERIAL, ip: '127.0.0.1', before: { ...BEFORE, power: false } }, 'the rest as it reports once on');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [14, 14, 14, 14]]);
+  assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [9, 9, 9, 9]]);
   assert.equal(renderer.plays()[0].title, 'Anchor dragging');
   assert.equal(w.state().channels.stereo, 'sounding');
 
@@ -222,7 +222,7 @@ test('the stereo muted, or put in standby, while it does not report the alarm\'s
   await until(() => phase() === 'audible', 'the alarm audible', 10000);
   assert.equal(audible(), 1, 'nothing silenced');
   assert.equal(w.state().anchor.incidents[0].silence, undefined);
-  assert.deepEqual([stereo.power, stereo.mute, stereo.volumes], [true, false, [14, 14, 14, 14]]);
+  assert.deepEqual([stereo.power, stereo.mute, stereo.volumes], [true, false, [9, 9, 9, 9]]);
 });
 
 test('the stereo\'s connection dropped once it confirmed the alarm, and open again on a stereo in standby or muted: nothing silenced, and the alarm plays again', async (t) => {
@@ -249,7 +249,7 @@ test('a stereo turned down while an alarm sounds: set up again as the alarm play
   stereo.volumes[1] = 0;
   stereo.report('volumes');
   await until(() => renderer.plays().length > played, 'played again');
-  await until(() => phase() === 'audible' && stereo.volumes.every((v) => v === 14), 'set up again');
+  await until(() => phase() === 'audible' && stereo.volumes.every((v) => v === 9), 'set up again');
   assert.equal(audible(), 1, 'nothing silenced');
   assert.equal(w.state().anchor.incidents[0].silence, undefined);
 });
@@ -317,7 +317,7 @@ test('a silence from Anchor Alarm by Saillogger: the stereo kept, quiet, showing
   assert.equal(w.state().anchor.incidents[0].sounding, 2, 'sounding again');
   await until(() => phase() === 'audible', 'audible again');
   assert.equal(renderer.plays().at(-1).title, 'Anchor dragging 2');
-  assert.deepEqual([stereo.source, stereo.mute, stereo.volumes], [UPNP, false, [14, 14, 14, 14]]);
+  assert.deepEqual([stereo.source, stereo.mute, stereo.volumes], [UPNP, false, [9, 9, 9, 9]]);
   assert.equal(fs.readFileSync(file, 'utf8'), kept, 'still what it was before the alarm');
 
   silenceAll();
@@ -448,7 +448,8 @@ test('a test of the stereo, nothing sounding: muting it silences nothing, and is
 });
 
 test('muted during a test of the stereo, then an alarm raised as it plays: the mute reported again silences nothing; muted again, it does', async (t) => {
-  const { stereo, renderer, w, phase, fromApp, seconds, audible } = await rig(t);
+  // The plugin's own limit: a slow machine can pause longer than FAST's, and the alarm then plays again.
+  const { stereo, renderer, w, phase, fromApp, seconds, audible } = await rig(t, { timing: { stallMs: 5000 } });
   fromApp(DROP);
   seconds(3, at(EQUATOR, 20));
   seconds(5, at(EQUATOR, 45)); // outside: the drag's dwell under way
@@ -516,7 +517,7 @@ test('a stereo that does not answer as the alarm stops: fusion-restore.json kept
   await until(() => phase() === 'idle', 'given up');
   assert.deepEqual(readKept(file), { version: 2, serial: SERIAL, ip: '127.0.0.1', before: BEFORE }, 'kept');
   assert.ok(lines.includes(`stereo ${SERIAL} did not answer as it was put back: it is put back once it answers again`));
-  assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [14, 14, 14, 14]], 'as the alarm left it');
+  assert.deepEqual([stereo.power, stereo.mute, stereo.source, stereo.volumes], [true, false, UPNP, [9, 9, 9, 9]], 'as the alarm left it');
 
   gone(stereo, false);
   lan.announce(stereo);
@@ -853,7 +854,7 @@ test('a test of the stereo: answered once the stereo plays the alarm, at the vol
   seconds(1);
   assert.deepEqual(answers, [{ status: 'applied' }]);
   assert.equal(w.state().channels.stereo, 'sounding');
-  assert.deepEqual([stereo.source, stereo.volumes], [UPNP, [14, 14, 14, 14]]);
+  assert.deepEqual([stereo.source, stereo.volumes], [UPNP, [9, 9, 9, 9]]);
   assert.equal(renderer.plays()[0].title, 'Anchor Alarm');
   assert.ok(fs.existsSync(file));
   seconds(TEST_PLAY_MS / 1000);

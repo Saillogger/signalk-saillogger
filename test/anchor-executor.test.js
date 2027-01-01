@@ -224,7 +224,7 @@ test('settings: the stereo\'s on, volume or both, other members ignored', () => 
   const ctx = context();
   assert.deepEqual(plan({ type: 'settings', stereo: { on: false, volume: 20 } }, ctx),
     { type: 'settings', settings: { ...defaults(), stereo: { on: false, volume: 20 } }, changed: true, stereoChanged: true });
-  assert.deepEqual(plan({ type: 'settings', stereo: { volume: 14 }, nearEdge: { on: true } }, ctx),
+  assert.deepEqual(plan({ type: 'settings', stereo: { volume: 9 }, nearEdge: { on: true } }, ctx),
     { type: 'settings', settings: defaults(), changed: false, stereoChanged: false });
   assert.deepEqual(plan({ type: 'settings', stereo: { volume: 25 } }, ctx), { reason: 'out_of_range' });
   assert.deepEqual(plan({ type: 'settings', stereo: { volume: '18' } }, ctx), { reason: 'invalid' });

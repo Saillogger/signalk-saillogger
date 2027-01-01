@@ -46,6 +46,12 @@ test('a file saved by 6.0, before the NMEA 2000 displays: its watch and the ster
   assert.deepEqual(store.load(), data({ settings: { stereo: { on: false, volume: 20 }, nmea2000: { on: true } } }));
 });
 
+test('a volume of 14 saved by 6.0 or 6.1, whose default it was, is kept', (t) => {
+  const store = new StateStore(tmpdir(t));
+  write(store, { v: 1, watch: null, settings: { stereo: { on: true, volume: 14 }, nmea2000: { on: true } } });
+  assert.deepEqual(store.load().settings.stereo, { on: true, volume: 14 });
+});
+
 test('a file that cannot be used, or from a newer version, throws, and is set aside', (t) => {
   const store = new StateStore(tmpdir(t));
   for (const text of ['{"v":1,', '[]', '{}', '{"v":0}', '{"v":"1"}', '{"v":1,"watch":{"watchId":"W1"}}', 'null', '{"v":2,"watch":null}']) {

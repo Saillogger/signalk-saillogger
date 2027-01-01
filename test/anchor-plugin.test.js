@@ -329,7 +329,7 @@ test('a 410 while the stereo sounds the alarm: anchor-watch/ removed in the same
   fromApp(w, DROP);
   for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
   await until(() => runtime.stereo.status().phase === 'audible', 'the alarm audible', 6000);
-  assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
+  assert.deepEqual(stereo.volumes, [9, 9, 9, 9]);
   const received = stereo.received.length;
   let atOnce = null;
   w.on('stopping', () => queueMicrotask(() => {
@@ -362,7 +362,7 @@ test('paired again while the stereo is put back: the same stereo, and an alarm i
   renderer.delays = {};
   assert.equal(runtime.stereo, controller, 'the same stereo');
   assert.equal(runtime.stereo.status().phase, 'stopping', 'still being put back');
-  assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
+  assert.deepEqual(stereo.volumes, [9, 9, 9, 9]);
   fromApp(watch(), DROP);
   const { watchId } = watch().record;
   for (let i = 0; i < 13; i++) second(at(EQUATOR, 45));
@@ -371,8 +371,8 @@ test('paired again while the stereo is put back: the same stereo, and an alarm i
   await until(() => stereo.received.some((c) => c.name === 'setSource'), 'put back', 8000);
   await until(() => runtime.stereo.status().phase === 'audible', 'the new alarm audible', 8000);
   const back = stereo.received.findIndex((c) => c.name === 'setSource');
-  assert.ok(stereo.received.slice(back).some((c) => c.name === 'setZoneVolume' && c.volume === 14), 'sounded after');
-  assert.deepEqual(stereo.volumes, [14, 14, 14, 14]);
+  assert.ok(stereo.received.slice(back).some((c) => c.name === 'setZoneVolume' && c.volume === 9), 'sounded after');
+  assert.deepEqual(stereo.volumes, [9, 9, 9, 9]);
   fromApp(watch(), { type: 'weigh', watchId });
   await until(() => runtime.stereo.status().phase === 'idle', 'put back again');
   assert.deepEqual(stereo.state, was, 'as before the first alarm');

@@ -15,7 +15,7 @@ const A = 'can0.receiver-a';
 const B = 'can0.receiver-b';
 const DROP = { type: 'drop', radius: 30, position: { ...EQUATOR } };
 const WHO = { member: 'M', name: 'P' };
-const STEREO = { on: true, volume: 14 };
+const STEREO = { on: true, volume: 9 };
 const NMEA2000 = { on: true };
 const APPLIED = { status: 'applied' };
 const refused = (reason) => ({ status: 'refused', reason });
@@ -720,7 +720,7 @@ test('the stereo\'s proof: a test it confirms, at her settings; an alarm, each t
 test('the stereo\'s proof cleared: by a change of her stereo settings, not by the same sent again; by a test or an alarm the stereo leaves unconfirmed, not by a test refused for another reason', (t) => {
   const stereo = recordingStereo();
   const { w, seconds, second, until, alarms } = newWatch(t, { stereo });
-  w.execute({ id: 's1', type: 'settings', stereo: { on: true, volume: 14 } }, WHO);
+  w.execute({ id: 's1', type: 'settings', stereo: { on: true, volume: 9 } }, WHO);
   assert.deepEqual(stereo.proofs, [], 'the settings as they were');
   w.execute({ id: 's2', type: 'settings', stereo: { volume: 20 } }, WHO);
   w.execute({ id: 's3', type: 'settings', stereo: { on: false } }, WHO);
