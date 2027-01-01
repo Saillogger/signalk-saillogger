@@ -154,8 +154,10 @@ test('unpaired, the plugin collects nothing, sends nothing, and says how to pair
   const info = await localGet(port, INFO);
   assert.equal(info.status, 200);
   assert.equal(info.headers['cache-control'], 'no-store');
+  const { uptime } = info.body;
+  assert.ok(Number.isInteger(uptime) && Math.abs(uptime - process.uptime()) < 5, `up for ${uptime} s`);
   assert.deepEqual(info.body, {
-    v: 1, instanceId: runtime.instanceId, dev: 'plugin', paired: false, name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform,
+    v: 1, instanceId: runtime.instanceId, dev: 'plugin', paired: false, name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform, uptime,
   });
   assert.match(runtime.instanceId, /^[0-9a-f]{32}$/);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'instance.json'), 'utf8')), { v: 1, instanceId: runtime.instanceId });
@@ -232,7 +234,7 @@ test('pairing from the app: reading the request opens a window, and the claim pa
   const info = await localGet(port, INFO);
   assert.deepEqual(info.body, {
     v: 1, instanceId: runtime.instanceId, dev: 'plugin', paired: true, anchorOnly: false, boat: { label: 'Test Boat' },
-    name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform,
+    name: 'Test Boat', agentVersion: constants.VERSION, platform: runtime.platform, uptime: info.body.uptime,
     watch: { port: runtime.parts.watchPort.port, protocols: [1], fp: deviceKey.id },
   });
   await until(() => /^Paired with Saillogger: Test Boat · logging\./.test(status(app)), 'the paired status');
