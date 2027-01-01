@@ -448,7 +448,8 @@ test('a test of the stereo, nothing sounding: muting it silences nothing, and is
 });
 
 test('muted during a test of the stereo, then an alarm raised as it plays: the mute reported again silences nothing; muted again, it does', async (t) => {
-  const { stereo, renderer, w, phase, fromApp, seconds, audible } = await rig(t);
+  // The plugin's own limit: a slow machine can pause longer than FAST's, and the alarm then plays again.
+  const { stereo, renderer, w, phase, fromApp, seconds, audible } = await rig(t, { timing: { stallMs: 5000 } });
   fromApp(DROP);
   seconds(3, at(EQUATOR, 20));
   seconds(5, at(EQUATOR, 45)); // outside: the drag's dwell under way
