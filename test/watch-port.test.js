@@ -8,6 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const net = require('net');
+const { execFileSync } = require('child_process');
 const { WatchPort, DEFAULTS } = require('../lib/local/watch-port');
 const { makeDeviceKey, loadDeviceKey, keyIdOf } = require('../lib/pairing/device-key');
 const { proofMessage } = require('../lib/local/phones');
@@ -240,7 +241,7 @@ test('at most 2 connections wait from one address: a third closes its oldest', a
   const third = await connect(wp.port);
   await first.waitClosed();
   await sleep(50);
-  assert.match(seen.lines.at(-1), /: a newer connection took its place before its hello, after \d+\.\d s$/);
+  assert.match(seen.lines.at(-1), /: a newer connection took its place before its hello, \d+\.\d s after the plugin got to it$/);
   assert.deepEqual([second.closed, third.closed], [false, false]);
   const { answer } = await handshake(second);
   assert.equal(answer.type, 'welcome', 'it is not cut short');
@@ -260,34 +261,36 @@ test('at most 8 connections wait at once: then a new one is closed at once', asy
   assert.equal(now.closed, false, 'room again');
 });
 
-test('a connection that gets no session is logged once: whose, why, how far it got, and how long it took', async (t) => {
-  const { wp, seen } = await startPort(t, { timing: { authMs: 500 } });
+test('a connection that gets no session is logged once: whose, why, how far it got, and how long after the plugin got to it', async (t) => {
+  const { wp, seen } = await startPort(t, { timing: { authMs: 2000 } });
   const logged = () => seen.lines.filter((line) => /no session|refused/.test(line))
-    .map((line) => line.replace(/\(ERR_\w+\)/, '(CODE)').replace(/\d+\.\d s$/, 'N s'));
+    .map((line) => line.replace(/\(ERR_\w+\)/, '(CODE)').replace(/\d+\.\d s after the plugin got to it$/, 'N s'));
   const expected = [];
-  const now = async (line) => {
-    expected.push(`watch port: ${line}`);
-    await until(() => logged().length >= expected.length, line);
+  const now = async (...lines) => {
+    expected.push(...lines.map((line) => `watch port: ${line}`));
+    await until(() => logged().length >= expected.length, lines.at(-1), 10000);
     assert.deepEqual(logged(), expected);
   };
 
   const plain = net.connect({ host: '127.0.0.1', port: wp.port });
   await until(() => wp.status.waiting === 1, 'the connection');
   plain.destroy();
-  await now('no session for 127.0.0.1: it closed the connection in the TLS handshake, after N s');
+  await now('no session for 127.0.0.1: it closed the connection in the TLS handshake, N s');
 
   await connect(wp.port, { maxVersion: 'TLSv1.2' });
-  await now('no session for 127.0.0.1: failed (CODE) in the TLS handshake, after N s');
+  await now('no session for 127.0.0.1: failed (CODE) in the TLS handshake, N s');
 
   const left = await connect(wp.port);
   await until(() => wp._waiting.size === 1 && [...wp._waiting][0].socket, 'TLS, on the plugin\'s side');
   left.socket.destroy();
-  await now('no session for 127.0.0.1: it closed the connection before its hello, after N s');
+  await now('no session for 127.0.0.1: it closed the connection before its hello, N s');
 
+  net.connect({ host: '127.0.0.1', port: wp.port }).on('error', () => {}); // and says nothing
+  await until(() => wp.status.waiting === 1, 'the silent one');
   const greeted = await connect(wp.port);
   greeted.send({ type: 'hello', protocols: [1] });
-  await now('no session for 127.0.0.1: time ran out before its auth, after N s');
-  assert.ok(Number(/after (\d+\.\d) s$/.exec(seen.lines.at(-1))[1]) >= 0.5, seen.lines.at(-1));
+  await now('no session for 127.0.0.1: time ran out in the TLS handshake, N s', 'no session for 127.0.0.1: time ran out before its auth, N s');
+  assert.ok(Number(/, (\d+\.\d) s after/.exec(seen.lines.at(-1))[1]) >= 2, seen.lines.at(-1));
 
   const stranger = await connect(wp.port);
   await handshake(stranger, phone());
@@ -298,7 +301,21 @@ test('a connection that gets no session is logged once: whose, why, how far it g
   c.socket.destroy();
   await until(() => wp.sessions.length === 0, 'the session to close');
   assert.deepEqual(logged(), expected, 'nothing for one that had a session');
-  assert.deepEqual(wp.status.stats, { connections: 6, dropped: 0, failed: 4, refused: 1, sessions: 1 });
+  assert.deepEqual(wp.status.stats, { connections: 7, dropped: 0, failed: 5, refused: 1, sessions: 1 });
+});
+
+test('a phone that gave up while Signal K was busy is logged as that, and never as one on another network', async (t) => {
+  const { wp, seen } = await startPort(t);
+  // Its own process, as this one is held until it has given up.
+  const givesUp = (how) => execFileSync(process.execPath, ['-e',
+    `const s = require('net').connect(${wp.port}, '127.0.0.1', () => { s.${how}(); s.on('close', () => process.exit()); });`]);
+  givesUp('resetAndDestroy');
+  await until(() => wp.status.stats.failed === 1, 'the one that reset its connection');
+  assert.equal(seen.lines.at(-1), 'watch port: no session for a phone that gave up before the plugin got to it');
+  givesUp('destroy');
+  await until(() => wp.status.stats.failed === 2, 'the one that closed it');
+  assert.match(seen.lines.at(-1), /: no session for 127\.0\.0\.1: it closed the connection in the TLS handshake, \d+\.\d s after the plugin got to it$/);
+  assert.equal(wp.status.stats.dropped, 0);
 });
 
 test('with as many waiting as there is room for, a new connection is closed at once, even from an address with 2 waiting', async (t) => {
