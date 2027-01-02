@@ -97,6 +97,9 @@ function startPlugin(t, {
   return { app, runtime, watch, second, time };
 }
 
+/** The answer to the last telemetry request is taken: only from then on does moving the clock make the next one due. */
+const answered = (runtime, time) => until(() => !runtime.parts.uplink.policy.telemetryDue(time.clock.monoNow()), 'its answer taken');
+
 const anchorDir = (dir) => path.join(dir, 'anchor-watch');
 
 /** The plugin, as startPlugin, with a stereo on the network, its renderer and SSDP; stopped before they close. */
@@ -590,11 +593,13 @@ test('a watch that has not judged for 45 s is left out of telemetry, never told 
   const { runtime, watch, second, time } = startPlugin(t, { mock, dir });
   const posts = () => mock.requests.filter((r) => r.path === '/telemetry');
   await until(() => posts().length === 1, 'the keepalive');
+  await answered(runtime, time);
   /** Does `change`: the one telemetry request it brings, its body. */
   const next = async (what, change) => {
     const before = posts().length;
     change();
     await until(() => posts().length > before, what);
+    await answered(runtime, time);
     await sleep(50);
     assert.equal(posts().length, before + 1, `${what}: one request`);
     return posts().at(-1).body;
@@ -648,6 +653,7 @@ test('a watch that could not start is left out of telemetry, never told as none'
   await until(() => posts().length === 1, 'the keepalive');
   assert.equal(runtime.parts.watch, null);
   assert.ok(app.debugLines.includes('the anchor watch could not start: no clock'), app.debugLines.join('\n'));
+  await answered(runtime, time);
   time.time.advance(60 * 1000);
   runtime.parts.uplink.wake();
   await until(() => posts().length === 2, 'the next keepalive');
@@ -671,6 +677,7 @@ test('a saved watch that cannot be used is left out of telemetry, never told as 
   await until(() => posts(from).length === 1, 'the keepalive');
   assert.deepEqual(watch().faults(), ['recovery_needed']);
   assert.deepEqual(posts(from)[0].body, { samples: [] }, 'left out, never null');
+  await answered(runtime, time);
   time.time.advance(60 * 1000);
   second();
   runtime.parts.uplink.wake();

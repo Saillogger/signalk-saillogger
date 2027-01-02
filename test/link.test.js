@@ -476,7 +476,9 @@ test('what unpairing cannot remove is named, with the reason', (t) => {
   fs.writeFileSync(path.join(dir, 'configuration.json'), '{}');
   fs.chmodSync(locked, 0o500);
   try {
-    assert.deepEqual(removeSessionData(dir), [{ name: 'journal', code: 'EACCES' }]);
+    const left = removeSessionData(dir);
+    assert.deepEqual(left.map(({ name }) => name), ['journal']);
+    assert.match(left[0].code, /^(EACCES|ENOTEMPTY)$/); // the second on macOS, from Node.js 24
   } finally {
     fs.chmodSync(locked, 0o700);
   }
