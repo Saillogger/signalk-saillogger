@@ -21,7 +21,7 @@ const {
 
 loopbackOnly();
 
-const { FusionAlarm, confirms, alarmLevels, BUILT_IN, TIMING: ALARM_TIMING } = require('../lib/fusion/alarm');
+const { FusionAlarm, confirms, alarmLevels, chosenLevels, BUILT_IN, TIMING: ALARM_TIMING } = require('../lib/fusion/alarm');
 const {
   FusionNetwork, Deframer, frame, parseAnnouncement, directedBroadcast, localInterfaces, PROBE, TIMING, MAX_PAYLOAD, MAX_ANNOUNCEMENT,
   MAX_STEREOS,
@@ -371,6 +371,69 @@ test('alarmLevels: one level for every zone, or one per zone (null: left as it i
   assert.throws(() => alarmLevels('loud'), /not a level/);
 });
 
+const NAMES = ['Saloon', 'Cockpit', 'Lounge', 'Bow'].map((name, zone) => messages.zoneName(zone, name));
+/** The zones of a stereo on a choice of them: those of stereo 1234567890 numbered `on`. */
+const only = (...on) => ({ serial: '1234567890', on });
+
+test('Stereo.zones: by number and name, as it last told them; two linked, one entry; left out, one with no volume, one disabled, and one limited to 0; unknown until it has told them', () => {
+  const zones = (...frames) => heard(...frames).stereo.zones();
+  const volumes = messages.volumes([9, 0, 9, 9]);
+  const named = (...names) => names.map((name) => ({ zones: [['Saloon', 'Cockpit', 'Lounge', 'Bow'].indexOf(name) + 1], name }));
+  assert.equal(zones(messages.power(false)), null, 'in standby');
+  assert.equal(zones(messages.power(true), volumes, messages.mute(false), messages.settings({ 2: 1 }), messages.limits([24, 24, 24, 24])), null, 'their names yet to come');
+  assert.deepEqual(zones(volumes, ...NAMES), named('Saloon', 'Cockpit', 'Lounge', 'Bow'), 'one at 0 too');
+  assert.deepEqual(zones(volumes, NAMES[1], messages.zoneName(7, 'No such zone')).map((z) => z.name), ['Zone 1', 'Cockpit', 'Zone 3', 'Zone 4'], 'without names');
+  assert.deepEqual(zones(messages.volumes([9, null, 9, null]), ...NAMES), named('Saloon', 'Lounge'));
+  assert.deepEqual(zones(messages.limits([24, 24, 0, 24]), volumes, ...NAMES), named('Saloon', 'Cockpit', 'Bow'));
+  assert.deepEqual(zones(messages.settings({ 6: 0, 2: 0, 3: 0, 4: 1, 5: 1 }), messages.settings({ 66: 3 }), volumes, ...NAMES), named('Saloon', 'Lounge', 'Bow'));
+  assert.deepEqual(zones(messages.settings({ 5: 1 }), volumes, ...NAMES, messages.setting(5, 0)), named('Saloon', 'Cockpit', 'Lounge'), 'a setting changed since');
+  const linked = { zones: [1, 2], name: 'Saloon + Cockpit' };
+  assert.deepEqual(zones(messages.settings({ 2: 1, 3: 1 }), volumes, ...NAMES), [linked, ...named('Lounge', 'Bow')]);
+  assert.deepEqual(zones(messages.settings({ 2: 1, 3: 0 }), volumes, ...NAMES), named('Saloon', 'Lounge', 'Bow'), 'linked to one disabled');
+  assert.deepEqual(zones(volumes, NAMES[0], messages.zoneName(0, 'Salon')).map((z) => z.name)[0], 'Salon', 'renamed');
+  const long = zones(messages.settings({ 2: 1 }), volumes, messages.zoneName(0, `a\u0001${'x'.repeat(60)}`), messages.zoneName(1, 'y'.repeat(60)))[0].name;
+  assert.equal(long, `a ${'x'.repeat(60)} +`, 'without control characters, 64 characters at most');
+  // Cut short, or counting more than it has: what came whole is read.
+  const cut = [[0x15, 0x80, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5, 0], [0x15, 0x80, 1], [0x14, 0x80, 5, 0, 0, 0], [0x2d, 0x80]].map((bytes) => frame(Buffer.from(bytes)));
+  assert.deepEqual(zones(...cut, volumes, ...NAMES), named('Saloon', 'Cockpit', 'Bow'));
+});
+
+test('Stereo.zones: as an earlier run kept them until it tells them, with none to choose from too', () => {
+  const network = new FusionNetwork({ clock: controlledClock().clock });
+  const kept = [{ zones: [1], name: 'Saloon' }, { zones: [2], name: 'Cockpit' }];
+  const stereo = network.remember('1234567890', '192.0.2.10', kept);
+  assert.deepEqual(stereo.zones(), kept);
+  stereo.receive(messages.power(false));
+  assert.deepEqual(stereo.zones(), kept, 'in standby');
+  stereo.receive(Buffer.concat([messages.volumes([9, 9, 9, null]), ...NAMES]));
+  assert.deepEqual(stereo.zones().map((z) => z.name), ['Saloon', 'Cockpit', 'Lounge']);
+  stereo.receive(messages.power(false));
+  assert.equal(stereo.zones().length, 3, 'in standby again: as it last told them');
+  assert.deepEqual(network.remember('2222222222', '192.0.2.11', []).zones(), []);
+  assert.equal(network.remember('3333333333', '192.0.2.12').zones(), null);
+});
+
+test('Stereo.chosenZones and chosenLevels: silent in each zone not chosen, one linked to a zone chosen with it; every zone with none chosen, with another stereo\'s, or once none of those chosen can sound', () => {
+  const { stereo } = heard(messages.volumes([9, 9, 9, 9]), ...NAMES);
+  const zones = (choice) => {
+    const chosen = stereo.chosenZones(choice);
+    return chosen && [...chosen];
+  };
+  const all = [12, 12, 12, 12];
+  assert.deepEqual([zones(only(2, 4)), chosenLevels(stereo, all, only(2, 4))], [[2, 4], [0, 12, 0, 12]]);
+  for (const choice of [null, undefined, { serial: '2222222222', on: [2] }]) {
+    assert.deepEqual([zones(choice), chosenLevels(stereo, all, choice)], [null, all], JSON.stringify(choice));
+  }
+  assert.deepEqual(chosenLevels(stereo, [12, null, 12, null], only(1)), [12, null, 0, null], 'zones left as they are');
+  assert.deepEqual(chosenLevels(stereo, [12, null, 12, null], only(2)), [12, null, 12, null], 'the one chosen left as it is');
+  stereo.receive(messages.setting(3, 0)); // zone 2 disabled since
+  assert.deepEqual(chosenLevels(stereo, all, only(2, 4)), [0, 0, 0, 12]);
+  assert.deepEqual([zones(only(2)), chosenLevels(stereo, all, only(2))], [null, all], 'none of them left');
+  stereo.receive(messages.settings({ 2: 1, 3: 1 }));
+  assert.deepEqual([zones(only(2)), zones(only(1, 3)), zones(only(4))], [[1, 2], [1, 2, 3], [4]], 'zones 1 and 2 linked');
+  assert.deepEqual(chosenLevels(heard().stereo, all, only(3)), [0, 0, 12, 0], 'a stereo that has not told its zones: as chosen');
+});
+
 // ---- Finding stereos on the network ----
 
 test('parseAnnouncement: a stereo\'s serial number, name, model, power and control address, from that address only', () => {
@@ -621,7 +684,7 @@ test('FusionNetwork.missing: no stereo heard for missingMs, three probes\' time,
   network.stop();
 });
 
-test('FusionNetwork: a stereo that stops answering probes, checked at its address once a round: heard while its control port answers, nothing sent, logged once; missing once neither answers, and back as it answers again, each told and logged once', async (t) => {
+test('FusionNetwork: a stereo that stops answering probes, checked at its address once a round: heard while its control port answers, its zones read once, and nothing else sent, logged once; missing once neither answers, and back as it answers again, each told and logged once', async (t) => {
   const lan = await new FakeLan().start();
   const fake = await new FakeStereo({ lan, hidden: true }).start();
   const { clock, time } = controlledClock();
@@ -648,7 +711,8 @@ test('FusionNetwork: a stereo that stops answering probes, checked at its addres
   }
   assert.equal(network.missing(), false, 'four minutes on, heard by its checks alone');
   assert.equal(stereo.connected, false);
-  assert.equal(fake.frames.length, 0, 'nothing sent');
+  assert.deepEqual(fake.frames, ['0100'], 'its status asked for once');
+  assert.equal(stereo.zones().length, 4);
   assert.deepEqual(lines, ['Fusion: stereo 1234567890 at 127.0.0.1 answers on its control port, not to probes']);
 
   await fake.move({ announce: false }); // its control port gone too
@@ -684,19 +748,200 @@ test('FusionNetwork: no check while an alarm is attached, so its connection to t
   });
   const stereo = network.remember('1234567890', '127.0.0.1');
   network.start();
-  await until(() => fake.connections >= 2, 'checked');
+  await until(() => stereo.zonesRead && fake.connections >= 4, 'its zones read, and checked since');
   network.attach();
+  const from = fake.received.length;
   stereo.connect();
-  await until(() => stereo.connected && fake.commands().length > 0, 'the alarm\'s connection open'); // and a check's just before it counted
+  await until(() => stereo.connected && fake.commands(from).length > 0, 'the alarm\'s connection open'); // and a check's just before it counted
   const connections = fake.connections;
   const probes = lan.probes.length;
   await until(() => lan.probes.length >= probes + 4, 'rounds');
   assert.equal(fake.connections, connections, 'no check meanwhile');
   assert.equal(fake.clients.size, 1);
   assert.equal(stereo.connected, true);
-  assert.deepEqual(fake.commands().map(([name]) => name), ['requestStatus'], 'only the alarm\'s');
+  assert.deepEqual(fake.commands(from).map(([name]) => name), ['requestStatus'], 'only the alarm\'s');
   network.detach();
   await until(() => fake.connections >= connections + 2, 'checked again');
+});
+
+/** A FusionNetwork that looks for stereos on `lan` only, a round every 30 ms; stopped, and the stereos on it closed, as the test ends. */
+function searching(t, lan, timing = {}) {
+  const options = lan.networkOptions;
+  const network = new FusionNetwork({ ...options, timing: { ...options.timing, probeEveryMs: 30, ...timing } });
+  t.after(async () => {
+    network.stop();
+    network.detach();
+    for (const stereo of lan.stereos) await stereo.close();
+    await lan.close();
+  });
+  /** Once `n` more rounds are over. */
+  network.rounds = async (n) => {
+    const probes = lan.probes.length;
+    await until(() => lan.probes.length > probes + n, 'rounds');
+  };
+  return network;
+}
+
+test('FusionNetwork: the zones of a stereo that is on read once, on a connection of its own that asks for its status and nothing else; not in standby, and again once it has been', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, power: false }).start();
+  const network = searching(t, lan, { probeEveryMs: 150 }); // an answer later than the next probe has it checked, and asked
+  const stereo = network.stereo('1234567890');
+  const before = { mute: fake.mute, source: fake.source, volumes: [...fake.volumes] };
+  network.start();
+  await until(() => stereo.power === false, 'heard in standby');
+  await network.rounds(3);
+  assert.deepEqual(fake.frames, [], 'not asked in standby');
+  assert.equal(stereo.zones(), null);
+
+  fake.setPower(true);
+  await until(() => stereo.zones() && stereo.zones()[3].name === 'Bow', 'its zones, with their names');
+  await until(() => fake.clients.size === 0, 'its connection closed');
+  await network.rounds(3);
+  assert.deepEqual(fake.frames, ['0100'], 'asked once');
+  assert.deepEqual(stereo.zones().map((z) => z.name), ['Saloon', 'Cockpit', 'Lounge', 'Bow']);
+  assert.deepEqual(fake.state, { power: true, ...before }, 'as it was');
+  assert.equal(stereo.connected, false);
+
+  fake.setPower(false);
+  await until(() => stereo.power === false, 'in standby again');
+  fake.zoneNames[0] = 'Salon';
+  fake.setPower(true);
+  await until(() => stereo.zones()[0].name === 'Salon', 'read again');
+  await until(() => fake.clients.size === 0, 'closed again');
+  await network.rounds(3);
+  assert.deepEqual(fake.frames, ['0100', '0100']);
+});
+
+test('FusionNetwork: the zones of a stereo just turned on, which tells them a while later, unasked: its connection kept until then; closed at once if it is put in standby first', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, power: false, bootMs: 300 }).start();
+  const network = searching(t, lan);
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => stereo.power === false, 'heard in standby');
+  fake.setPower(true);
+  await until(() => fake.commands().length === 1, 'asked');
+  assert.equal(fake.booting, true, 'starting: its power alone told');
+  await network.rounds(2);
+  assert.deepEqual([fake.clients.size, stereo.zones()], [1, null], 'waited for');
+  fake.setPower(false);
+  await until(() => fake.clients.size === 0, 'closed in standby');
+  await sleep(300); // over its start
+  const asked = fake.commands().length;
+  fake.setPower(true);
+  await until(() => stereo.zones() !== null, 'its zones');
+  assert.equal(fake.commands().length, asked + 1, 'asked once');
+  await until(() => fake.clients.size === 0, 'closed');
+});
+
+test('FusionNetwork: the zones of a stereo whose names come after their volumes: waited for', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, silent: ['zoneNames'] }).start();
+  const network = searching(t, lan);
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => stereo.reportedAt.has('volumes'), 'its volumes');
+  await sleep(300);
+  assert.equal(stereo.zones(), null, 'not told yet');
+  fake.silent.clear();
+  fake.report('zoneNames');
+  await until(() => stereo.zones() !== null, 'their names');
+  assert.deepEqual([stereo.zones()[3].name, fake.commands().length], ['Bow', 1]);
+});
+
+test('FusionNetwork: the zones of a stereo that tells them no names: by number, once zonesMs are over', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, silent: ['zoneNames'] }).start();
+  const network = searching(t, lan);
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => stereo.zones() !== null, 'its zones');
+  assert.deepEqual(stereo.zones().map((z) => z.name), ['Zone 1', 'Zone 2', 'Zone 3', 'Zone 4']);
+  await network.rounds(3);
+  assert.equal(fake.commands().length, 1, 'asked once');
+});
+
+test('FusionNetwork: a stereo whose connection is lost before zonesMs: its zones read again as it is next heard', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, silent: ['zoneNames'] }).start();
+  const network = searching(t, lan);
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => stereo.reportedAt.has('volumes'), 'its volumes');
+  fake.silent.clear();
+  fake.disconnectAll();
+  await until(() => stereo.zones() !== null, 'read again');
+  assert.deepEqual([stereo.zones()[3].name, fake.commands().length], ['Bow', 2]);
+});
+
+test('FusionNetwork: a stereo that is on and tells no zones within zonesMs has none to choose from, until it tells them; one whose zones an earlier run kept has those', async (t) => {
+  const lan = await new FakeLan().start();
+  const silent = ['volumes', 'zoneNames'];
+  const fake = await new FakeStereo({ lan, silent }).start();
+  const other = await new FakeStereo({ lan, serial: '2222222222', silent }).start();
+  const network = searching(t, lan);
+  const stereo = network.stereo('1234567890');
+  const kept = [{ zones: [1], name: 'Saloon' }, { zones: [2], name: 'Cockpit' }];
+  network.remember('2222222222', '127.0.0.1', kept);
+  const told = new Set();
+  network.watch((s, kind) => kind === 'zones' && told.add(s.serial));
+  network.start();
+  await until(() => told.size === 2, 'both asked for zonesMs');
+  assert.deepEqual([stereo.zones(), network.stereo('2222222222').zones()], [[], kept]);
+  for (const s of [fake, other]) s.silent.clear();
+  await until(() => stereo.zones().length === 4 && network.stereo('2222222222').zones().length === 4, 'asked again, and told');
+});
+
+test('FusionNetwork: the zones of a stereo last heard in standby, on since and no longer announcing itself: read as it is next checked, whatever it tells before its power', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan, power: false }).start();
+  const network = searching(t, lan);
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => stereo.power === false, 'heard in standby');
+  fake.hidden = true;
+  fake.server.on('connection', (socket) => socket.write(messages.name('Test Stereo'))); // before it answers, as an MS-RA770 tells something first
+  fake.setPower(true);
+  await until(() => stereo.zones() !== null && stereo.power === true, 'its zones, and its power');
+});
+
+test('FusionNetwork: the zones of a stereo that tells nothing: its connection closed after zonesMs, and opened again as it is next heard; ended at once as an alarm attaches, and none while it is', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan }).start();
+  fake.stalled = true;
+  const network = searching(t, lan, { zonesMs: 100 });
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => fake.connections >= 3, 'asked again');
+  assert.ok(fake.clients.size <= 1, 'one at a time');
+  await until(() => fake.clients.size === 1, 'asked once more');
+  network.attach();
+  await until(() => fake.clients.size === 0, 'ended');
+  const { connections } = fake;
+  await network.rounds(3);
+  assert.equal(fake.connections, connections, 'none while an alarm is attached');
+  assert.equal(stereo.zones(), null);
+  fake.stalled = false;
+  network.detach();
+  await until(() => stereo.zones() !== null, 'read once it detaches');
+});
+
+test('FusionNetwork: the zones of a stereo whose address another takes as they are read: what answers there not taken for its own', async (t) => {
+  const lan = await new FakeLan().start();
+  const fake = await new FakeStereo({ lan }).start();
+  const network = searching(t, lan, { probeEveryMs: 60 * 1000 });
+  fake.stalled = true;
+  const stereo = network.stereo('1234567890');
+  network.start();
+  await until(() => fake.commands().length === 1, 'asked');
+  fake.hidden = true;
+  lan.send(fake.announcement().replace('esn="1234567890"', 'esn="2222222222"'));
+  await until(() => stereo.ip === null, 'its address another\'s');
+  fake.stalled = false;
+  fake.report('volumes');
+  await until(() => fake.clients.size <= 1 && network.stereo('2222222222').zones() !== null, 'read for the other');
+  assert.equal(stereo.zones(), null);
 });
 
 test('FusionNetwork: with no stereo heard over a round, by probe or check, the stereos\' players searched for, from the interfaces on the boat\'s network: at that round, then each searchEveryMs while none is; never while one answers probes, nor at a round while an alarm is attached; for an alarm, at most once each probeEveryMs', async (t) => {
@@ -807,11 +1052,12 @@ test('FusionNetwork: a stereo found through its UPnP player at the address it gi
   network.watch((s, kind) => kind === 'found' && found.push([s.serial, s.ip]));
   network.start();
   await until(() => found.length === 1, 'found');
+  await until(() => network.stereo('1234567890').zonesRead, 'checked there, and its zones read');
   await sleep(300); // rounds that check it there
   assert.deepEqual(found, [['1234567890', '127.0.0.1']]);
   assert.deepEqual(network.known.map((s) => s.serial), ['1234567890']);
   assert.notEqual(network.stereo('1234567890').seenAt, null);
-  assert.equal(fake.frames.length, 0, 'nothing sent to it');
+  assert.deepEqual(fake.frames, ['0100'], 'its status asked for once');
   assert.deepEqual(lines, ['Fusion: stereo 1234567890 found through its UPnP player at 127.0.0.1: it does not answer probes']);
   assert.equal(ssdp.searches.length > 0, true);
 });
@@ -2018,6 +2264,104 @@ test('zones the stereo leaves out of its volumes: left as they are, the stereo a
   const final = await alarm.stop();
   assert.equal(final.restored, true);
   assert.deepEqual(stereo.volumes, [6, 3, 0, 1]);
+});
+
+/** The zone volumes sent, as [zone, volume], zones 1 to 4. */
+const zoneVolumes = (commands) => commands.filter(([name]) => name === 'setZoneVolume').map(([, { zone, volume }]) => [zone + 1, volume]);
+
+test('zones chosen: those left out silenced first, then those chosen set to the volume, before Play and again once on UPnP; the alarm confirmed in them, then every zone put back', async (t) => {
+  const { stereo, renderer, fusion, sound, lines } = await rig(t, { stereo: { mute: true } });
+  const before = stereo.state;
+  const alarm = fusion.sound({ file: sound, volume: 12, zones: only(2, 4) });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual([stereo.volumes, alarm.status().played], [[0, 12, 0, 12], [0, 12, 0, 12]]);
+  const set = [[1, 0], [3, 0], [2, 12], [4, 12]];
+  assert.deepEqual(zoneVolumes(stereo.commands()), [...set, ...set]);
+  const [play] = renderer.plays();
+  assert.equal(stereo.received.filter((c) => c.name === 'setZoneVolume' && c.seq < play.seq).length, 4);
+  assert.ok(lines.includes('Fusion: zone volumes: 0, 12, 0, 12'));
+
+  const mark = stereo.received.length;
+  const final = await alarm.stop();
+  assert.deepEqual([final.restored, final.unrestored], [true, []]);
+  assert.deepEqual(stereo.state, before);
+  assert.deepEqual(zoneVolumes(stereo.commands(mark)).sort(), [[1, 6], [2, 3], [3, 0], [4, 1]], 'each once');
+});
+
+test('zones chosen that stay at 0 as the alarm plays: not confirmed, and in every zone from the next attempt on', async (t) => {
+  const { stereo, fusion, sound, lines } = await rig(t, { stereo: { volumes: [9, 0, 9, 9] } });
+  stereo.drop = ({ name }) => name === 'setZoneVolume';
+  const alarm = fusion.sound({ file: sound, volume: 12, zones: only(2) });
+  await until(() => alarm.status().reason === 'the stereo did not report the alarm playing', 'not confirmed');
+  assert.deepEqual(stereo.volumes, [9, 0, 9, 9], 'whatever the others are at');
+  stereo.drop = ({ name, zone }) => name === 'setZoneVolume' && zone === 1; // zone 2 alone takes none from now on
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual([stereo.volumes, alarm.status().played], [[12, 0, 12, 12], [12, 12, 12, 12]]);
+  assert.ok(lines.includes('Fusion: no volume in the zones chosen: every zone from now on'));
+  await alarm.stop();
+  assert.deepEqual(stereo.volumes, [9, 0, 9, 9]);
+});
+
+test('zones chosen on another stereo, or none of them left to sound in: every zone sounds', async (t) => {
+  const { stereo, fusion, sound } = await rig(t, { stereo: { settings: { 3: 0 } } }); // zone 2 disabled
+  for (const zones of [{ serial: '2222222222', on: [1] }, only(2)]) {
+    const alarm = fusion.sound({ file: sound, volume: 12, zones });
+    await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+    assert.deepEqual(stereo.volumes, [12, 12, 12, 12], JSON.stringify(zones));
+    await alarm.stop();
+  }
+});
+
+test('the only zone chosen limited to 0 on the stereo since, which has not told its zones yet: every zone sounds', async (t) => {
+  const { stereo, fusion, sound } = await rig(t, { stereo: { limits: [24, 0, 24, 24], silent: ['zoneNames'] } });
+  fusion.network.remember('1234567890', '127.0.0.1', [{ zones: [1], name: 'Saloon' }, { zones: [2], name: 'Cockpit' }]);
+  const alarm = fusion.sound({ file: sound, volume: 12, zones: only(2) });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  assert.deepEqual(stereo.volumes, [12, 0, 12, 12]);
+});
+
+test('other zones chosen while the alarm plays: taken as it plays again, the others silent, and every zone again once all are; put back as they were before the alarm', async (t) => {
+  const { stereo, renderer, fusion, sound } = await rig(t);
+  const before = stereo.state;
+  const alarm = fusion.sound({ file: sound, volume: 12 });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+  const next = async (plays) => {
+    stereo.freeze();
+    await until(() => renderer.plays().length === plays && alarm.state === 'confirmed', 'played again');
+    return [stereo.volumes, alarm.status().played];
+  };
+  alarm.setVolume(20, only(3));
+  await sleep(50);
+  assert.deepEqual([stereo.volumes, alarm.status().played], [[12, 12, 12, 12], [12, 12, 12, 12]], 'not as it plays');
+  assert.deepEqual(await next(2), [[0, 0, 20, 0], [0, 0, 20, 0]]);
+  alarm.setVolume(20);
+  assert.deepEqual(await next(3), [[20, 20, 20, 20], [20, 20, 20, 20]]);
+  await alarm.stop();
+  assert.deepEqual(stereo.state, before);
+});
+
+test('zones 1 and 2 linked on the stereo: either one chosen, the alarm sounds in both, whether or not the stereo tells that they are', async (t) => {
+  for (const silent of [[], ['settings']]) {
+    const { stereo, fusion, sound } = await rig(t, { stereo: { settings: { 2: 1 }, volumes: [5, 5, 0, 1], silent } });
+    for (const zone of [1, 2]) {
+      const alarm = fusion.sound({ file: sound, volume: 12, zones: only(zone) });
+      await until(() => alarm.state === 'confirmed', 'the alarm confirmed');
+      assert.deepEqual(stereo.volumes, [12, 12, 0, 0], `zone ${zone}${silent.length ? ', not told' : ''}`);
+      await alarm.stop();
+      assert.deepEqual(stereo.volumes, [5, 5, 0, 1]);
+    }
+  }
+});
+
+test('zones chosen, on a stereo in standby that has not told its zones: woken, the alarm in those chosen alone; in standby again, every volume as it was', async (t) => {
+  const { stereo, fusion, sound } = await rig(t, { stereo: { power: false, bootMs: 300 }, renderer: { on: false } });
+  const before = stereo.state;
+  const alarm = fusion.sound({ file: sound, volume: 12, zones: only(1) });
+  await until(() => alarm.state === 'confirmed', 'the alarm confirmed', 8000);
+  assert.deepEqual([stereo.volumes, alarm.status().played], [[12, 0, 0, 0], [12, 0, 0, 0]]);
+  const final = await alarm.stop();
+  assert.deepEqual([final.restored, final.unrestored], [true, []]);
+  assert.deepEqual(stereo.state, before);
 });
 
 test('several stereos: the one with the lowest serial number unless one is named, by unit name or serial number; the one named played on, its renderer paired by serial number', async (t) => {

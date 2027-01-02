@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, BT, AUX, UPNP } = require('./helpers/fusion');
+const { loopbackOnly, FakeLan, FakeStereo, FakeSsdp, FakeRenderer, messages, BT, AUX, UPNP } = require('./helpers/fusion');
 
 loopbackOnly();
 
@@ -864,6 +864,75 @@ test('a test of the stereo: answered once the stereo plays the alarm, at the vol
   assert.equal(w.state().channels.stereo, 'ready');
 });
 
+test('the stereo\'s zones to choose from: none told yet, as an empty list; each with whether the alarm sounds in it, two linked as the first of them; null with no stereo, or fewer than two', (t) => {
+  const { clock } = controlledClock();
+  const controller = new StereoController({ app: {}, dataDir: tmpdir(t), clock });
+  const settings = (...on) => ({ on: true, volume: 9, zones: { serial: SERIAL, on } });
+  assert.equal(controller.zones(), null, 'no stereo');
+  const stereo = controller._fusionAlarm().network.remember(SERIAL, '192.0.2.10'); // a documentation address: never reached
+  assert.deepEqual(controller.zones(), { serial: SERIAL, zones: [] });
+  stereo.receive(Buffer.concat([messages.volumes([9, 9, 9, null]), messages.zoneName(0, 'Saloon'), messages.zoneName(1, 'Cockpit')]));
+  const told = (...on) => ({ serial: SERIAL, zones: ['Saloon', 'Cockpit', 'Zone 3'].map((name, i) => ({ zone: i + 1, name, on: on.includes(i + 1) })) });
+  assert.deepEqual(controller.zones(), told(1, 2, 3));
+  assert.deepEqual(controller.zones(settings(2)), told(2));
+  assert.deepEqual(controller.zones({ ...settings(2), on: false }), told(2), 'the stereo off in the settings too');
+  assert.deepEqual(controller.zones(settings(4)), told(1, 2, 3), 'none chosen that it has: every one');
+  assert.deepEqual(controller.zones({ ...settings(2), zones: { serial: '2222222222', on: [2] } }), told(1, 2, 3), 'chosen on another stereo');
+  stereo.receive(messages.settings({ 2: 1 }));
+  assert.deepEqual(controller.zones(settings(2)).zones, [{ zone: 1, name: 'Saloon + Cockpit', on: true }, { zone: 3, name: 'Zone 3', on: false }]);
+  stereo.receive(messages.setting(4, 0)); // its zone 3 disabled: one left to sound in
+  assert.equal(controller.zones(settings(2)), null);
+});
+
+test('zones chosen from a phone: a test and an alarm sound in those alone, each the stereo\'s proof, which other zones chosen take away; the stereo put back after each', async (t) => {
+  const { stereo, w, seconds, phase, fromApp, stereoSettings, drag } = await rig(t);
+  const zones = () => w.state().settings.stereo.zones;
+  const proof = () => w.state().channels.stereoProof;
+  await until(() => zones() && zones().length === 4, 'its zones told');
+  assert.deepEqual(zones()[1], { zone: 2, name: 'Cockpit', on: true });
+  stereoSettings({ zones: [{ zone: 1, on: false }, { zone: 4, on: false }] });
+  assert.deepEqual(zones().map((z) => z.on), [false, true, true, false]);
+  fromApp({ type: 'test', channel: 'stereo' }, { later: () => {} });
+  await until(() => phase() === 'audible', 'the test audible');
+  seconds(1);
+  assert.deepEqual([stereo.volumes, proof()], [[0, 9, 9, 0], { kind: 'test', age: 0 }]);
+  seconds(TEST_PLAY_MS / 1000);
+  await until(() => phase() === 'idle', 'put back');
+  assert.deepEqual(stereo.state, BEFORE);
+
+  stereoSettings({ zones: [{ zone: 3, on: false }] });
+  assert.equal(proof(), undefined);
+  drag();
+  await until(() => phase() === 'audible', 'the alarm audible');
+  seconds(1, at(EQUATOR, 45));
+  assert.deepEqual([stereo.volumes, proof()], [[0, 9, 0, 0], { kind: 'alarm', age: 0 }]);
+  fromApp({ type: 'weigh', watchId: w.record.watchId });
+  await until(() => phase() === 'idle', 'put back again');
+  assert.deepEqual(stereo.state, BEFORE);
+});
+
+test('a restart with the stereo in standby: its zones told as the earlier run kept them, those chosen with them, and an alarm sounds in those alone', async (t) => {
+  const { stereo, controller, w, file, stereoSettings } = await rig(t);
+  const kept = path.join(path.dirname(file), STEREOS_FILE);
+  await until(() => fs.existsSync(kept) && readKept(kept).stereos[0].zones, 'its zones told, and kept');
+  stereoSettings({ zones: [{ zone: 2, on: false }, { zone: 3, on: false }] });
+  const settings = { ...w.settings.stereo };
+  w.stop();
+  await controller.stop();
+  stereo.setPower(false);
+  const before = stereo.state;
+
+  const { next } = restarted(t, controller, file);
+  next.start();
+  assert.deepEqual(next.zones(settings).zones, ['Saloon', 'Cockpit', 'Lounge', 'Bow'].map((name, i) => ({ zone: i + 1, name, on: i === 0 || i === 3 })));
+  next.take(settings);
+  await until(() => next.status().phase === 'audible', 'the alarm audible', 8000);
+  assert.deepEqual(stereo.volumes, [9, 0, 0, 9]);
+  next.putBack();
+  await until(() => next.status().phase === 'idle', 'put back');
+  assert.deepEqual(stereo.state, before);
+});
+
 test('a new run, the stereo no longer answering probes: an alarm sounds on it at the address the earlier run kept, connected at once, not after findMs', async (t) => {
   const { stereo, controller, lines, file } = await rig(t);
   await until(() => lines.includes(`Fusion: stereo ${SERIAL} (Test Stereo, Test Model) at 127.0.0.1`), 'the stereo found');
@@ -1005,7 +1074,7 @@ test('the stereo in the state: one an earlier run kept that answers on its contr
   await until(() => fake.connections > checks + 1, 'checked again');
   assert.equal(controller.word(), 'ready', 'heard on its control port');
   assert.ok(lines.includes(`Fusion: stereo ${SERIAL} at 127.0.0.1 answers on its control port, not to probes`));
-  assert.equal(fake.frames.length, 0, 'nothing sent to it');
+  assert.deepEqual(fake.frames, ['0100'], 'its status asked for once, for its zones');
 
   await fake.move({ announce: false }); // its control port gone too
   await sleep(150); // the checks under way over
@@ -1015,40 +1084,42 @@ test('the stereo in the state: one an earlier run kept that answers on its contr
   assert.equal(controller.word({ on: false, volume: 14 }), 'off');
 });
 
+/** A stereo on a network, with the zones it has told (Stereo.zones()), or none yet. Documentation addresses: only written to the file, never reached. */
+const stereoAt = (serial, ip, zones = null) => ({ serial, ip, zones: () => zones });
+
+/** A network that keeps what it is told to remember, and `told`, its watcher. */
+function keeping(dir, lines = []) {
+  const network = { known: [], remembered: [], told: null };
+  network.remember = (serial, ip, zones) => network.remembered.push([serial, ip, ...(zones ? [zones] : [])]);
+  network.watch = (fn) => {
+    network.told = fn;
+    return () => {};
+  };
+  new StereoController({ app: {}, dataDir: dir, log: (line) => lines.push(line) })._keepStereos(network);
+  return network;
+}
+
 test('fusion-stereos.json: read as discovery starts, each address remembered; written as a stereo announces itself or is found, only once an address has changed; one that cannot be used removed and logged', (t) => {
   const dir = tmpdir(t);
   const kept = path.join(dir, STEREOS_FILE);
   const lines = [];
-  const stub = () => {
-    const network = { known: [], remembered: [], told: null };
-    network.remember = (serial, ip) => network.remembered.push([serial, ip]);
-    network.watch = (fn) => {
-      network.told = fn;
-      return () => {};
-    };
-    return network;
-  };
-  const keep = (network) => new StereoController({ app: {}, dataDir: dir, log: (line) => lines.push(line) })._keepStereos(network);
-
-  // Documentation addresses: only written to the file, never reached.
   fs.writeFileSync(kept, JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.10' }, { serial: '2222222222', ip: '192.0.2.11' }] }));
-  const network = stub();
-  keep(network);
+  const network = keeping(dir, lines);
   assert.deepEqual(network.remembered, [[SERIAL, '192.0.2.10'], ['2222222222', '192.0.2.11']]);
   const written = () => fs.statSync(kept).ino;
   const first = written();
-  network.known = [{ serial: SERIAL, ip: '192.0.2.10' }, { serial: '2222222222', ip: '192.0.2.11' }];
+  network.known = [stereoAt(SERIAL, '192.0.2.10'), stereoAt('2222222222', '192.0.2.11')];
   network.told(network.known[0], 'announcement');
   network.told(network.known[1], 'found');
   assert.equal(written(), first, 'as it was: not written');
-  network.known = [{ serial: SERIAL, ip: '192.0.2.12' }, { serial: '2222222222', ip: '192.0.2.12' }];
+  network.known = [stereoAt(SERIAL, '192.0.2.12'), stereoAt('2222222222', '192.0.2.12')];
   network.told(network.known[0], 'power');
   network.told(null, 'missing');
   assert.equal(written(), first, 'not for a status, nor as stereos go missing');
   network.told(network.known[0], 'announcement');
   assert.deepEqual(readKept(kept), { version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.12' }] }, 'an address for one stereo');
   assert.equal(fs.statSync(kept).mode & 0o777, 0o600);
-  network.known = [{ serial: SERIAL, ip: '192.0.2.13' }];
+  network.known = [stereoAt(SERIAL, '192.0.2.13')];
   network.told(network.known[0], 'found');
   assert.deepEqual(readKept(kept), { version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.13' }] });
   assert.deepEqual(lines, []);
@@ -1063,34 +1134,55 @@ test('fusion-stereos.json: read as discovery starts, each address remembered; wr
   ];
   for (const text of bad) {
     fs.writeFileSync(kept, text);
-    const other = stub();
-    keep(other);
-    assert.deepEqual(other.remembered, [], text);
+    assert.deepEqual(keeping(dir, lines).remembered, [], text);
     assert.equal(fs.existsSync(kept), false, text);
   }
   assert.deepEqual(lines, bad.map(() => `${kept} cannot be used: removed, the stereos looked for on the network`));
+});
+
+test('fusion-stereos.json: a stereo\'s zones beside its address once it has told them, and remembered with it; written as they change; what are not zones left out, the address kept', (t) => {
+  const dir = tmpdir(t);
+  const kept = path.join(dir, STEREOS_FILE);
+  const zones = [{ zones: [1, 2], name: 'Saloon + Cockpit' }, { zones: [4], name: 'Bow' }];
+  const network = keeping(dir);
+  const saved = (...stereos) => {
+    network.known = stereos;
+    network.told(stereos[0], 'announcement');
+    return readKept(kept).stereos;
+  };
+  assert.deepEqual(saved(stereoAt(SERIAL, '192.0.2.10')), [{ serial: SERIAL, ip: '192.0.2.10' }], 'not told yet');
+  assert.deepEqual(saved(stereoAt(SERIAL, '192.0.2.10', zones), stereoAt('2222222222', '192.0.2.11', [])),
+    [{ serial: SERIAL, ip: '192.0.2.10', zones }, { serial: '2222222222', ip: '192.0.2.11', zones: [] }]);
+  assert.deepEqual(keeping(dir).remembered, [[SERIAL, '192.0.2.10', zones], ['2222222222', '192.0.2.11', []]]);
+  const renamed = [zones[0], { zones: [4], name: 'Foredeck' }];
+  assert.deepEqual(saved(stereoAt(SERIAL, '192.0.2.10', renamed))[0].zones, renamed);
+
+  const lines = [];
+  const bad = [
+    'Saloon', {}, null, [null], [{ name: 'Bow' }], [{ zones: [], name: 'Bow' }], [{ zones: [0], name: 'Bow' }], [{ zones: [5], name: 'Bow' }],
+    [{ zones: ['4'], name: 'Bow' }], [{ zones: [4] }], [{ zones: [4], name: 4 }], Array.from({ length: 5 }, () => ({ zones: [1], name: 'Saloon' })),
+  ];
+  for (const wrong of bad) {
+    fs.writeFileSync(kept, JSON.stringify({ version: 1, stereos: [{ serial: SERIAL, ip: '192.0.2.10', zones: wrong }] }));
+    assert.deepEqual(keeping(dir, lines).remembered, [[SERIAL, '192.0.2.10']], JSON.stringify(wrong));
+  }
+  assert.deepEqual(lines, []);
 });
 
 test('fusion-stereos.json: one that cannot be read left as it is, and logged; a write that fails tried again as a stereo is next heard, by a check too, and logged once; 16 stereos kept at most, as many as it is read with', (t) => {
   const dir = tmpdir(t);
   const kept = path.join(dir, STEREOS_FILE);
   const lines = [];
-  const network = { known: [], told: null };
-  network.remember = () => assert.fail('nothing to remember');
-  network.watch = (fn) => {
-    network.told = fn;
-    return () => {};
-  };
   fs.mkdirSync(kept); // can be neither read nor written over
-  new StereoController({ app: {}, dataDir: dir, log: (line) => lines.push(line) })._keepStereos(network);
+  const network = keeping(dir, lines);
+  assert.deepEqual(network.remembered, []);
   assert.equal(fs.statSync(kept).isDirectory(), true, 'left as it is');
-  // Documentation addresses: only written to the file, never reached.
-  network.known = Array.from({ length: 17 }, (_, i) => ({ serial: `S${i}`, ip: `192.0.2.${i + 1}` }));
+  network.known = Array.from({ length: 17 }, (_, i) => stereoAt(`S${i}`, `192.0.2.${i + 1}`));
   network.told(network.known[0], 'announcement');
   network.told(network.known[0], 'answered');
   fs.rmdirSync(kept);
   network.told(network.known[0], 'answered');
-  assert.deepEqual(readKept(kept), { version: 1, stereos: network.known.slice(0, 16) });
+  assert.deepEqual(readKept(kept), { version: 1, stereos: network.known.slice(0, 16).map(({ serial, ip }) => ({ serial, ip })) });
   assert.deepEqual(lines, [
     `${kept} cannot be read (EISDIR): the stereos looked for on the network`,
     `${kept} cannot be written (EISDIR): after a restart, the stereo would be found only if it answers on the network`,
@@ -1099,7 +1191,8 @@ test('fusion-stereos.json: one that cannot be read left as it is, and logged; a 
 
 /**
  * A controller on a clock the test moves, with a stand-in for its Fusion
- * alarm: `fusion.on`, the stereo an alarm would sound on (soundsOn()), and
+ * alarm: `fusion.on`, the stereo an alarm would sound on (soundsOn()), with
+ * its own chosenZones() if it is to sound in others than those chosen, and
  * `found(stereo, played, state)`, the one its alarm has found, or none,
  * with the levels it set for the play confirmed, and its state.
  */
@@ -1107,7 +1200,9 @@ function proofRig(t, { dir = tmpdir(t), wall0 = BASE } = {}) {
   const { clock, time } = controlledClock(wall0);
   const lines = [];
   const controller = new StereoController({ app: {}, dataDir: dir, clock, log: (line) => lines.push(line) });
-  const fusion = { on: null, soundsOn: () => fusion.on, network: { clock, known: [], remember() {}, watch: () => () => {}, start() {} } };
+  // Each stereo with its four zones, whichever of them are chosen.
+  const stereo = (serial) => ({ serial, limits: [null, null, null, null], chosenZones: (zones) => (zones ? new Set(zones.on) : null) });
+  const fusion = { on: null, soundsOn: () => fusion.on && { ...stereo(fusion.on.serial), ...fusion.on }, network: { clock, known: [], remember() {}, watch: () => () => {}, start() {}, stereo } };
   controller._fusionAlarm = () => fusion;
   const found = (stereo, played = [14, 14, 14, 14], state = 'confirmed') => {
     controller._alarm = stereo ? { status: () => ({ state, stereo, played }) } : null;
@@ -1127,7 +1222,7 @@ test('the stereo\'s proof: a play it confirmed, kept in fusion-proof.json, 0600,
   assert.equal(fs.existsSync(file), false, 'the alarm has found no stereo: none');
   found(THE_STEREO);
   controller.prove('test', ON_14);
-  assert.deepEqual(readKept(file), { version: 1, serial: SERIAL, kind: 'test', volume: 14, at: BASE });
+  assert.deepEqual(readKept(file), { version: 1, serial: SERIAL, kind: 'test', volume: 14, levels: [14, 14, 14, 14], at: BASE });
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   time.advance(90500);
   assert.deepEqual(controller.proof(ON_14), { kind: 'test', ago: 90500 });
@@ -1142,7 +1237,7 @@ test('the stereo\'s proof: a play it confirmed, kept in fusion-proof.json, 0600,
 
   found(THE_STEREO, [20, 20, 20, 20]);
   controller.prove('alarm', { on: true, volume: 20 });
-  assert.deepEqual(readKept(file), { version: 1, serial: SERIAL, kind: 'alarm', volume: 20, at: BASE + 90500 });
+  assert.deepEqual(readKept(file), { version: 1, serial: SERIAL, kind: 'alarm', volume: 20, levels: [20, 20, 20, 20], at: BASE + 90500 });
   assert.deepEqual(controller.proof({ on: true, volume: 20 }), { kind: 'alarm', ago: 0 });
   assert.equal(controller.proof(ON_14), null, 'the last one alone');
   controller.prove('alarm', { on: false, volume: 14 });
@@ -1153,14 +1248,14 @@ test('the stereo\'s proof: a play it confirmed, kept in fusion-proof.json, 0600,
   assert.deepEqual(lines, []);
 });
 
-test('the stereo\'s proof only at the volume its alarm played: the levels it set for the play confirmed, as asked, a zone left as it is aside; none for another, or with no play confirmed', (t) => {
+test('the stereo\'s proof only at the volume its alarm played, in the zones chosen: the levels it set for the play confirmed, as asked, a zone left as it is aside; none for another volume, for other zones, or with no play confirmed', (t) => {
   const { controller, fusion, found, file } = proofRig(t);
   fusion.on = THE_STEREO;
-  const proven = (played, state = 'confirmed') => {
+  const proven = (played, state = 'confirmed', settings = ON_14) => {
     controller.clearProof();
     found(THE_STEREO, played, state);
-    controller.prove('test', ON_14);
-    return controller.proof(ON_14);
+    controller.prove('test', settings);
+    return controller.proof(settings);
   };
   assert.deepEqual(proven([14, 14, 14, 14]), { kind: 'test', ago: 0 });
   assert.deepEqual(proven([14, null, 14, null]), { kind: 'test', ago: 0 }, 'zones left as they are');
@@ -1169,7 +1264,28 @@ test('the stereo\'s proof only at the volume its alarm played: the levels it set
   assert.equal(proven([null, null, null, null]), null, 'every zone left as it is');
   assert.equal(proven(null), null, 'no levels set');
   assert.equal(proven([14, 14, 14, 14], 'playing'), null, 'not confirmed');
+  assert.equal(proven([14, 0, 14, 0]), null, 'two zones silent, the settings every zone since');
+  const some = (...on) => ({ ...ON_14, zones: { serial: SERIAL, on } });
+  assert.deepEqual(proven([14, 0, 14, 0], 'confirmed', some(1, 3)), { kind: 'test', ago: 0 }, 'in the zones chosen');
+  assert.deepEqual(proven([14, null, 0, 0], 'confirmed', some(1)), { kind: 'test', ago: 0 }, 'a zone left as it is');
+  assert.equal(proven([14, 0, 14, 0], 'confirmed', some(1)), null, 'in one more than the settings have since');
+  assert.equal(proven([14, 0, 0, 0], 'confirmed', some(1, 3)), null, 'in one fewer');
+  assert.equal(proven([14, 14, 14, 14], 'confirmed', some(1, 3)), null, 'in every zone');
   assert.equal(fs.existsSync(file), false);
+});
+
+test('the stereo\'s proof told only while an alarm would sound in the zones it played in: not once every zone would, as the one chosen is disabled on the stereo, or none is chosen any more', (t) => {
+  const { controller, fusion, found } = proofRig(t);
+  const cockpit = { ...ON_14, zones: { serial: SERIAL, on: [2] } };
+  fusion.on = THE_STEREO;
+  found(THE_STEREO, [0, 14, 0, 0]);
+  controller.prove('test', cockpit);
+  assert.deepEqual(controller.proof(cockpit), { kind: 'test', ago: 0 });
+  assert.equal(controller.proof(ON_14), null, 'none chosen, as on a boat paired anew');
+  fusion.on = { ...THE_STEREO, chosenZones: () => null };
+  assert.equal(controller.proof(cockpit), null, 'disabled');
+  fusion.on = THE_STEREO;
+  assert.deepEqual(controller.proof(cockpit), { kind: 'test', ago: 0 }, 'enabled again');
 });
 
 test('the stereo\'s proof through a restart: back from fusion-proof.json with its age; one that cannot be used removed and logged; one that cannot be read, or dated later than now, left as it is and unused', (t) => {
@@ -1185,13 +1301,15 @@ test('the stereo\'s proof through a restart: back from fusion-proof.json with it
   assert.deepEqual(again.lines, []);
 
   const file = again.file;
-  const good = { version: 1, serial: SERIAL, kind: 'test', volume: 14, at: BASE - 60000 };
+  const good = { version: 1, serial: SERIAL, kind: 'test', volume: 14, at: BASE - 60000 }; // as 6.1 keeps it, with no levels
   const bad = [
     '{',
     JSON.stringify({ ...good, version: 2 }),
     JSON.stringify({ ...good, serial: 'no serial' }),
     JSON.stringify({ ...good, kind: 'phone' }),
     JSON.stringify({ ...good, volume: 25 }),
+    JSON.stringify({ ...good, levels: [14, 14] }),
+    JSON.stringify({ ...good, levels: [14, 14, 14, 25] }),
     JSON.stringify({ ...good, at: 'yesterday' }),
   ];
   for (const text of bad) {
@@ -1212,6 +1330,7 @@ test('the stereo\'s proof through a restart: back from fusion-proof.json with it
   const right = proofRig(t, { dir, wall0: BASE + 61000 });
   right.fusion.on = THE_STEREO;
   assert.deepEqual(right.controller.proof(ON_14), { kind: 'test', ago: 60000 }, 'used once the clock has passed it');
+  assert.equal(right.controller.proof({ ...ON_14, zones: { serial: SERIAL, on: [1] } }), null, 'of every zone');
 
   fs.rmSync(file);
   fs.mkdirSync(file); // can be neither read nor written over

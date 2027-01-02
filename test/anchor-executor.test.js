@@ -17,10 +17,10 @@ const MID_2027 = Date.UTC(2027, 6, 2, 12); // 2027.5
 /**
  * A context for plan(): real fixes and readings, the readings' World
  * Magnetic Model at the latest usable fix on 2027.5, as the watch has them,
- * a judge, a watch or none, and the stereo's word and the NMEA 2000
- * displays'.
+ * a judge, a watch or none, the stereo's word and its zones to choose
+ * from, and the NMEA 2000 displays' word.
  */
-function context({ app = {}, settings = defaults(), watch = null, stereo = 'ready', nmea2000 = 'ready', testing = false } = {}) {
+function context({ app = {}, settings = defaults(), watch = null, stereo = 'ready', zones = null, nmea2000 = 'ready', testing = false } = {}) {
   const clock = manualClock(100000);
   const fixes = new Fixes({ now: clock.now, app: { selfContext: SELF, ...app } });
   const readings = new Readings({
@@ -34,6 +34,7 @@ function context({ app = {}, settings = defaults(), watch = null, stereo = 'read
     clock, readings, fixes, judge, settings, watch, testing,
     get now() { return clock.now(); },
     stereo: () => stereo,
+    zones: () => zones,
     nmea2000: () => nmea2000,
   };
   ctx.put = (path, value) => readings.put(path, value);
@@ -230,6 +231,20 @@ test('settings: the stereo\'s on, volume or both, other members ignored', () => 
   assert.deepEqual(plan({ type: 'settings', stereo: { volume: '18' } }, ctx), { reason: 'invalid' });
   assert.deepEqual(plan({ type: 'settings' }, ctx), { reason: 'invalid' });
   assert.deepEqual(plan({ type: 'settings', settings: { stereo: { on: false } } }, ctx), { reason: 'invalid' });
+});
+
+test('settings: the stereo\'s zones, of those to choose from; whatever the stereo does', () => {
+  const zones = { serial: '1234567890', zones: [{ zone: 1, name: 'Saloon', on: true }, { zone: 2, name: 'Cockpit', on: true }] };
+  const chosen = { ...defaults(), stereo: { on: true, volume: 9, zones: { serial: '1234567890', on: [2] } } };
+  for (const stereo of ['ready', 'off', 'sounding', 'stereo_unreachable']) {
+    assert.deepEqual(plan({ type: 'settings', stereo: { zones: [{ zone: 1, on: false }] } }, context({ stereo, zones })),
+      { type: 'settings', settings: chosen, changed: true, stereoChanged: true }, stereo);
+  }
+  zones.zones[0].on = false;
+  assert.deepEqual(plan({ type: 'settings', stereo: { zones: [{ zone: 1, on: false }] } }, context({ settings: chosen, zones })),
+    { type: 'settings', settings: chosen, changed: false, stereoChanged: false }, 'as they are');
+  assert.deepEqual(plan({ type: 'settings', stereo: { zones: [{ zone: 2, on: false }] } }, context({ settings: chosen, zones })), { reason: 'invalid' }, 'none left');
+  assert.deepEqual(plan({ type: 'settings', stereo: { zones: [{ zone: 1, on: false }] } }, context()), { reason: 'invalid' }, 'none to choose from');
 });
 
 test('settings: the NMEA 2000 displays\' on, alone or with the stereo\'s: refused whole when either is', () => {

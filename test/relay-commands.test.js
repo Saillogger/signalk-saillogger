@@ -158,7 +158,7 @@ test('a silence from ashore tells who silenced: the member her list has for the 
   assert.equal(plugin.watch().judge.silencedUntil() !== null, true);
 });
 
-test('the stereo\'s settings from ashore, by either road, as aboard: turned off while an alarm sounds on it, it is let go of at once, the state telling every phone looking, then the result; then on again, at another volume', async (t) => {
+test('the stereo\'s settings from ashore, by either road, as aboard: turned off while an alarm sounds on it, it is let go of at once, the state telling every phone looking, then the result; then on again, at another volume, and in one of its zones', async (t) => {
   const plugin = await startPlugin(t);
   const conn = await socket(plugin);
   dragging(plugin);
@@ -177,6 +177,13 @@ test('the stereo\'s settings from ashore, by either road, as aboard: turned off 
   assert.deepEqual(await conn.nextOf('result'), result('f2', CREW, 'applied'), 'through Saillogger');
   assert.deepEqual(plugin.watch().state().settings.stereo, { on: true, volume: 18 });
   assert.equal(plugin.stereo.taken, true, 'the alarm on the stereo again');
+
+  plugin.stereo.told = { serial: '1234567890', zones: [{ zone: 1, name: 'Saloon' }, { zone: 2, name: 'Cockpit' }] };
+  const before = conn.messages.length;
+  conn.send({ type: 'command', ...signed(OWNER, ashore(plugin, { id: 'f3', type: 'settings', stereo: { zones: [{ zone: 1, on: false }] } })) });
+  assert.deepEqual(await conn.nextOf('result'), result('f3', OWNER, 'applied'));
+  assert.deepEqual(since(conn, before)[0].settings.stereo.zones, [{ zone: 1, name: 'Saloon', on: false }, { zone: 2, name: 'Cockpit', on: true }]);
+  assert.deepEqual(plugin.stereo.calls.at(-1), ['take', { on: true, volume: 18, zones: { serial: '1234567890', on: [2] } }], 'told while it sounds');
 });
 
 test('the NMEA 2000 displays from ashore, by either road, as aboard: a test of them, answered at once; turned off, the state telling every phone looking, then the result, and no test; and on again', async (t) => {

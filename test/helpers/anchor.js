@@ -90,6 +90,13 @@ function recordingStereo() {
       if (this.why) return this.why;
       return this.taken ? this.playing : 'ready';
     },
+    // Its zones to choose from, as a test sets them: { serial, zones: [{ zone, name }, ...] }, or null (stereo.js's zones()).
+    told: null,
+    zones(settings) {
+      if (!this.told) return null;
+      const { serial, zones } = this.told;
+      return { serial, zones: zones.map((z) => ({ ...z, on: !settings.zones || settings.zones.on.includes(z.zone) })) };
+    },
     // Its proof as the watch tells it, apart from the calls; when it was last heard and its proof, as a test sets them.
     proofs: [],
     ago: null,

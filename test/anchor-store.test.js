@@ -52,6 +52,15 @@ test('a volume of 14 saved by 6.0 or 6.1, whose default it was, is kept', (t) =>
   assert.deepEqual(store.load().settings.stereo, { on: true, volume: 14 });
 });
 
+test('the stereo\'s zones chosen: saved and read back; a file saved before them, every zone', (t) => {
+  const store = new StateStore(tmpdir(t));
+  const chosen = { on: true, volume: 20, zones: { serial: '1234567890', on: [2, 4] } };
+  store.save(data({ settings: { stereo: chosen, nmea2000: { on: true } } }));
+  assert.deepEqual(store.load().settings.stereo, chosen);
+  store.save(data());
+  assert.deepEqual(store.load().settings.stereo, { on: false, volume: 20 });
+});
+
 test('a file that cannot be used, or from a newer version, throws, and is set aside', (t) => {
   const store = new StateStore(tmpdir(t));
   for (const text of ['{"v":1,', '[]', '{}', '{"v":0}', '{"v":"1"}', '{"v":1,"watch":{"watchId":"W1"}}', 'null', '{"v":2,"watch":null}']) {
