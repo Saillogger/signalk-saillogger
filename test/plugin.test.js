@@ -353,6 +353,7 @@ test('a journal that stops taking writes: no track point is lost, and the status
   const batch = sent(mock, '/telemetry').find((r) => r.body.samples.length === 2).body.samples;
   assert.deepEqual(batch.map((x) => x.t), [first.t, second.t]);
   await until(() => app.statuses.length && /cannot be written to disk \(EROFS\)/.test(app.statuses[app.statuses.length - 1]), 'the warning');
+  await until(() => runtime.parts.journal.count === 0, 'their answer taken');
 
   unblock();
   app.push('navigation.position', { latitude: 48.27, longitude: -123.1 });
@@ -379,6 +380,7 @@ test('a journal directory made read-only: samples wait in memory and are sent, t
     }
     assert.equal(runtime.parts.journal.stats().inMemory, 2);
     await until(() => sent(mock, '/telemetry').some((r) => r.body.samples.length === 2), 'both samples sent');
+    await until(() => runtime.parts.journal.count === 0, 'their answer taken');
   } finally {
     fs.chmodSync(journalDir, 0o755); // before the test's directory is removed
   }
@@ -517,6 +519,7 @@ test('restarted on the same app, as Signal K does, the plugin sends each call on
     runtime.start();
     app.emit('nmea0183', DISTRESS);
     await until(() => events(mock).length === run, `the call of run ${run}`);
+    await until(() => runtime.parts.events.queue.count === 0, 'its answer taken');
     await runtime.stop();
   }
   await sleep(100);

@@ -687,7 +687,7 @@ test('FusionNetwork: no check while an alarm is attached, so its connection to t
   await until(() => fake.connections >= 2, 'checked');
   network.attach();
   stereo.connect();
-  await until(() => stereo.connected, 'the alarm\'s connection open');
+  await until(() => stereo.connected && fake.commands().length > 0, 'the alarm\'s connection open'); // and a check's just before it counted
   const connections = fake.connections;
   const probes = lan.probes.length;
   await until(() => lan.probes.length >= probes + 4, 'rounds');

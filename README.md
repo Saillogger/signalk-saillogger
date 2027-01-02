@@ -2,12 +2,17 @@
 
 Saillogger is a feature-rich, fully automated, and maintenance-free marine logbook and monitoring solution built by boaters for boaters. This Signal K plugin sends your boat's track, readings and nearby AIS targets to [Saillogger](https://saillogger.com/), for the automatic logbook, remote monitoring and alerts.
 
+The plugin also watches your anchor, and raises the alarm if the boat drags. Two separate apps can control it:
+
+- **Anchor Alarm by Saillogger** (the Anchor Alarm App), for iPhone and Android, both in beta. We recommend this one: it is made for setting the anchor alarm quickly and for getting it on your phone. It works on its own, it is free, and it needs no subscription. See [its guide](https://saillogger.com/docs/anchor-alarm-app/).
+- **The Saillogger app**, at [saillogger.com/app](https://saillogger.com/app/).
+
 See [announcements](https://community.saillogger.com/category/5/announcements-and-new-features) for release history.
 
 ## Get started
 
 1. Create an account on [Saillogger.com](https://saillogger.com/).
-2. Install this plugin from the Signal K app store. Until it is paired with a boat, it collects nothing and sends nothing.
+2. Install this plugin from the Signal K app store. It collects your boat's data, and sends it to Saillogger, only once it is paired with your boat.
 3. Pair it with your boat, in either of two ways:
    - from the **Anchor Alarm by Saillogger** app, on a phone connected to the boat's network ([below](#pairing));
    - or copy your boat's **Collector ID** from **Settings › Boat** on saillogger.com, in the **Identity** card, and paste it into the plugin's configuration.
@@ -28,7 +33,7 @@ The plugin's status line in the Signal K admin says whether it is paired and wha
 
 ## Local API
 
-The plugin answers the Anchor Alarm App on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the Anchor Alarm App finds it; where it cannot, its status line says so.
+The plugin answers the Anchor Alarm App on port **27853**, in plain HTTP, on the device's private network addresses only, and refuses web browsers. It announces itself on the boat's network with Bonjour (mDNS), so the Anchor Alarm App finds it; where it cannot, its status line says so until it is paired.
 
 While it is paired, the Anchor Alarm App opens sessions with the plugin on its watch port, **3858**, over TLS 1.3 with the plugin's device key, on the same addresses and only from the boat's network. If another program holds that port, the plugin takes another, and tells the Anchor Alarm App which. Only the phones Saillogger lists for the boat can open a session. A firewall on the device must let both ports in from the boat's network.
 
@@ -36,7 +41,7 @@ If the Anchor Alarm App cannot connect, turn on the plugin's debug log in Signal
 
 While it is paired, the plugin also keeps the boat's track of the last 24 hours in memory, a position every 10 seconds at most, and sends it to the Anchor Alarm App when it connects, and to a phone or a browser that starts looking from ashore ([below](#live-view-ashore)), so that it can show where the boat has been. Unpairing or a restart forgets it.
 
-It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and how far each has been from yours over the last 6 hours, and forgets a boat it has not heard for an hour. It sends those within 300 metres to the Anchor Alarm App, when it connects and every 30 seconds, and to the phones and browsers looking from ashore ([below](#live-view-ashore)), so that it can show the boats around yours, their length and beam, where each has lain at anchor, and how close each has come in each 10 minutes of the last 6 hours. Unpairing or a restart forgets them.
+It also keeps in memory where the boats its AIS receiver hears within a kilometre have been over the last 24 hours, a position of each every 5 minutes at most, and how far each has been from yours over the last 6 hours, and forgets a boat it has not heard for an hour. It sends those within 300 metres, the nearest 30 at most, to the Anchor Alarm App, when it connects and every 30 seconds, and to the phones and browsers looking from ashore ([below](#live-view-ashore)), so that it can show the boats around yours, their length and beam, where each has lain at anchor, and how close each has come in each 10 minutes of the last 6 hours. Unpairing or a restart forgets them.
 
 It also sends the Anchor Alarm App the boat's heading, so that it can show which way the boat is pointing, and the true wind: its speed and the direction it comes from, each averaged over the last 10 seconds so that they hold steady, the strongest gust of the last hour, which the plugin keeps in memory only, and how long ago Signal K last gave a value of the wind. It sends the depth too, below the keel and below the transducer, whichever Signal K has. Where Signal K has a magnetic heading but no magnetic variation, the plugin makes the heading true with NOAA's World Magnetic Model (WMM2025) at the boat's position.
 
@@ -80,7 +85,7 @@ The Anchor Alarm App can sound its alarm on a Fusion stereo. The plugin reaches 
 - The plugin finds the stereo on UDP ports 9630 and 9631, and controls it on TCP port 7931. It plays the alarm with UPnP, which finds the stereo's player on UDP port 1900, and the stereo fetches the sound from a port the plugin opens only while the alarm plays or is silenced.
 - The plugin keeps the address where it last found each stereo, so that after a restart it reaches the stereo there, even one that has stopped answering on UDP, as happens on some networks. While no alarm sounds, a stereo that does not answer on UDP is checked on TCP port 7931 as the plugin starts and about once a minute, with nothing sent to it. The stereo counts as missing only once it has answered neither way for about 3 minutes.
 - When no stereo answers either way, the plugin also looks for the stereo's UPnP player, a minute after it starts or after the stereo stops answering, then every 15 minutes while none answers. An alarm that cannot reach the stereo looks for it this way too, about once a minute. A Fusion player gives its stereo's address, which the plugin takes once the stereo answers on TCP there.
-- If a stereo the plugin has found before answers neither way for about 3 minutes while an anchor is watched, the Anchor Alarm App sounds a "Stereo lost" alarm on the phones, as it does when the GPS is lost. It can be silenced for 5 minutes, sounds again if the stereo is still lost, and clears once the stereo answers again. Turning the stereo off in the Anchor Alarm App's settings ends it.
+- If none of the stereos the plugin has found answers either way for about 3 minutes while an anchor is watched, the Anchor Alarm App sounds a "Fusion stereo lost" alarm on the phones, as it does when the GPS is lost. It can be silenced for 5 minutes, and sounds again if the stereo is still lost. Once the stereo answers again, the alarm ends if it is silenced, or else as soon as someone silences it. Turning the stereo off in the Anchor Alarm App's settings ends it.
 - The plugin tells the Anchor Alarm App how long ago it last heard from the stereo, and when the stereo last confirmed it played the alarm, for a test or a real alarm, at the volume set. It keeps that last confirmed play across restarts, for that stereo only, and forgets it when the stereo is turned on or off or its volume is changed in the Anchor Alarm App's settings, or when the stereo does not confirm a test or an alarm.
 - With several Fusion stereos on the network, the alarm sounds on the one with the lowest serial number.
 - While the alarm sounds, the stereo shows which alarm it is: "Anchor dragging", "GPS lost" or, if the stereo answers again while that alarm sounds, "Stereo lost".
@@ -136,7 +141,7 @@ If you go back to version 5, it carries on with the same settings. Samples versi
 - The pairing is kept in `link.json`, in the plugin's data directory, with the device key; only the plugin's own user can read it. If that file cannot be read, the status line says so, and the plugin sends nothing until it can be read; it stays paired. If the device key cannot be saved there, the status line says so too: the plugin logs as before, but the Anchor Alarm App cannot connect to it.
 - If the stereo does not sound the alarm, check that it has power and is on the same network as the Signal K server (see above). With debug logging on for `signalk-saillogger`, the Signal K server log names each stereo the plugin finds, with its address, says when one answers only on TCP or is found through its UPnP player, and when none has answered for about 3 minutes. It also logs each anchor alarm as it is raised, silenced, sounds again, clears or ends, and the GPS the anchor alarm uses each time that changes.
 - If an NMEA 2000 display does not show the alarm, nor its test, it may not support NMEA 2000 alerts, or the gateway may not send them (see above). If a display restarts during the test, update its software, or turn the NMEA 2000 displays off in the Anchor Alarm App. With debug logging on, the log says when an alarm goes out on NMEA 2000, and when it is acknowledged on a display.
-- Alarm check in the Anchor Alarm App tells you whether Signal K gets NMEA 2000 data. A check listens for 3 seconds and sends nothing, and at most one check starts every 10 seconds.
+- While the boat has no GPS position, **Settings › Monitoring device** in the Anchor Alarm App checks whether Signal K gets NMEA 2000 data, and shows **How to connect NMEA 2000** if it gets none. A check listens for 3 seconds and sends nothing, and at most one check starts every 10 seconds.
 - `GET /plugins/signalk-saillogger/status` on the Signal K server returns the plugin's state in detail (never the full Collector ID).
 - For the full picture, enable debug logging for `signalk-saillogger` in the Signal K server log.
 - [Support pages](https://saillogger.com/support/) and the [community forum](https://community.saillogger.com/).

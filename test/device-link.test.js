@@ -90,6 +90,9 @@ function writeJournal(dir, collectorId, samples, name = 'journal') {
   if (collectorId) fs.writeFileSync(path.join(journalDir, OWNER_FILE), JSON.stringify({ v: 1, owner: ownerTag(collectorId) }));
 }
 
+// Why a directory cannot be removed as a file, as Linux says it, and as macOS does.
+const IS_DIRECTORY = process.platform === 'darwin' ? 'EPERM' : 'EISDIR';
+
 async function until(predicate, what, ms = 4000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -610,11 +613,11 @@ test('data that cannot all be removed: link.json stays, and the status line says
   const { app, port } = await startPlugin(t, { mock, dir, options: { uuid: ID, unpair: true, source: 'gps.1' } });
   assert.deepEqual(app.savedOptions, [{ source: 'gps.1' }], 'the box and the ID are cleared');
   assert.deepEqual(pairingIn(dir), pairingA, 'link.json stays');
-  assert.ok(app.debugLines.includes('could not remove all the data of the ended pairing: 5.x files (EISDIR)'));
-  assert.ok(app.debugLines.includes('could not unpair: the data could not all be removed (EISDIR)'));
+  assert.ok(app.debugLines.includes(`could not remove all the data of the ended pairing: 5.x files (${IS_DIRECTORY})`));
+  assert.ok(app.debugLines.includes(`could not unpair: the data could not all be removed (${IS_DIRECTORY})`));
   await until(() => sent(mock, '/telemetry').length > 0, 'the keepalive');
   assert.ok(mock.requests.every((r) => r.authorization === `Bearer ${OTHER_ID}`), 'the ID is not taken');
-  const note = 'Could not unpair from Saillogger: the data the plugin kept for the boat could not all be removed (EISDIR). Tick Unpair from Saillogger again to retry.';
+  const note = `Could not unpair from Saillogger: the data the plugin kept for the boat could not all be removed (${IS_DIRECTORY}). Tick Unpair from Saillogger again to retry.`;
   await until(() => /^Paired with Saillogger · logging\./.test(status(app)) && status(app).endsWith(` ${note}`), 'the note');
   assert.equal((await localGet(port, PAIRING)).status, 503);
 });
@@ -635,16 +638,17 @@ test('a link.json that cannot be read is unpaired too; one that cannot even be r
   const stuck = tmpdir(t);
   fs.mkdirSync(path.join(stuck, LINK_FILE));
   writeJournal(stuck, ID, [{ t: BEFORE, position: { lat: 30.1, lon: -40.1 } }]);
-  const again = await startPlugin(t, { mock, dir: stuck, options: { unpair: true }, linkRetryMs: 50 });
+  const other = await saillogger(t); // the first plugin may have sent its pairing request
+  const again = await startPlugin(t, { mock: other, dir: stuck, options: { unpair: true }, linkRetryMs: 50 });
   assert.deepEqual(again.app.savedOptions, [{}]);
   assert.ok(fs.statSync(path.join(stuck, LINK_FILE)).isDirectory());
   assert.equal(fs.existsSync(path.join(stuck, 'journal')), false, 'the data goes first');
-  assert.ok(again.app.debugLines.some((line) => /^could not unpair: .*link\.json could not be removed \(EISDIR\)$/.test(line)));
-  assert.match(again.app.line.error,
-    /^The pairing with Saillogger could not be read from .*link\.json \(EISDIR\), so nothing is sent\. Could not unpair from Saillogger: .*link\.json could not be removed \(EISDIR\)\. Tick Unpair from Saillogger again to retry\./);
+  assert.ok(again.app.debugLines.some((line) => line.startsWith('could not unpair: ') && line.endsWith(`link.json could not be removed (${IS_DIRECTORY})`)));
+  assert.match(again.app.line.error, new RegExp('^The pairing with Saillogger could not be read from .*link\\.json \\(EISDIR\\), so nothing is sent\\. '
+    + `Could not unpair from Saillogger: .*link\\.json could not be removed \\(${IS_DIRECTORY}\\)\\. Tick Unpair from Saillogger again to retry\\.`));
   assert.equal((await localGet(again.port, PAIRING)).status, 503);
   await sleep(100);
-  assert.deepEqual(mock.requests, []);
+  assert.deepEqual(other.requests, []);
 });
 
 test('a pairing whose link.json cannot be removed stays, its data gone, and the status line says so', async (t) => {
