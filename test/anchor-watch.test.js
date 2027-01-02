@@ -689,6 +689,56 @@ test('the stereo in the state: stereoAge, whole seconds since it was last heard,
   assert.deepEqual(newWatch(t).w.state().channels, { ...known, stereo: 'stereo_missing' }, 'a watch without one');
 });
 
+test('the stereo\'s zones in the state, each with whether the alarm sounds in it: none yet while the stereo has not told them, left out with none to choose from; chosen, saved, back after a restart', (t) => {
+  const stereo = recordingStereo();
+  const { w, dir, time } = newWatch(t, { stereo });
+  const zones = () => w.state().settings.stereo.zones;
+  const turn = (id, ...zones) => w.execute({ id, type: 'settings', stereo: { zones } }, WHO);
+  const told = (...on) => [{ zone: 1, name: 'Saloon', on: on.includes(1) }, { zone: 2, name: 'Cockpit', on: on.includes(2) }];
+  assert.deepEqual(w.state().settings.stereo, STEREO, 'no stereo, or one zone');
+  assert.deepEqual(turn('z1', { zone: 1, on: false }), refused('invalid'), 'none to choose from');
+  stereo.told = { serial: '1234567890', zones: [] };
+  assert.deepEqual(zones(), []);
+  assert.deepEqual(turn('z2', { zone: 1, on: false }), refused('invalid'), 'not told yet');
+  stereo.told = { serial: '1234567890', zones: [{ zone: 1, name: 'Saloon' }, { zone: 2, name: 'Cockpit' }] };
+  assert.deepEqual(w.state().settings.stereo, { ...STEREO, zones: told(1, 2) }, 'every one, unless some are chosen');
+
+  assert.deepEqual(turn('z3', { zone: 1, on: false }), APPLIED);
+  assert.deepEqual(w.state().settings.stereo, { ...STEREO, zones: told(2) });
+  const saved = { ...STEREO, zones: { serial: '1234567890', on: [2] } };
+  assert.deepEqual(readState(dir).settings.stereo, saved);
+  assert.deepEqual(turn('z4', { zone: 2, on: false }), refused('invalid'), 'never none');
+  w.execute({ id: 's1', type: 'settings', stereo: { on: false } }, WHO);
+  assert.deepEqual(w.state().settings.stereo, { on: false, volume: 9, zones: told(2) }, 'kept while the stereo is off');
+  w.stop();
+
+  const again = newWatch(t, { dir, stereo, wall0: time.system + 1000 });
+  assert.deepEqual(again.w.state().settings.stereo.zones, told(2), 'after a restart');
+  assert.deepEqual(again.w.execute({ id: 's2', type: 'settings', stereo: { on: true, zones: [{ zone: 1, on: true }] } }, WHO), APPLIED);
+  assert.deepEqual(again.w.state().settings.stereo.zones, told(1, 2));
+  assert.deepEqual(readState(dir).settings.stereo, STEREO, 'every one: no choice kept');
+
+  const failing = { ...recordingStereo(), zones() { throw new Error('no stereo'); } };
+  assert.deepEqual(newWatch(t, { stereo: failing }).w.state().settings.stereo, STEREO, 'one that fails: none');
+  assert.deepEqual(newWatch(t).w.state().settings.stereo, STEREO, 'a watch without one');
+});
+
+test('the stereo\'s zones chosen while an alarm sounds: the stereo told at once, the volume and the rest as they were; its proof cleared, and not by the same ones chosen again', (t) => {
+  const stereo = recordingStereo();
+  stereo.told = { serial: '1234567890', zones: [{ zone: 1, name: 'Saloon' }, { zone: 2, name: 'Cockpit' }] };
+  const { w, until } = newWatch(t, { stereo });
+  w.execute({ id: 'd1', ...DROP }, WHO);
+  until('dragging', at(EQUATOR, 45));
+  w.execute({ id: 'z1', type: 'settings', stereo: { zones: [{ zone: 1, on: false }] } }, WHO);
+  assert.deepEqual(stereo.calls, [['take', STEREO], ['take', { ...STEREO, zones: { serial: '1234567890', on: [2] } }]]);
+  assert.deepEqual(stereo.proofs, [['clear']]);
+  w.execute({ id: 'z2', type: 'settings', stereo: { zones: [{ zone: 1, on: false }, { zone: 2, on: true }] } }, WHO);
+  assert.equal(stereo.calls.length, 2);
+  assert.deepEqual(stereo.proofs, [['clear']]);
+  w.execute({ id: 'z3', type: 'settings', stereo: { zones: [{ zone: 1, on: true }] } }, WHO);
+  assert.deepEqual([stereo.calls.at(-1), stereo.proofs], [['take', STEREO], [['clear'], ['clear']]]);
+});
+
 test('the stereo\'s proof: a test it confirms, at her settings; an alarm, each time the stereo\'s word turns sounding while it sounds', (t) => {
   const stereo = recordingStereo();
   const { w, seconds, second, until } = newWatch(t, { stereo });

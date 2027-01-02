@@ -97,6 +97,10 @@ const messages = {
   progress: (sourceId, ms) => status(0x09, sourceId, u32(ms)),
   media: (sourceId, state, lengthMs = 0, positionMs = 0) => status(0x04, sourceId, state & 0xff, state >> 8, u32(0), u32(0), u32(lengthMs), u32(positionMs)),
   name: (value) => status(0x21, text(value)),
+  zoneName: (zone, name) => status(0x2d, zone, text(name)),
+  setting: (id, value) => status(0x14, u32(id), u32(value)),
+  // Its settings, { id: value }: how many, then each one's id and value.
+  settings: (values) => status(0x15, u32(Object.keys(values).length), Object.entries(values).flatMap(([id, value]) => [...u32(Number(id)), ...u32(value)])),
   // A track's picture, as frames: in pieces of 1 KB at most, each numbered at [10..11] (big-endian), the
   // first one's data starting with 9 bytes that give the picture's size at [5..8]. None: the source, then two zero bytes.
   picture: (sourceId, image = null) => {
@@ -177,7 +181,7 @@ class FakeLan {
       target: { address: '127.0.0.1', port: this.port },
       interfaces: () => [],
       controlPort: 9,
-      timing: { connectMs: 1000, reconnectMs: 40 },
+      timing: { connectMs: 1000, reconnectMs: 40, zonesMs: 1000 },
     };
   }
 
@@ -218,8 +222,9 @@ class FakeLan {
  * applies the commands sent to it, and sends its status to every client,
  * and its power every heartbeatMs. A status request gets everything while
  * on, the track's picture too, its power alone in standby or for bootMs
- * after it turns on; with dropsWhileBooting, the settings sent to it then
- * are lost too. A renderer's Play makes it switch to UPnP and report the
+ * after it turns on, when it sends everything unasked; with
+ * dropsWhileBooting, the settings sent to it before that are lost too. A
+ * renderer's Play makes it switch to UPnP and report the
  * track: its title and its picture (unless played untitled; none without
  * `pictures`, or played without), then its progress, one second every
  * tickMs, until trackSeconds, when the track ends; with titleOnSet, the title is
@@ -227,14 +232,15 @@ class FakeLan {
  * it plays. Every command is kept in
  * `received`; `drop(command)` true ignores one. `silent` lists kinds of
  * status it never sends, and `omit` the zones (0 to 3) it leaves out of
- * its volumes. `hidden` answers no probe;
+ * its volumes. Of its settings, by id, 2 links zone 2 to zone 1, which then
+ * have one volume, and 3 to 5 enable zones 2 to 4. `hidden` answers no probe;
  * `stalled` sends nothing, its connections left open. `onUpnp(stereo)`
  * runs when a Play switches it to UPnP from another source.
  */
 class FakeStereo {
   constructor({
     lan = null, serial = '1234567890', name = 'Test Stereo', model = 'Test Model', ip = '127.0.0.1', power = true, mute = false,
-    volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], source = BT, sources = SOURCES,
+    volumes = [6, 3, 0, 1], limits = [24, 24, 24, 24], zoneNames = ['Saloon', 'Cockpit', 'Lounge', 'Bow'], settings = {}, source = BT, sources = SOURCES,
     tickMs = 40, trackSeconds = 600, replyMs = 3, switchMs = 15, unmuteOnVolume = true, announceMs = null, heartbeatMs = 1000, silent = [],
     onUpnp = null, bootMs = 0, dropsWhileBooting = false, hidden = false, titleOnSet = false, pictures = true,
   } = {}) {
@@ -250,6 +256,8 @@ class FakeStereo {
     this.drop = null;
     this.volumes = [...volumes];
     this.limits = [...limits];
+    this.zoneNames = [...zoneNames];
+    this.settings = { 2: 0, 3: 1, 4: 1, 5: 1, ...settings };
     this.sources = sources;
     this.renderers = [];
     this.received = []; // { seq, name, ...fields }
@@ -341,7 +349,8 @@ class FakeStereo {
           break;
         case 'setZoneVolume':
           if (takes) {
-            this.volumes[command.zone] = Math.min(command.volume, this.limits[command.zone]);
+            const linked = this.settings[2] === 1 && command.zone < 2;
+            for (const zone of linked ? [0, 1] : [command.zone]) this.volumes[zone] = Math.min(command.volume, this.limits[zone]);
             if (this.unmuteOnVolume && this.mute) {
               this.mute = false;
               this.report('mute');
@@ -370,6 +379,11 @@ class FakeStereo {
         return [messages.limits(this.limits)];
       case 'name':
         return [messages.name(this.name)];
+      case 'zoneNames':
+        return this.zoneNames.map((name, zone) => messages.zoneName(zone, name));
+      case 'settings':
+        // In several messages, as it has many more: Telemute, the ones above, then its language.
+        return [messages.settings({ 6: 0, ...this.settings }), messages.settings({ 66: 3 })];
       case 'source':
         return [messages.sourceCount(this.sources.length), ...this.sources.map((s) => messages.source(s, this.source))];
       case 'title':
@@ -404,7 +418,7 @@ class FakeStereo {
   /** The answer to a status request: everything while on, the power alone in standby or while booting. */
   dump(client) {
     if (this.power && !this.booting) {
-      for (const kind of ['name', 'mute', 'limits', 'volumes']) this.report(kind, client);
+      for (const kind of ['name', 'mute', 'settings', 'limits', 'volumes', 'zoneNames']) this.report(kind, client);
       if (this.source === UPNP) for (const kind of ['media', 'title', 'picture', 'progress']) this.report(kind, client);
       this.report('source', client);
     }
@@ -420,6 +434,7 @@ class FakeStereo {
           this.booting = true;
           this._later(() => {
             this.booting = false;
+            for (const client of this.clients) this.dump(client);
           }, this.bootMs);
         }
       } else {

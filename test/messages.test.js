@@ -506,6 +506,20 @@ test('a test of the stereo: answered once it confirms, on every open session tha
   assert.deepEqual(await ask(again, { type: 'test', id: 't1', channel: 'stereo' }), { type: 'result', id: 't1', status: 'applied' }, 'the answer kept');
 });
 
+test('the stereo\'s zones from a phone: those chosen in the state on every app session, ahead of the result; one the state does not tell refused', async (t) => {
+  const plugin = await startPlugin(t);
+  const owner = await openApp(plugin, OWNER);
+  const crew = await openApp(plugin, CREW);
+  plugin.stereo.told = { serial: '1234567890', zones: [{ zone: 1, name: 'Saloon' }, { zone: 2, name: 'Cockpit' }] };
+  assert.deepEqual(await ask(owner, { type: 'settings', id: 'z1', stereo: { zones: [{ zone: 1, on: false }] } }), { type: 'result', id: 'z1', status: 'applied' });
+  const zones = [{ zone: 1, name: 'Saloon', on: false }, { zone: 2, name: 'Cockpit', on: true }];
+  const [state, result] = owner.lines.slice(-2);
+  assert.deepEqual([state.type, state.settings.stereo, result.id], ['state', { on: true, volume: 9, zones }, 'z1']);
+  await until(() => crew.lines.at(-1).type === 'state' && crew.lines.at(-1).settings.stereo.zones, 'the state on the other session');
+  assert.deepEqual(crew.lines.at(-1).settings.stereo.zones, zones);
+  assert.deepEqual(await ask(crew, { type: 'settings', id: 'z2', stereo: { zones: [{ zone: 1, on: true }, { zone: 3, on: true }] } }), { type: 'result', id: 'z2', status: 'refused', reason: 'invalid' });
+});
+
 test('the NMEA 2000 displays from a phone: a test of them out at once; turned off, as every app session sees, no test; an alarm acknowledged on one silenced on every session, by it', async (t) => {
   const plugin = await startPlugin(t);
   const { app, open, second } = plugin;
